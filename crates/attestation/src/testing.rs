@@ -82,6 +82,18 @@ pub(crate) fn intel() -> Vec<HeldResponse> {
     pieces
 }
 
+/// The four Intel objects a site's generation holds for the V5 quote's platform.
+#[cfg(feature = "tdx")]
+pub(crate) fn selected() -> Vec<HeldResponse> {
+    intel()
+        .into_iter()
+        .filter(|(url, _, _)| {
+            (!url.contains("fmspc=") || url.ends_with("00a06d080000"))
+                && !url.ends_with("ca=processor")
+        })
+        .collect()
+}
+
 /// Intel's collateral on disk, at `now`; the first lookup moves it to memory.
 #[cfg(all(feature = "tdx", not(target_arch = "wasm32")))]
 pub(crate) fn warm_tdx(now: i64) -> Context {

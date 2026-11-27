@@ -84,6 +84,21 @@ pub(super) async fn verified(
     })
 }
 
+/// Site mode verifies the GPU evidence locally.
+#[cfg(feature = "tdx")]
+pub(super) fn for_site(ctx: Context, envelope: &AttestationEvidence) -> Result<Context> {
+    if envelope.nvidia_gpu.is_some() {
+        return ctx.with_local_gpu_verification();
+    }
+    Ok(ctx)
+}
+
+/// Whether `piece` is a RIM or a certificate status from a site's generation.
+#[cfg(feature = "tdx")]
+pub(super) fn is_site_collateral(piece: &CollateralUsed) -> bool {
+    platforms::nvidia_gpu::is_site_gpu_collateral(&piece.name)
+}
+
 pub(super) async fn gather(
     envelope: &AttestationEvidence,
     report_data: &[u8],

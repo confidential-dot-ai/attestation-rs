@@ -14,20 +14,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use super::rim::NvidiaSignedRim;
+use super::rim_url;
 use super::status::{CertIdDigest, ClaimedStatus};
 use crate::collateral::{refused, HeldBodies, Store};
 use crate::error::Result;
+use crate::platforms::nvidia_gpu::site::{is_rim_id, RIM_PATH};
 
-/// NVIDIA's RIM service, which the SDK asks by default.
-const NVIDIA_RIM_SERVICE: &str = "https://rim.attestation.nvidia.com";
-const RIM_PATH: &str = "/v1/rim/";
 /// Larger than any status request the SDK sends.
 const MAX_REQUEST_BYTES: usize = 4096;
-
-/// Where a site stores the RIM NVIDIA publishes as `id`.
-pub(crate) fn rim_url(id: &str) -> String {
-    format!("{NVIDIA_RIM_SERVICE}{RIM_PATH}{id}")
-}
 
 /// One object the listener served, and what it claims.
 #[derive(Debug)]
@@ -169,6 +163,9 @@ impl Answers {
     }
 
     fn rim(&self, id: &str) -> std::result::Result<Served, String> {
+        if !is_rim_id(id) {
+            return Err(format!("unexpected RIM id {id:?}"));
+        }
         let url = rim_url(id);
         let (body, rim) = self
             .rims
