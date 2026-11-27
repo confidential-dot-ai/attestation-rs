@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::b64;
 
-use crate::collateral::{
-    CollateralUsed, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo,
-};
+use crate::collateral::{CollateralUsed, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo};
 use crate::error::{AttestationError, Result};
 use crate::platform::Platform;
 use crate::types::{Claims, DcapVerificationStatus, PlatformType, TdxTcbStatus};
@@ -381,6 +379,7 @@ pub struct TdxParams {
     /// Accept a TD with the debug attribute set. Default: false.
     pub allow_debug: bool,
     /// TCB statuses the caller accepts when DCAP collateral is evaluated.
+    /// Applies to the TD's launch grade and, for a TDX 1.5 quote, the current platform's grade.
     /// Default: every status except `Revoked` and `NoMatchingLevel`. Must
     /// not be empty.
     pub accepted_tcb_statuses: Vec<TdxTcbStatus>,
@@ -454,7 +453,8 @@ pub struct TdxResult {
     pub crl_ok: Option<bool>,
     /// TCB status from Intel collateral (`None` when not evaluated).
     pub tcb_status: Option<DcapVerificationStatus>,
-    /// The TCB status is in `accepted_tcb_statuses` (`None` when not evaluated).
+    /// The TCB status and any current TCB status are in `accepted_tcb_statuses`
+    /// (`None` when not evaluated).
     pub tcb_status_accepted: Option<bool>,
 }
 
@@ -496,7 +496,7 @@ impl TdxCollateralSet {
     ) -> Result<(Self, Vec<CollateralUsed>)> {
         let pck = PckChain::of(quote_bytes, quote)?;
         let (tcb_info, qe_identity, pck_crl, root_crl) = futures_util::join!(
-            store.get::<TcbInfo>(&pck.fmspc, now),
+            store.get::<TcbInfo>(&pck.extension.fmspc, now),
             store.get::<QeIdentity>(&(), now),
             store.get::<PckCrl>(&pck.ca, now),
             store.get::<RootCrl>(&(), now)
@@ -516,7 +516,7 @@ impl TdxCollateralSet {
 /// What the quote's PCK chain says about which collateral applies.
 struct PckChain {
     der: Vec<Vec<u8>>,
-    fmspc: Fmspc,
+    extension: super::dcap::PckExtension,
     ca: PckCa,
 }
 
@@ -526,7 +526,7 @@ impl PckChain {
         let auth = super::dcap::parse_auth_data(quote_bytes, body_end)?;
         let der = super::dcap::parse_pem_to_der(auth.pck_cert_chain_pem)?;
         Ok(Self {
-            fmspc: super::dcap::extract_fmspc_from_pck_der(&der)?,
+            extension: super::dcap::PckExtension::of(&der)?,
             ca: super::dcap::determine_ca_type_from_der(&der)?,
             der,
         })
@@ -709,12 +709,13 @@ pub(crate) fn check_collateral(
     now: i64,
 ) -> Result<()> {
     let pck = PckChain::of(quote_bytes, quote)?;
-    if collateral.tcb_info.fmspc != pck.fmspc || collateral.pck_crl.ca != pck.ca {
+    if collateral.tcb_info.fmspc != pck.extension.fmspc || collateral.pck_crl.ca != pck.ca {
         return Err(AttestationError::CertChainError(
             "the collateral is not for this quote's platform".into(),
         ));
     }
     for signer in [&collateral.tcb_info.signer, &collateral.qe_identity.signer] {
+        super::dcap::verify_cert_validity_period(signer, super::dcap::TCB_SIGNING, now)?;
         if super::dcap::cert_revoked_from_der(
             std::slice::from_ref(signer),
             &collateral.root_crl.der,
@@ -724,23 +725,46 @@ pub(crate) fn check_collateral(
             ));
         }
     }
+    // A CA name alone cannot bind a CRL to the issuing key in this quote's PCK chain.
+    if collateral.pck_crl.signer != pck.der[1] {
+        return Err(AttestationError::CertChainError(
+            "PCK CRL signer differs from quote's PCK issuer".into(),
+        ));
+    }
     let pck_revoked = super::dcap::cert_revoked_from_der(&pck.der, &collateral.pck_crl.der)?
         || super::dcap::intermediate_ca_revoked_from_der(&pck.der, &collateral.root_crl.der)?;
 
     let body_end = super::dcap::compute_body_end(quote_bytes, quote.quote_version)?;
     let auth = super::dcap::parse_auth_data(quote_bytes, body_end)?;
-    let mut status = super::dcap::evaluate_tcb_status(
-        &collateral.tcb_info.json,
-        &quote.body.tee_tcb_svn,
-        &pck.der,
-        now,
-    )?;
-    let qe_status =
-        super::dcap::check_qe_report(auth.qe_report_body, &collateral.qe_identity.identity)?;
-    status.tcb_status = super::dcap::combine_tcb_status(status.tcb_status, qe_status);
-    status.qe_tcb_status = Some(qe_status);
+    let info = super::dcap::TcbInfoJson::parse(&collateral.tcb_info.json)?;
+    info.check_module_identity(&quote.body)?;
+    let launch = info.status(&quote.body.tee_tcb_svn, &pck.extension, now)?;
+    let (qe_status, qe_advisory_ids) =
+        super::dcap::grade_qe_report(auth.qe_report_body, &collateral.qe_identity.identity)?;
+    // Intel evaluates the current platform separately. The launch vector identifies the TD's module.
+    let current = quote
+        .body
+        .tee_tcb_svn2
+        .as_ref()
+        .map(|svn| info.status(svn, &pck.extension, now))
+        .transpose()?;
+    let mut advisory_ids = launch.advisory_ids;
+    if let Some(current) = &current {
+        super::dcap::add_advisory_ids(&mut advisory_ids, &current.advisory_ids);
+    }
+    super::dcap::add_advisory_ids(&mut advisory_ids, qe_advisory_ids);
+    let status = DcapVerificationStatus {
+        tcb_status: super::dcap::combine_tcb_status(launch.tcb_status, qe_status),
+        qe_tcb_status: Some(qe_status),
+        current_tcb_status: current
+            .map(|current| super::dcap::combine_tcb_status(current.tcb_status, qe_status)),
+        advisory_ids,
+        ..launch
+    };
 
-    result.tcb_status_accepted = Some(params.accepted_tcb_statuses.contains(&status.tcb_status));
+    let accepted = |grade: TdxTcbStatus| params.accepted_tcb_statuses.contains(&grade);
+    result.tcb_status_accepted =
+        Some(accepted(status.tcb_status) && status.current_tcb_status.is_none_or(accepted));
     result.tcb_status = Some(status);
     result.crl_ok = Some(!pck_revoked);
     Ok(())
@@ -749,6 +773,176 @@ pub(crate) fn check_collateral(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_tdx15_report_grades_the_current_platform_separately() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_5.dat");
+        let mut quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let check = |quote: &TdxQuote| {
+            let mut result = quote_rules(quote, &TdxParams::default());
+            check_collateral(&mut result, bytes, quote, &TdxParams::default(), &set, now)?;
+            Ok::<_, AttestationError>(result.tcb_status.unwrap())
+        };
+        let grade = check(&quote).unwrap();
+        assert!(grade.current_tcb_status.is_some());
+        assert_eq!(
+            grade.current_tcb_status,
+            Some(grade.tcb_status),
+            "the recorded vectors are equal"
+        );
+        quote.body.tee_tcb_svn2 = None;
+        let launch_only = check(&quote).unwrap();
+        assert_eq!(launch_only.tcb_status, grade.tcb_status);
+        assert!(launch_only.current_tcb_status.is_none());
+
+        // Exercise two distinct signed levels with the same valid launch and PCK chain.
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let mut quote = parse_tdx_quote(bytes).unwrap();
+        let (set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let mut current = quote.body.tee_tcb_svn;
+        current[0] = 3;
+        quote.body.tee_tcb_svn2 = Some(current);
+        let verify = |quote: &TdxQuote, params: &TdxParams| {
+            let mut result = quote_rules(quote, params);
+            check_collateral(&mut result, bytes, quote, params, &set, now).unwrap();
+            result
+        };
+        let result = verify(&quote, &TdxParams::default());
+        let grade = result.tcb_status.as_ref().unwrap();
+        assert_eq!(grade.tcb_status, TdxTcbStatus::UpToDate);
+        assert_eq!(grade.current_tcb_status, Some(TdxTcbStatus::OutOfDate));
+        assert_eq!(result.tcb_status_accepted, Some(true));
+        let up_to_date_only = TdxParams {
+            accepted_tcb_statuses: vec![TdxTcbStatus::UpToDate],
+            ..TdxParams::default()
+        };
+        let result = verify(&quote, &up_to_date_only);
+        assert_eq!(result.tcb_status_accepted, Some(false));
+        assert!(!result.passed());
+        quote.body.tee_tcb_svn2 = None;
+        let result = verify(&quote, &up_to_date_only);
+        assert_eq!(result.tcb_status_accepted, Some(true));
+    }
+
+    #[tokio::test]
+    async fn module_and_qe_levels_add_their_advisory_ids() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let mut quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (mut set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let mut identity: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../test_data/collateral/2026-10-14/td_qe_identity.json"
+        ))
+        .unwrap();
+        identity["enclaveIdentity"]["tcbLevels"][0]["advisoryIDs"] =
+            serde_json::json!(["INTEL-SA-01312", "INTEL-SA-01367"]);
+        set.qe_identity.identity =
+            super::super::dcap::parse_qe_identity(&serde_json::to_vec(&identity).unwrap()).unwrap();
+        quote.body.tee_tcb_svn[0] = 4;
+        let mut result = quote_rules(&quote, &TdxParams::default());
+        check_collateral(&mut result, bytes, &quote, &TdxParams::default(), &set, now).unwrap();
+        let grade = result.tcb_status.unwrap();
+        assert_eq!(grade.module_tcb_status, Some(TdxTcbStatus::OutOfDate));
+        assert_eq!(
+            grade.advisory_ids,
+            ["INTEL-SA-01245", "INTEL-SA-01312", "INTEL-SA-01367"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_module_below_every_level_does_not_hide_a_revoked_qe() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let mut quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (mut set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let mut identity: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../test_data/collateral/2026-10-14/td_qe_identity.json"
+        ))
+        .unwrap();
+        identity["enclaveIdentity"]["tcbLevels"] =
+            serde_json::json!([{ "tcb": { "isvsvn": 0 }, "tcbStatus": "Revoked" }]);
+        set.qe_identity.identity =
+            super::super::dcap::parse_qe_identity(&serde_json::to_vec(&identity).unwrap()).unwrap();
+        quote.body.tee_tcb_svn[0] = 2;
+        let params = TdxParams {
+            accepted_tcb_statuses: vec![TdxTcbStatus::NoMatchingLevel],
+            ..TdxParams::default()
+        };
+        let mut result = quote_rules(&quote, &params);
+        check_collateral(&mut result, bytes, &quote, &params, &set, now).unwrap();
+        let grade = result.tcb_status.as_ref().unwrap();
+        assert_eq!(grade.module_tcb_status, Some(TdxTcbStatus::NoMatchingLevel));
+        assert_eq!(grade.qe_tcb_status, Some(TdxTcbStatus::Revoked));
+        assert_eq!(grade.tcb_status, TdxTcbStatus::Revoked);
+        assert_eq!(result.tcb_status_accepted, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_platform_below_every_level_does_not_hide_a_revoked_module() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (mut set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let mut info: serde_json::Value = serde_json::from_slice(&set.tcb_info.json).unwrap();
+        for level in info["tcbInfo"]["tcbLevels"].as_array_mut().unwrap() {
+            level["tcb"]["pcesvn"] = u16::MAX.into();
+        }
+        for module in info["tcbInfo"]["tdxModuleIdentities"]
+            .as_array_mut()
+            .unwrap()
+        {
+            module["tcbLevels"] =
+                serde_json::json!([{ "tcb": { "isvsvn": 0 }, "tcbStatus": "Revoked" }]);
+        }
+        set.tcb_info.json = serde_json::to_vec(&info).unwrap();
+        let params = TdxParams {
+            accepted_tcb_statuses: vec![TdxTcbStatus::NoMatchingLevel],
+            ..TdxParams::default()
+        };
+        let mut result = quote_rules(&quote, &params);
+        check_collateral(&mut result, bytes, &quote, &params, &set, now).unwrap();
+        let grade = result.tcb_status.as_ref().unwrap();
+        assert_eq!(grade.module_tcb_status, Some(TdxTcbStatus::Revoked));
+        assert_eq!(grade.tcb_status, TdxTcbStatus::Revoked);
+        assert_eq!(result.tcb_status_accepted, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_tdx15_current_platform_adds_its_advisory_ids() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let mut quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        let advisory_ids = |quote: &TdxQuote| {
+            let mut result = quote_rules(quote, &TdxParams::default());
+            check_collateral(&mut result, bytes, quote, &TdxParams::default(), &set, now).unwrap();
+            result.tcb_status.unwrap().advisory_ids
+        };
+        assert!(advisory_ids(&quote).is_empty());
+        let mut current = quote.body.tee_tcb_svn;
+        current[0] = 3;
+        quote.body.tee_tcb_svn2 = Some(current);
+        assert_eq!(advisory_ids(&quote), ["INTEL-SA-01245", "INTEL-SA-01312"]);
+    }
 
     #[tokio::test]
     async fn collateral_signed_by_a_revoked_tcb_signing_certificate_is_refused() {
@@ -773,6 +967,9 @@ mod tests {
             )
         };
         assert!(check(&set).is_ok());
+        let signer = std::mem::take(&mut set.pck_crl.signer);
+        assert!(check(&set).is_err());
+        set.pck_crl.signer = signer;
 
         let (_, signer) =
             <x509_parser::prelude::X509Certificate as x509_parser::prelude::FromDer<_>>::from_der(
@@ -1217,8 +1414,7 @@ mod tests {
         // Info levels (CompSVN [1,1,...] < required [3,3,...]), so collateral
         // verification cannot find a matching SGX TCB level. Collateral
         // testing for the v5 code path is covered by the v4 tests above,
-        // which share the same `evaluate_tcb_status` / `verify_qe_identity`
-        // implementation.
+        // which share the same TCB Info and QE Identity grading.
     }
 
     #[tokio::test]

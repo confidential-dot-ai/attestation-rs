@@ -5,7 +5,7 @@ use der::Decode;
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use scroll::Pread;
 use sha2::{Digest, Sha256};
-use x509_parser::der_parser::ber::BerObjectContent;
+use x509_parser::der_parser::ber::{BerObject, BerObjectContent};
 use x509_parser::der_parser::der::parse_der_sequence;
 use x509_parser::prelude::{CertificateRevocationList, FromDer, X509Certificate};
 
@@ -440,7 +440,7 @@ fn verify_cert_signature(cert: &CertData, issuer_key: &VerifyingKey, label: &str
 }
 
 /// Verify a certificate's validity period (NotBefore/NotAfter) at `now` (Unix seconds).
-fn verify_cert_validity_period(der: &[u8], label: &str, now: i64) -> Result<()> {
+pub(super) fn verify_cert_validity_period(der: &[u8], label: &str, now: i64) -> Result<()> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|e| {
         AttestationError::CertChainError(format!("{label} x509 parse for validity: {e}"))
     })?;
@@ -543,6 +543,9 @@ pub fn verify_dcap_chain(quote_bytes: &[u8], quote_version: QuoteVersion, now: i
 /// SGX Extensions OID: 1.2.840.113741.1.13.1
 const SGX_EXTENSIONS_OID: &[u64] = &[1, 2, 840, 113741, 1, 13, 1];
 
+const TCB_OID: &[u64] = &[1, 2, 840, 113741, 1, 13, 1, 2];
+const PCE_ID_OID: &[u64] = &[1, 2, 840, 113741, 1, 13, 1, 3];
+
 /// FMSPC OID: 1.2.840.113741.1.13.1.4
 const FMSPC_OID: &[u64] = &[1, 2, 840, 113741, 1, 13, 1, 4];
 
@@ -550,69 +553,73 @@ const FMSPC_OID: &[u64] = &[1, 2, 840, 113741, 1, 13, 1, 4];
 /// chain: a 6-byte value in the leaf's SGX extensions (OID
 /// 1.2.840.113741.1.13.1.4) that names the platform's TCB Info.
 pub fn extract_fmspc_from_pck_der(der_certs: &[Vec<u8>]) -> Result<crate::collateral::Fmspc> {
-    if der_certs.is_empty() {
-        return Err(AttestationError::CertChainError(
-            "no certificates found in PEM data".into(),
-        ));
-    }
-
-    let (_, cert) = X509Certificate::from_der(&der_certs[0])
-        .map_err(|e| AttestationError::CertChainError(format!("PCK leaf x509 parse: {e}")))?;
-
-    // Find the SGX extensions OID in the cert extensions
-    let sgx_ext_oid = x509_parser::oid_registry::Oid::from(SGX_EXTENSIONS_OID).map_err(|e| {
-        AttestationError::CertChainError(format!("invalid SGX_EXTENSIONS_OID: {e:?}"))
-    })?;
-
-    for ext in cert.extensions() {
-        if ext.oid == sgx_ext_oid {
-            // The SGX extension value is an ASN.1 SEQUENCE of SEQUENCE { OID, value }
-            return extract_fmspc_from_sgx_extension(ext.value);
-        }
-    }
-
-    Err(AttestationError::CertChainError(
-        "SGX extensions OID not found in PCK certificate".into(),
-    ))
+    PckExtension::of(der_certs).map(|extension| extension.fmspc)
 }
 
-/// Parse the SGX extension ASN.1 blob and extract the FMSPC value.
-fn extract_fmspc_from_sgx_extension(data: &[u8]) -> Result<crate::collateral::Fmspc> {
-    let fmspc_oid = x509_parser::oid_registry::Oid::from(FMSPC_OID)
-        .map_err(|e| AttestationError::CertChainError(format!("invalid FMSPC_OID: {e:?}")))?;
+pub(super) struct PckExtension {
+    pub(super) fmspc: crate::collateral::Fmspc,
+    pce_id: [u8; 2],
+    sgx_tcb_svns: [u8; 16],
+    pce_svn: u16,
+}
 
-    // Parse outer SEQUENCE
-    let (_, seq) = parse_der_sequence(data)
-        .map_err(|e| AttestationError::CertChainError(format!("SGX extension parse: {e}")))?;
-
-    // Each element is a SEQUENCE { OID, value }
-    for item in seq.ref_iter() {
-        if let BerObjectContent::Sequence(ref inner) = item.content {
-            if inner.len() >= 2 {
-                if let BerObjectContent::OID(ref oid) = inner[0].content {
-                    if *oid == fmspc_oid {
-                        // The value is an OCTET STRING containing 6 bytes
-                        if let BerObjectContent::OctetString(fmspc_bytes) = &inner[1].content {
-                            if let Ok(fmspc) = <[u8; 6]>::try_from(*fmspc_bytes) {
-                                return Ok(fmspc);
-                            }
-                            return Err(AttestationError::CertChainError(format!(
-                                "FMSPC found but has unexpected length {} (expected 6)",
-                                fmspc_bytes.len()
-                            )));
-                        }
-                        return Err(AttestationError::CertChainError(
-                            "FMSPC OID found but value is not an OCTET STRING".into(),
-                        ));
-                    }
-                }
-            }
-        }
+impl PckExtension {
+    pub(super) fn of(der_certs: &[Vec<u8>]) -> Result<Self> {
+        let leaf = der_certs
+            .first()
+            .ok_or_else(|| AttestationError::CertChainError("empty PCK chain".into()))?;
+        let (_, cert) = X509Certificate::from_der(leaf)
+            .map_err(|e| AttestationError::CertChainError(format!("PCK leaf x509 parse: {e}")))?;
+        let sgx = oid(SGX_EXTENSIONS_OID)?;
+        let extension = cert
+            .extensions()
+            .iter()
+            .find(|ext| ext.oid == sgx)
+            .ok_or_else(|| {
+                AttestationError::CertChainError("missing SGX extension in PCK leaf".into())
+            })?;
+        let (_, fields) = parse_der_sequence(extension.value)
+            .map_err(|e| AttestationError::CertChainError(format!("SGX extension parse: {e}")))?;
+        let (sgx_tcb_svns, pce_svn) = parse_tcb_sequence(sgx_field(&fields, TCB_OID, "TCB")?)?;
+        Ok(Self {
+            fmspc: octets(sgx_field(&fields, FMSPC_OID, "FMSPC")?, "FMSPC")?,
+            pce_id: octets(sgx_field(&fields, PCE_ID_OID, "PCE ID")?, "PCE ID")?,
+            sgx_tcb_svns,
+            pce_svn,
+        })
     }
+}
 
-    Err(AttestationError::CertChainError(
-        "FMSPC OID not found in SGX extension".into(),
-    ))
+fn oid(arcs: &[u64]) -> Result<x509_parser::oid_registry::Oid<'static>> {
+    x509_parser::oid_registry::Oid::from(arcs)
+        .map_err(|e| AttestationError::CertChainError(format!("invalid OID: {e:?}")))
+}
+
+fn sgx_field<'a>(fields: &'a BerObject<'a>, id: &[u64], label: &str) -> Result<&'a BerObject<'a>> {
+    let id = oid(id)?;
+    fields
+        .ref_iter()
+        .find_map(|field| match &field.content {
+            BerObjectContent::Sequence(pair)
+                if pair.len() == 2
+                    && matches!(&pair[0].content, BerObjectContent::OID(oid) if *oid == id) =>
+            {
+                Some(&pair[1])
+            }
+            _ => None,
+        })
+        .ok_or_else(|| AttestationError::CertChainError(format!("missing PCK {label}")))
+}
+
+fn octets<const N: usize>(value: &BerObject, label: &str) -> Result<[u8; N]> {
+    let BerObjectContent::OctetString(bytes) = value.content else {
+        return Err(AttestationError::CertChainError(format!(
+            "PCK {label} is not an OCTET STRING"
+        )));
+    };
+    bytes
+        .try_into()
+        .map_err(|_| AttestationError::CertChainError(format!("invalid PCK {label} length")))
 }
 
 /// Intel PCS v4 TCB Info JSON signed envelope.
@@ -637,11 +644,80 @@ struct TcbInfoWrapper {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TcbInfoJson {
+pub(super) struct TcbInfoJson {
+    version: u32,
+    tcb_type: u32,
+    pce_id: String,
+    tdx_module: TdxModule,
     tcb_levels: Vec<TcbLevelJson>,
+    #[serde(default)]
+    tdx_module_identities: Vec<TdxModuleIdentity>,
     /// ISO 8601 timestamp indicating when this TCB Info expires.
     #[serde(default)]
     next_update: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TdxModuleIdentity {
+    #[serde(flatten)]
+    module: TdxModule,
+    id: String,
+    tcb_levels: Vec<QeIdentityTcbLevel>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TdxModule {
+    mrsigner: String,
+    attributes: String,
+}
+
+impl TdxModuleIdentity {
+    fn status(&self, svn: u8) -> Result<(TdxTcbStatus, &[String])> {
+        grade(&self.tcb_levels, svn.into())
+    }
+}
+
+impl TcbInfoJson {
+    pub(super) fn parse(raw: &[u8]) -> Result<Self> {
+        serde_json::from_slice::<TcbInfoWrapper>(raw)
+            .map(|w| w.tcb_info)
+            .map_err(|e| AttestationError::CertChainError(format!("TCB Info JSON parse: {e}")))
+    }
+
+    fn module_identity(&self, version: u8) -> Result<Option<&TdxModuleIdentity>> {
+        if version == 0 {
+            return Ok(None);
+        }
+        let id = format!("TDX_{version:02X}");
+        self.tdx_module_identities
+            .iter()
+            .find(|m| m.id == id)
+            .map(Some)
+            .ok_or_else(|| {
+                AttestationError::CertChainError(format!("TCB Info lacks module identity {id}"))
+            })
+    }
+
+    pub(super) fn check_module_identity(&self, body: &super::verify::TdxReportBody) -> Result<()> {
+        let module = self
+            .module_identity(body.tee_tcb_svn[1])?
+            .map_or(&self.tdx_module, |id| &id.module);
+        if !module
+            .mrsigner
+            .eq_ignore_ascii_case(&hex::encode(body.mrsigner_seam))
+        {
+            return Err(AttestationError::CertChainError(
+                "TDX module MRSIGNER mismatch".into(),
+            ));
+        }
+        if body.seam_attributes != [0; 8] || module.attributes != "0000000000000000" {
+            return Err(AttestationError::CertChainError(
+                "unsupported TDX module SEAMATTRIBUTES".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -663,54 +739,34 @@ struct TcbComponentsJson {
     tdxtcbcomponents: Option<Vec<SvnComponent>>,
 }
 
+impl TcbComponentsJson {
+    fn matches_platform(&self, sgx: &[u8; 16], pce: u16, tdx: &[u8; 16]) -> bool {
+        // Intel grades the first two TEE SVNs against a separate identity for versioned modules.
+        let first_tdx_svn = if tdx[1] == 0 { 0 } else { 2 };
+        let meets = |components: &[SvnComponent], svns: &[u8; 16], first: usize| {
+            components.len() == 16
+                && components
+                    .iter()
+                    .zip(svns)
+                    .skip(first)
+                    .all(|(c, svn)| *svn >= c.svn)
+        };
+        pce >= self.pcesvn
+            && meets(&self.sgxtcbcomponents, sgx, 0)
+            && self
+                .tdxtcbcomponents
+                .as_ref()
+                .is_some_and(|v| meets(v, tdx, first_tdx_svn))
+    }
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct SvnComponent {
     svn: u8,
 }
 
-fn extract_pck_tcb_components_from_der(der_certs: &[Vec<u8>]) -> Result<([u8; 16], u16)> {
-    if der_certs.is_empty() {
-        return Err(AttestationError::CertChainError(
-            "no certificates found".into(),
-        ));
-    }
-
-    let (_, cert) = X509Certificate::from_der(&der_certs[0])
-        .map_err(|e| AttestationError::CertChainError(format!("PCK leaf x509 parse: {e}")))?;
-
-    let sgx_ext_oid = x509_parser::oid_registry::Oid::from(SGX_EXTENSIONS_OID).map_err(|e| {
-        AttestationError::CertChainError(format!("invalid SGX_EXTENSIONS_OID: {e:?}"))
-    })?;
-    let tcb_oid = x509_parser::oid_registry::Oid::from(&[1, 2, 840, 113741, 1, 13, 1, 2][..])
-        .map_err(|e| AttestationError::CertChainError(format!("invalid TCB OID: {e:?}")))?;
-
-    for ext in cert.extensions() {
-        if ext.oid == sgx_ext_oid {
-            let (_, seq) = parse_der_sequence(ext.value).map_err(|e| {
-                AttestationError::CertChainError(format!("SGX extension parse: {e}"))
-            })?;
-
-            for item in seq.ref_iter() {
-                if let BerObjectContent::Sequence(ref inner) = item.content {
-                    if inner.len() >= 2 {
-                        if let BerObjectContent::OID(ref oid) = inner[0].content {
-                            if *oid == tcb_oid {
-                                return parse_tcb_sequence(&inner[1]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Err(AttestationError::CertChainError(
-        "TCB OID not found in SGX extension".into(),
-    ))
-}
-
 /// Parse TCB SEQUENCE containing 16 component SVNs and PCESVN.
-fn parse_tcb_sequence(obj: &x509_parser::der_parser::ber::BerObject) -> Result<([u8; 16], u16)> {
+fn parse_tcb_sequence(obj: &BerObject) -> Result<([u8; 16], u16)> {
     let items = match &obj.content {
         BerObjectContent::Sequence(items) => items,
         _ => {
@@ -749,7 +805,7 @@ fn parse_tcb_sequence(obj: &x509_parser::der_parser::ber::BerObject) -> Result<(
 }
 
 /// Extract an integer value from a BER object (handles INTEGER and OCTET STRING).
-fn extract_integer_value(obj: &x509_parser::der_parser::ber::BerObject) -> Result<u64> {
+fn extract_integer_value(obj: &BerObject) -> Result<u64> {
     match &obj.content {
         BerObjectContent::Integer(bytes) => {
             let mut val: u64 = 0;
@@ -808,114 +864,83 @@ pub fn verify_tcb_info_signature(
     Ok(())
 }
 
-/// Evaluate TCB status for a TDX quote against Intel TCB Info collateral
-/// whose signature has been checked ([`crate::collateral::TcbInfo`]).
-///
-/// Matches the quote's TCB SVNs against the TCB levels from Intel PCS,
-/// returning the status and any security advisories.
-///
-/// `tee_tcb_svn`: 16-byte TEE TCB SVN from the TDX quote body.
-/// `pck_der`: the quote's PCK chain (for the SGX TCB components and FMSPC).
-pub fn evaluate_tcb_status(
-    tcb_info_json: &[u8],
-    tee_tcb_svn: &[u8; 16],
-    pck_der: &[Vec<u8>],
-    now: i64,
-) -> Result<DcapVerificationStatus> {
-    let wrapper: TcbInfoWrapper = serde_json::from_slice(tcb_info_json)
-        .map_err(|e| AttestationError::CertChainError(format!("TCB Info JSON parse: {e}")))?;
-
-    // Check if collateral has expired (nextUpdate is in the past)
-    let collateral_expired = wrapper
-        .tcb_info
-        .next_update
-        .as_deref()
-        .and_then(|ts| {
-            // Intel PCS uses ISO 8601: "2024-03-07T00:00:00Z"
-            // Try common formats
-            chrono_parse_is_past(ts, now)
-        })
-        .unwrap_or(false);
-    if collateral_expired {
-        log::warn!("TCB Info collateral has expired (nextUpdate in the past)");
-    }
-
-    let (pck_compsvn, pck_pcesvn) = extract_pck_tcb_components_from_der(pck_der)?;
-    let fmspc = hex::encode(extract_fmspc_from_pck_der(pck_der)?);
-
-    // TCB level matching (follows Intel DCAP QVL algorithm).
-    //
-    // Pass 1 — SGX match: find the first level where all PCK SGX component
-    //   SVNs >= level SVNs and PCESVN >= level PCESVN.
-    // Pass 2 — TDX match: starting from the SGX-matched level, find the first
-    //   level where all tee_tcb_svn values >= level TDX component SVNs.
-    //   When tdxtcbcomponents is absent from a level it is treated as a match
-    //   (the level applies to all TDX TCB values).
-
-    // Pass 1: find the first SGX-matching level index.
-    let Some(sgx_match_idx) = wrapper.tcb_info.tcb_levels.iter().position(|level| {
-        let sgx_comps: Vec<u8> = level.tcb.sgxtcbcomponents.iter().map(|c| c.svn).collect();
-        sgx_comps.len() >= 16
-            && pck_compsvn
-                .iter()
-                .zip(sgx_comps.iter())
-                .all(|(&pck, &lvl)| pck >= lvl)
-            && pck_pcesvn >= level.tcb.pcesvn
-    }) else {
-        return Ok(no_matching_level(fmspc, collateral_expired));
-    };
-
-    // Pass 2: find the first TDX-matching level at or after the SGX match.
-    let tee_tcb_svn_nonzero = tee_tcb_svn.iter().any(|&v| v != 0);
-    if !tee_tcb_svn_nonzero {
-        // All-zero tee_tcb_svn means the quote carries no TDX module TCB
-        // information (e.g. early TDX implementations or SGX-only paths).
-        // Skip TDX component matching and use the SGX-matched level directly.
-        let level = &wrapper.tcb_info.tcb_levels[sgx_match_idx];
-        let tcb_status = parse_tcb_status(&level.tcb_status)?;
-        return Ok(DcapVerificationStatus {
-            tcb_status,
-            fmspc,
-            advisory_ids: level.advisory_ids.clone(),
-            collateral_expired,
-            qe_tcb_status: None,
-        });
-    }
-
-    for level in &wrapper.tcb_info.tcb_levels[sgx_match_idx..] {
-        let tdx_ok = match level.tcb.tdxtcbcomponents.as_ref() {
-            Some(tdx_comps) => tdx_comps
-                .iter()
-                .zip(tee_tcb_svn.iter())
-                .all(|(comp, &svn)| svn >= comp.svn),
-            // When tdxtcbcomponents is absent the level applies universally
-            None => true,
-        };
-        if tdx_ok {
-            let tcb_status = parse_tcb_status(&level.tcb_status)?;
-            return Ok(DcapVerificationStatus {
-                tcb_status,
-                fmspc,
-                advisory_ids: level.advisory_ids.clone(),
-                collateral_expired,
-                qe_tcb_status: None,
-            });
+impl TcbInfoJson {
+    /// Grades TCB levels only; the verifier checks the module identity, QE
+    /// identity and a TDX 1.5 quote's current vector.
+    pub(super) fn status(
+        &self,
+        tee_tcb_svn: &[u8; 16],
+        pck: &PckExtension,
+        now: i64,
+    ) -> Result<DcapVerificationStatus> {
+        // Check if collateral has expired (nextUpdate is in the past)
+        let collateral_expired = self
+            .next_update
+            .as_deref()
+            .and_then(|ts| {
+                // Intel PCS uses ISO 8601: "2024-03-07T00:00:00Z"
+                // Try common formats
+                chrono_parse_is_past(ts, now)
+            })
+            .unwrap_or(false);
+        if collateral_expired {
+            log::warn!("TCB Info collateral has expired (nextUpdate in the past)");
         }
+
+        let fmspc = hex::encode(pck.fmspc);
+        if self.version != 3
+            || self.tcb_type != 0
+            || !self.pce_id.eq_ignore_ascii_case(&hex::encode(pck.pce_id))
+        {
+            return Err(AttestationError::CertChainError(
+                "TCB Info format or PCE ID does not match the quote".into(),
+            ));
+        }
+
+        let (platform_status, mut advisory_ids) = self.platform_grade(tee_tcb_svn, pck)?;
+        let module_tcb_status = match self.module_identity(tee_tcb_svn[1])? {
+            Some(identity) => {
+                let (status, module_advisory_ids) = identity.status(tee_tcb_svn[0])?;
+                add_advisory_ids(&mut advisory_ids, module_advisory_ids);
+                Some(status)
+            }
+            None => None,
+        };
+        Ok(DcapVerificationStatus {
+            tcb_status: module_tcb_status.map_or(platform_status, |module| {
+                combine_tcb_status(platform_status, module)
+            }),
+            module_tcb_status,
+            fmspc,
+            advisory_ids,
+            collateral_expired,
+            current_tcb_status: None,
+            qe_tcb_status: None,
+        })
     }
 
-    Ok(no_matching_level(fmspc, collateral_expired))
-}
-
-/// The status of a TCB below every listed level: a genuine fact about the
-/// machine, left to the caller's accepted statuses.
-fn no_matching_level(fmspc: String, collateral_expired: bool) -> DcapVerificationStatus {
-    log::warn!("TDX TCB is below every level in the TCB Info");
-    DcapVerificationStatus {
-        tcb_status: TdxTcbStatus::NoMatchingLevel,
-        fmspc,
-        advisory_ids: Vec::new(),
-        collateral_expired,
-        qe_tcb_status: None,
+    /// The status and advisory IDs of the first level the platform meets, or
+    /// `NoMatchingLevel`, left to the caller's accepted statuses.
+    fn platform_grade(
+        &self,
+        tee_tcb_svn: &[u8; 16],
+        pck: &PckExtension,
+    ) -> Result<(TdxTcbStatus, Vec<String>)> {
+        let level = self.tcb_levels.iter().find(|level| {
+            level
+                .tcb
+                .matches_platform(&pck.sgx_tcb_svns, pck.pce_svn, tee_tcb_svn)
+        });
+        match level {
+            Some(level) => Ok((
+                parse_tcb_status(&level.tcb_status)?,
+                level.advisory_ids.clone(),
+            )),
+            None => {
+                log::warn!("TDX TCB is below every level in the TCB Info");
+                Ok((TdxTcbStatus::NoMatchingLevel, Vec::new()))
+            }
+        }
     }
 }
 
@@ -985,6 +1010,7 @@ struct QeIdentityEnvelope<'a> {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnclaveIdentityFields {
+    version: u32,
     mrsigner: String,
     isvprodid: u16,
     miscselect: String,
@@ -999,6 +1025,16 @@ struct EnclaveIdentityFields {
 struct QeIdentityTcbLevel {
     tcb: QeIdentityTcb,
     tcb_status: String,
+    #[serde(rename = "advisoryIDs", default)]
+    advisory_ids: Vec<String>,
+}
+
+/// The status and advisory IDs of the first level whose ISVSVN `svn` meets.
+fn grade(levels: &[QeIdentityTcbLevel], svn: u16) -> Result<(TdxTcbStatus, &[String])> {
+    match levels.iter().find(|level| svn >= level.tcb.isvsvn) {
+        Some(level) => Ok((parse_tcb_status(&level.tcb_status)?, &level.advisory_ids)),
+        None => Ok((TdxTcbStatus::NoMatchingLevel, &[])),
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1065,6 +1101,11 @@ pub fn parse_qe_identity(qe_identity_json: &[u8]) -> Result<QeIdentity> {
 
     let identity: EnclaveIdentityFields = serde_json::from_str(envelope.enclave_identity.get())
         .map_err(|e| AttestationError::CertChainError(format!("QE Identity fields parse: {e}")))?;
+    if identity.version != 2 {
+        return Err(AttestationError::CertChainError(
+            "unsupported TD QE Identity version".into(),
+        ));
+    }
     fn bytes<const N: usize>(hex_value: &str, name: &str) -> Result<[u8; N]> {
         hex::decode(hex_value)
             .ok()
@@ -1087,7 +1128,7 @@ pub fn parse_qe_identity(qe_identity_json: &[u8]) -> Result<QeIdentity> {
 }
 
 /// Check the quote's Quoting Enclave against Intel's QE Identity and return
-/// the QE's TCB status.
+/// the QE's TCB status, with the advisory IDs of the level that grades it.
 ///
 /// MRSIGNER, ISVPRODID, MISCSELECT and ATTRIBUTES must match: a mismatch
 /// means the quote was not produced by Intel's QE (`Err`). The ISVSVN only
@@ -1095,7 +1136,10 @@ pub fn parse_qe_identity(qe_identity_json: &[u8]) -> Result<QeIdentity> {
 /// is a value for the caller's accepted statuses.
 ///
 /// `qe_report_body`: 384-byte QE report body from the quote auth data.
-pub fn check_qe_report(qe_report_body: &[u8], identity: &QeIdentity) -> Result<TdxTcbStatus> {
+pub(super) fn grade_qe_report<'a>(
+    qe_report_body: &[u8],
+    identity: &'a QeIdentity,
+) -> Result<(TdxTcbStatus, &'a [String])> {
     if qe_report_body.len() < QE_REPORT_BODY_SIZE {
         return Err(AttestationError::QuoteParseFailed(format!(
             "QE report body too short: {} bytes, expected {}",
@@ -1153,34 +1197,36 @@ pub fn check_qe_report(qe_report_body: &[u8], identity: &QeIdentity) -> Result<T
         ));
     }
 
-    // The first level whose ISVSVN the QE meets grades it.
-    match identity
-        .tcb_levels
-        .iter()
-        .find(|level| qe_isvsvn >= level.tcb.isvsvn)
-    {
-        Some(level) => parse_tcb_status(&level.tcb_status),
-        None => {
-            log::warn!("QE ISVSVN {qe_isvsvn} is below every level in the QE Identity");
-            Ok(TdxTcbStatus::NoMatchingLevel)
-        }
+    let (status, advisory_ids) = grade(&identity.tcb_levels, qe_isvsvn)?;
+    if status == TdxTcbStatus::NoMatchingLevel {
+        log::warn!("QE ISVSVN {qe_isvsvn} is below every level in the QE Identity");
     }
+    Ok((status, advisory_ids))
 }
 
 /// The platform TCB status adjusted for the QE's TCB status, as Intel's QVL
-/// combines them: a revoked or unlisted QE wins, and an out-of-date QE makes
-/// the platform out of date.
+/// combines them: `Revoked` on either side wins, then `NoMatchingLevel`, and
+/// an out-of-date QE makes the platform out of date.
 pub fn combine_tcb_status(platform: TdxTcbStatus, qe: TdxTcbStatus) -> TdxTcbStatus {
     use TdxTcbStatus::*;
     match (platform, qe) {
-        (Revoked | NoMatchingLevel, _) => platform,
-        (_, Revoked | NoMatchingLevel) => qe,
+        (Revoked, _) | (_, Revoked) => Revoked,
+        (NoMatchingLevel, _) | (_, NoMatchingLevel) => NoMatchingLevel,
         (UpToDate | SWHardeningNeeded, OutOfDate | OutOfDateConfigurationNeeded) => OutOfDate,
         (
             ConfigurationNeeded | ConfigurationAndSWHardeningNeeded,
             OutOfDate | OutOfDateConfigurationNeeded,
         ) => OutOfDateConfigurationNeeded,
         _ => platform,
+    }
+}
+
+/// Appends the IDs in `more` that `ids` does not list yet, keeping their order.
+pub(super) fn add_advisory_ids(ids: &mut Vec<String>, more: &[String]) {
+    for id in more {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
     }
 }
 
@@ -1506,20 +1552,19 @@ mod tests {
     fn test_extract_pck_tcb_components_v4() {
         let body_end = body_end_v4();
         let auth = parse_auth_data(V4_QUOTE, body_end).unwrap();
-        let result = extract_pck_tcb_components_from_der(
-            &parse_pem_to_der(auth.pck_cert_chain_pem).unwrap(),
-        );
+        let result = PckExtension::of(&parse_pem_to_der(auth.pck_cert_chain_pem).unwrap());
         assert!(
             result.is_ok(),
             "should extract PCK TCB components: {:?}",
             result.err()
         );
-        let (compsvn, pcesvn) = result.unwrap();
+        let pck = result.unwrap();
         // At least some components should be non-zero in a real cert
         assert!(
-            compsvn.iter().any(|&v| v != 0) || pcesvn != 0,
+            pck.sgx_tcb_svns.iter().any(|&v| v != 0) || pck.pce_svn != 0,
             "TCB components should not all be zero"
         );
+        assert_eq!(pck.pce_id, [0, 0]);
     }
 
     #[test]
@@ -1643,7 +1688,32 @@ mod tests {
         let mut json: serde_json::Value = serde_json::from_slice(IDENTITY).unwrap();
         json["enclaveIdentity"]["tcbLevels"] = levels;
         let identity = parse_qe_identity(&serde_json::to_vec(&json).unwrap()).unwrap();
-        check_qe_report(auth.qe_report_body, &identity)
+        grade_qe_report(auth.qe_report_body, &identity).map(|(status, _)| status)
+    }
+
+    #[test]
+    fn authenticated_tcb_info_grades_the_module_named_by_the_quote() {
+        use TdxTcbStatus::*;
+        let info = TcbInfoJson::parse(include_bytes!(
+            "../../../test_data/collateral/2026-10-14/tcb_info_00a06d080000.json"
+        ))
+        .unwrap();
+        let mut body = super::super::verify::parse_tdx_quote(include_bytes!(
+            "../../../test_data/tdx_quote_00a06d080000.dat"
+        ))
+        .unwrap()
+        .body;
+        info.check_module_identity(&body).unwrap();
+        let module = info.module_identity(body.tee_tcb_svn[1]).unwrap().unwrap();
+        assert_eq!(module.status(5).unwrap().0, UpToDate);
+        assert_eq!(module.status(4).unwrap().0, OutOfDate);
+        assert_eq!(module.status(2).unwrap().0, NoMatchingLevel);
+        body.seam_attributes[0] ^= 1;
+        assert!(info.check_module_identity(&body).is_err());
+        body.seam_attributes = [0; 8];
+        body.mrsigner_seam[0] ^= 1;
+        assert!(info.check_module_identity(&body).is_err());
+        assert!(info.module_identity(0xff).is_err());
     }
 
     #[test]
@@ -1682,5 +1752,20 @@ mod tests {
             NoMatchingLevel
         );
         assert_eq!(combine_tcb_status(Revoked, OutOfDate), Revoked);
+        assert_eq!(combine_tcb_status(NoMatchingLevel, Revoked), Revoked);
+    }
+
+    #[test]
+    fn a_certificate_is_valid_from_not_before_through_not_after() {
+        let file = include_bytes!("../../../test_data/collateral/2026-10-14/tcb_signing_chain.pem");
+        let signer = &parse_pem_to_der(file).unwrap()[0];
+        let (_, cert) = X509Certificate::from_der(signer).unwrap();
+        let start = cert.validity().not_before.timestamp();
+        let end = cert.validity().not_after.timestamp();
+        let check = |at| verify_cert_validity_period(signer, TCB_SIGNING, at);
+        assert!(check(start - 1).is_err());
+        assert!(check(start).is_ok());
+        assert!(check(end).is_ok());
+        assert!(check(end + 1).is_err());
     }
 }

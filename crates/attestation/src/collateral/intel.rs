@@ -37,6 +37,8 @@ pub struct QeIdentity {
 /// The CRL of an Intel PCK CA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PckCrl {
+    /// The Intel PCK CA certificate that verified this CRL, DER.
+    pub signer: Vec<u8>,
     /// The CRL, DER.
     pub der: Vec<u8>,
     pub ca: PckCa,
@@ -211,13 +213,14 @@ impl Collateral for PckCrl {
     /// DER or PEM.
     fn verify(crl: &[u8], issuer_chain: Option<&str>, &ca: &PckCa) -> Result<Self> {
         let pem = chain(issuer_chain)?;
-        let issuers = dcap::parse_pem_to_der(pem)?;
-        let issuer = issuers
-            .first()
+        let signer = dcap::parse_pem_to_der(pem)?
+            .into_iter()
+            .next()
             .ok_or_else(|| refused("empty issuer chain"))?;
-        let (der, this_update, next_update, number) = dcap::check_crl(crl, issuer, "PCK CRL")?;
+        let (der, this_update, next_update, number) = dcap::check_crl(crl, &signer, "PCK CRL")?;
         dcap::verify_signing_cert_chain(pem, this_update, ca.signer())?;
         Ok(Self {
+            signer,
             der,
             ca,
             this_update,
