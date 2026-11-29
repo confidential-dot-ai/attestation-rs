@@ -491,9 +491,25 @@ async fn verify_checks_gcp_launch_endorsement() {
     assert_eq!(json["passed"], true);
 
     state.verifier = held_verifier(OTHER_BUILD);
-    let (status, json) = post_verify(state, body).await;
+    let (status, json) = post_verify(state.clone(), body.clone()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(json["error"], "verification_failed");
+
+    // The v0.6.0 shape has no field for the endorsement: it is in the status.
+    let mut params = body;
+    params.as_object_mut().unwrap().remove("policies");
+    params["params"] =
+        serde_json::json!({ "expected_report_data": BASE64.encode(&QUOTE[568..632]) });
+    let (status, json) = post_verify(state, params.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert!(json["message"].as_str().unwrap().contains("endorsement"));
+    let mut state = test_state();
+    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    let (status, json) = post_verify(state, params).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["result"]["platform"], "gcp-tdx");
+    assert_eq!(json["result"]["report_data_match"], true);
+    assert!(json["result"].get("endorsement_match").is_none());
 }
 
 #[tokio::test]

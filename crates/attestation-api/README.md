@@ -138,12 +138,16 @@ service can be upgraded before its clients. Such a request carries a flat
 
 The policy is for the request's `platform` alone, with the defaults for
 everything `params` cannot say, and the server restrictions above apply. The
+platform is any this service verifies but `dstack`, which is a 400. The
 answer is `{ "result": ... }` in that contract's shape: `signature_valid`,
 `platform`, `claims` (GPU claims under `claims.nvidia_gpu`),
-`collateral_verified`, `tcb_status` and a `*_match` field for each check asked
-for. There is no `passed` field: **for a `params` request, HTTP 200 does mean
-passed**. Errors have that contract's two answers: a result that did not pass,
-like any other refusal by the verifier, is a 422 `verification_failed`, and
+`collateral_verified`, `tcb_status` on TDX and the `*_match` fields.
+`report_data_match` and `init_data_match` are always there, `null` when the
+check was not asked for; the others are left out then. There is no `passed`
+field: **for a `params` request, HTTP 200 does mean passed**, and no other
+status is a result. Errors have that contract's two answers: a result that did
+not pass, like any other refusal by the verifier, is a 422
+`verification_failed`, and
 collateral the service could not get is a 502 `cert_fetch_failed`. Which of the
 two an upstream failure gets is the current verifier's judgement. A body that
 does not parse is a 400 `bad_request`, where it was a plain-text 422.
