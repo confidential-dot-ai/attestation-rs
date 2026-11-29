@@ -364,7 +364,15 @@ fn failed_rules(verified: &Verified) -> Vec<String> {
             rule(held(r.min_tcb_met), "the TCB is below min_tcb");
             rule(held(r.crl_ok), "the report's certificate chain is revoked");
             rule(!r.migrate_ma, "the guest policy allows a migration agent");
-            rule(r.vmpl <= r.max_vmpl, "the report is not from VMPL 0");
+            rule(
+                held(r.measurement_registers_match),
+                "the measurement registers do not match",
+            );
+            let (vmpl, max) = (r.vmpl, r.max_vmpl);
+            rule(
+                vmpl <= max,
+                &format!("the report is from VMPL {vmpl}, above {max}"),
+            );
         }
         None => {}
     }
@@ -595,7 +603,8 @@ mod tests {
             let (platform, pointer) = case.split_at(3);
             let failed = verified(platform, |v| *v.pointer_mut(pointer).unwrap() = value);
             match Response::of(failed) {
-                Err(ApiError::Refused(m)) => assert!(!m.is_empty(), "{case}"),
+                // The rule is named: the fallback message would hide it.
+                Err(ApiError::Refused(m)) => assert!(!m.contains("did not satisfy"), "{case}"),
                 other => panic!("{case}: {other:?}"),
             }
         }
@@ -609,13 +618,15 @@ mod tests {
             Err(ApiError::Verification(e)) => assert!(e.is_retryable(), "{e}"),
             other => panic!("{other:?}"),
         }
-        let unendorsed = verified("tdx", |v| {
-            v["platform"] = json!("gcp-tdx");
-            v["endorsement_match"] = json!(false);
-        });
-        match Response::of(unendorsed) {
-            Err(ApiError::Refused(m)) => assert!(m.contains("endorsement"), "{m}"),
-            other => panic!("{other:?}"),
+        for (family, platform) in [("tdx", "gcp-tdx"), ("snp", "gcp-snp")] {
+            let unendorsed = verified(family, |v| {
+                v["platform"] = json!(platform);
+                v["endorsement_match"] = json!(false);
+            });
+            match Response::of(unendorsed) {
+                Err(ApiError::Refused(m)) => assert!(m.contains("endorsement"), "{m}"),
+                other => panic!("{platform}: {other:?}"),
+            }
         }
     }
 }
