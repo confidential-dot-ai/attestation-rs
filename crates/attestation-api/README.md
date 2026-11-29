@@ -142,6 +142,8 @@ platform is any this service verifies but `dstack`, which is a 400. The
 answer is `{ "result": ... }` in that contract's shape: `signature_valid`,
 `platform`, `claims` (GPU claims under `claims.nvidia_gpu`),
 `collateral_verified`, `tcb_status` on TDX and the `*_match` fields.
+`collateral_verified` says that the revocation lists, and on TDX the TCB
+status, were evaluated and held.
 `report_data_match` and `init_data_match` are always there, `null` when the
 check was not asked for; the others are left out then. There is no `passed`
 field: **for a `params` request, HTTP 200 does mean passed**, and no other
