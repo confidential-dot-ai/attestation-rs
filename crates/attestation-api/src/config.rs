@@ -332,6 +332,8 @@ pub struct AttestationConfig {
     pub allow_revoked_or_unlisted_tcb: bool,
     /// If false, requests with `max_vmpl` above 0 are rejected.
     pub allow_nonzero_vmpl: bool,
+    /// If false, `/verify` requests in the v0.6.0 `params` shape are rejected.
+    pub allow_legacy_params: bool,
     /// TDX quote generation method: "auto", "vsock", or "configfs".
     /// - "auto": try vsock first (~2-4ms), fall back to ConfigFS TSM (~1015ms).
     /// - "vsock": direct AF_VSOCK to QGS only. Requires vhost-vsock-pci + QGS.
@@ -379,6 +381,7 @@ impl Default for AttestationConfig {
             allow_debug: false,
             allow_revoked_or_unlisted_tcb: false,
             allow_nonzero_vmpl: false,
+            allow_legacy_params: true,
             tdx_quote_method: "auto".to_string(),
         }
     }

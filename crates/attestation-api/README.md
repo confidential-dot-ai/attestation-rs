@@ -121,17 +121,70 @@ old evidence and ask for a new token. The relying party must validate the token
 and compare `policy.<platform>.report_data` with its own outstanding challenge,
 where `<platform>` is the token's platform claim.
 
+### The v0.6.0 request shape
+
+`/verify` also answers requests in the contract of release v0.6.0, so the
+service can be upgraded before its clients. Such a request carries a flat
+`params` object in place of `policies`:
+
+| `params` field | Checked as |
+| --- | --- |
+| `expected_report_data` | `report_data` |
+| `expected_init_data_hash` | `init_data` on TDX, `host_data` on SNP |
+| `expected_mrtd`, `expected_rtmr0`–`expected_rtmr3` | `mrtd`, `rtmr0`–`rtmr3`, one value each; TDX only |
+| `expected_launch_digest` | `launch_digest`, one value; SNP only |
+| `allow_debug`, `min_tcb` | The same; `min_tcb` is SNP only |
+| `nvidia_gpu_user_nonce`, `nvidia_gpu_required`, `nvidia_gpu_expected_archs` | `nvidia_gpu.user_nonce`, `required`, `expected_archs`; only `required` demands a GPU bundle |
+
+The policy is for the request's `platform` alone, with the defaults for
+everything `params` cannot say, and the server restrictions above apply. The
+answer is `{ "result": ... }` in that contract's shape: `signature_valid`,
+`platform`, `claims` (GPU claims under `claims.nvidia_gpu`),
+`collateral_verified`, `tcb_status` and a `*_match` field for each check asked
+for. There is no `passed` field: **for a `params` request, HTTP 200 does mean
+passed**. Errors have that contract's two answers: a result that did not pass,
+like any other refusal by the verifier, is a 422 `verification_failed`, and
+collateral the service could not get is a 502 `cert_fetch_failed`. Which of the
+two an upstream failure gets is the current verifier's judgement. A body that
+does not parse is a 400 `bad_request`, where it was a plain-text 422.
+
+It is the same verifier, so its current rules apply in full, among them the
+[SNP behavior changes](../../docs/migration.md#snp-behavior-changes) and, on
+GCP, a firmware endorsement that must match. One rule is not carried over, the
+7-day grace period for collateral: a `params` request that would pass on a
+piece past its `nextUpdate` is a 502 `cert_fetch_failed`, to retry while the
+service refetches the piece. v0.6.0 refused a revocation list past it, and
+`collateral_verified` cannot say that one was used.
+
+Two values in the answer follow the verifier. On TDX, `tcb_status.tcb_status`
+is the platform's status combined with the quoting enclave's, which the added
+`tcb_status.qe_tcb_status` gives; v0.6.0 reported the platform's alone. A GPU
+device's `arch` is what its signed model names, or `null`; v0.6.0 fell back to
+what the request claimed. The contract itself differs from v0.6.0 only by
+refusing more:
+
+- TDX TCB Info past its `nextUpdate` is that 502, where it was accepted with
+  `tcb_status.collateral_expired` set;
+- an unknown member in `params` or beside it is a 400, where it was ignored;
+- `min_tcb.fmc` is enforced and `min_tcb` on TDX is a 422, where both were
+  ignored;
+- a request with neither `params` nor `policies` allows no platform, where it
+  was verified with no checks;
+- `issue_token` and attached `collateral` require `policies`.
+
+Set `attestation.allow_legacy_params = false` to refuse `params` with a 400.
+
 ## Errors and collateral
 
 | Response | Meaning |
 | --- | --- |
-| 200 | Evaluated; inspect `passed` |
+| 200 | Evaluated; inspect `passed` (a `params` request: passed) |
 | 400 `bad_request` | Malformed request or invalid/disallowed params |
 | 401 | Missing/incorrect configured bearer token |
 | 413 `payload_too_large` | Body exceeds 1 MiB |
 | 415 `unsupported_media_type` | Missing JSON content type |
 | 422 `platform_not_allowed` | No policy for the evidence platform |
-| 422 `verification_failed` | Evidence/collateral cannot be verified |
+| 422 `verification_failed` | Evidence/collateral cannot be verified, or a `params` request did not pass |
 | 502 `collateral_unavailable` | Missing collateral could not be fetched (or not within `verify.fetch_deadline_ms`); bounded retry may help |
 | 503 `overloaded` | The queue is full, no worker was free within `verify.queue_deadline_ms`, or the request outlived its total deadline |
 

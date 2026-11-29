@@ -1520,3 +1520,264 @@ async fn slow_headers_are_cut_off_and_connections_past_the_cap_wait() {
     let cut_off = slow.read(&mut [0; 64]).await.unwrap_or(0) == 0;
     assert!(cut_off, "the slow client is cut off");
 }
+
+// --- The v0.6.0 `params` contract ---
+
+/// The TDX fixture's pins in the v0.6.0 request shape, all of them correct.
+fn tdx_v4_params() -> serde_json::Value {
+    let pin = |at: usize| BASE64.encode(&TDX_V4_QUOTE[at..at + 48]);
+    json!({ "allow_debug": true, "expected_report_data": tdx_v4_report_data(),
+        "expected_init_data_hash": pin(232), "expected_mrtd": pin(184), "expected_rtmr0": pin(376),
+        "expected_rtmr1": pin(424), "expected_rtmr2": pin(472), "expected_rtmr3": pin(520) })
+}
+
+async fn post_tdx_params(params: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let state = offline_state_with(|c| c.attestation.allow_debug = true);
+    let body = json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "params": params });
+    post_verify(state, body).await
+}
+
+#[tokio::test]
+async fn params_get_the_v0_6_0_answer_from_the_same_verifier() {
+    let (status, json) = post_tdx_params(tdx_v4_params()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json.as_object().unwrap().len(), 1, "{json}");
+    let result = &json["result"];
+    for held in [
+        "signature_valid",
+        "collateral_verified",
+        "report_data_match",
+        "init_data_match",
+        "mrtd_match",
+        "rtmr0_match",
+        "rtmr1_match",
+        "rtmr2_match",
+        "rtmr3_match",
+    ] {
+        assert_eq!(result[held], true, "{held}");
+    }
+    assert_eq!(result["platform"], "tdx");
+    assert_eq!(result["tcb_status"]["tcb_status"], "OutOfDate");
+
+    let state = offline_state_with(|c| c.attestation.allow_debug = true);
+    let policies = json!({ "tdx": { "allow_debug": true } });
+    let body = json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "policies": policies });
+    let (_, current) = post_verify(state, body).await;
+    assert_eq!(result["claims"], current["result"]["claims"]);
+    assert_eq!(result["tcb_status"], current["result"]["tcb_status"]);
+}
+
+#[tokio::test]
+async fn params_that_do_not_hold_are_a_422_not_a_result() {
+    let wrong = BASE64.encode([0x5au8; 48]);
+    let mut cases = vec![("allow_debug", json!(false))];
+    for pin in [
+        "expected_report_data",
+        "expected_init_data_hash",
+        "expected_mrtd",
+        "expected_rtmr0",
+        "expected_rtmr1",
+        "expected_rtmr2",
+        "expected_rtmr3",
+        "expected_launch_digest",
+    ] {
+        cases.push((pin, json!(wrong)));
+    }
+    cases.push((
+        "min_tcb",
+        json!({ "bootloader": 0, "tee": 0, "snp": 0, "microcode": 0 }),
+    ));
+    cases.push(("nvidia_gpu_required", json!(true)));
+    for (name, value) in cases {
+        let mut params = tdx_v4_params();
+        params[name] = value;
+        let (status, json) = post_tdx_params(params).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {json}");
+        assert_eq!(json["error"], "verification_failed", "{name}");
+        assert!(json.get("result").is_none(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn params_are_refused_where_the_contract_does_not_reach() {
+    let body = |extra: serde_json::Value| {
+        let mut body =
+            json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "params": tdx_v4_params() });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let allow_debug = |c: &mut Config| c.attestation.allow_debug = true;
+    for (extra, state, want) in [
+        (
+            json!({ "policies": { "tdx": {} } }),
+            offline_state_with(allow_debug),
+            "not both",
+        ),
+        (
+            json!({ "params": null, "policies": { "tdx": { "allow_debug": true } } }),
+            offline_state_with(allow_debug),
+            "params: invalid type: null",
+        ),
+        (
+            json!({ "params": [] }),
+            offline_state_with(allow_debug),
+            "params: invalid type: sequence",
+        ),
+        (
+            json!({ "request_id": "1" }),
+            offline_state_with(allow_debug),
+            "unknown field `request_id`",
+        ),
+        (
+            json!({ "issue_token": true }),
+            offline_state_with(allow_debug),
+            "issue_token requires policies",
+        ),
+        (
+            json!({ "collateral": [] }),
+            offline_state_with(allow_debug),
+            "collateral requires policies",
+        ),
+        (
+            json!({}),
+            offline_state_with(|_| {}),
+            "allow_debug is disabled by server configuration",
+        ),
+        (
+            json!({}),
+            offline_state_with(|c| c.attestation.allow_legacy_params = false),
+            "params is disabled by server configuration",
+        ),
+    ] {
+        let (status, json) = post_verify(state, body(extra)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{want}: {json}");
+        assert_eq!(json["error"], "bad_request", "{want}");
+        assert!(json["message"].as_str().unwrap().contains(want), "{json}");
+    }
+    let (status, json) =
+        post_tdx_params(json!({ "allow_debug": true, "expected_pcr8": "AA==" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+}
+
+#[tokio::test]
+async fn snp_params_get_the_v0_6_0_answer() {
+    let base = vendor(vec![
+        ("/crl", 200, GENOA_CRL.to_vec()),
+        ("/Genoa/", 200, SNP_VCEK.to_vec()),
+    ])
+    .await;
+    let pin = |at: std::ops::Range<usize>| BASE64.encode(&SNP_REPORT[at]);
+    let params = json!({ "expected_report_data": pin(0x50..0x90), "expected_init_data_hash": pin(0xc0..0xe0),
+        "expected_launch_digest": pin(0x90..0xc0),
+        "min_tcb": { "bootloader": 0, "tee": 0, "snp": 0, "microcode": 0 } });
+    let post = |params: serde_json::Value| {
+        let mut body = snp_body(false);
+        body.as_object_mut().unwrap().remove("policies");
+        body["params"] = params;
+        post_verify(online_state(&base), body)
+    };
+    let (status, json) = post(params.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let result = &json["result"];
+    for held in [
+        "signature_valid",
+        "collateral_verified",
+        "report_data_match",
+        "init_data_match",
+        "launch_digest_match",
+    ] {
+        assert_eq!(result[held], true, "{held}");
+    }
+    assert_eq!(result["platform"], "snp");
+    assert_eq!(result["claims"]["tcb"]["type"], "Snp");
+
+    let wrong = BASE64.encode([0x5au8; 48]);
+    for (name, value) in [
+        ("expected_report_data", json!(wrong)),
+        (
+            "expected_init_data_hash",
+            json!(BASE64.encode([0x5au8; 32])),
+        ),
+        ("expected_launch_digest", json!(wrong)),
+        ("expected_mrtd", json!(wrong)),
+        ("expected_rtmr3", json!(wrong)),
+        (
+            "min_tcb",
+            json!({ "bootloader": 255, "tee": 0, "snp": 0, "microcode": 0 }),
+        ),
+        (
+            "min_tcb",
+            json!({ "bootloader": 0, "tee": 0, "snp": 0, "microcode": 0, "fmc": 1 }),
+        ),
+    ] {
+        let mut params = params.clone();
+        params[name] = value;
+        let (status, json) = post(params).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {json}");
+        assert_eq!(json["error"], "verification_failed", "{name}");
+    }
+}
+
+/// A revocation list a day past its nextUpdate passes for `policies`, marked
+/// stale; `params` cannot say so, and answers that the caller is to retry.
+#[tokio::test]
+async fn params_take_no_collateral_past_its_next_update() {
+    let base = vendor(vec![
+        ("/crl", 200, GENOA_CRL.to_vec()),
+        ("/Genoa/", 200, SNP_VCEK.to_vec()),
+    ])
+    .await;
+    let state = || {
+        let mut state = test_state();
+        // 2026-11-10 01:00Z; the list's nextUpdate is 2026-11-09 01:00Z.
+        let ctx = attestation::Context::new().with_test_vendor(&base);
+        state.verifier = Arc::new(attestation::Verifier::new(ctx.at(1_794_272_400).unwrap()));
+        state
+    };
+    let (status, json) = post_verify(state(), snp_body(false)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["passed"], true, "{json}");
+    let stale = |c: &serde_json::Value| c["stale"] == true && c["current"] == false;
+    let used = json["result"]["collateral"].as_array().unwrap();
+    assert!(used.iter().any(stale), "{json}");
+
+    let mut body = snp_body(false);
+    body.as_object_mut().unwrap().remove("policies");
+    body["params"] = json!({});
+    let (status, json) = post_verify(state(), body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert_eq!(json["error"], "cert_fetch_failed");
+    assert!(json["message"].as_str().unwrap().contains("nextUpdate"));
+}
+
+/// The request a node sends for its GPUs: the bundle and its nonce reach
+/// NRAS, and an upstream that cannot be fetched from keeps its v0.6.0 code.
+#[tokio::test]
+async fn gpu_params_reach_nras_and_an_upstream_failure_keeps_its_code() {
+    let body = || {
+        let mut body = gpu_body(&["HOPPER"]);
+        body.as_object_mut().unwrap().remove("policies");
+        let nonce = tdx_v4_report_data();
+        body["params"] = json!({ "allow_debug": true, "expected_report_data": nonce,
+            "nvidia_gpu_user_nonce": nonce, "nvidia_gpu_required": true });
+        body
+    };
+    let (base, posts) = fake(StatusCode::OK, Duration::ZERO, Duration::ZERO, &nras_kid()).await;
+    let (status, json) = post_verify(online_held_state(&base, |_| {}), body()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(json["error"], "verification_failed");
+    let posts = posts.lock().unwrap().clone();
+    assert!(
+        posts.len() == 1 && posts[0].contains("EVIDENCE-0"),
+        "{posts:?}"
+    );
+
+    let (base, _) = fake(StatusCode::OK, Duration::ZERO, Duration::ZERO, "next").await;
+    let (status, json) = post_verify(online_held_state(&base, |_| {}), body()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert_eq!(json["error"], "cert_fetch_failed");
+    let (_, json) = post_verify(online_held_state(&base, |_| {}), gpu_body(&["HOPPER"])).await;
+    assert_eq!(json["error"], "collateral_unavailable");
+}

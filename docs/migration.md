@@ -2,8 +2,11 @@
 
 This guide describes current main, not an announcement of a released version.
 Upgrade binaries and their clients together after selecting a released version;
-old request/result types are not wire-compatible. See the interface guides for
-complete examples rather than copying obsolete parameter names.
+old request/result types are not wire-compatible. The exception is the API
+service's `/verify`, which still answers the old request shape within the
+limits under [HTTP clients and operators](#http-clients-and-operators). See the
+interface guides for complete examples rather than copying obsolete parameter
+names.
 
 ## Rust
 
@@ -51,7 +54,11 @@ or grace flags. [CLI guide](../crates/attestation-cli/README.md).
 
 ## HTTP clients and operators
 
-- Replace top-level `params` with `policies` keyed by accepted platform.
+- Replace top-level `params` with `policies` keyed by accepted platform. Until
+  a client does, `/verify` answers its `params` requests in
+  [the v0.6.0 shape](../crates/attestation-api/README.md#the-v060-request-shape),
+  unless `attestation.allow_legacy_params = false`. A client that asks for a
+  token must migrate first: `issue_token` requires `policies`.
 - Move `expected_report_data` to `<platform>.report_data`, `expected_mrtd` to
   `mrtd`, `expected_rtmrN` to `rtmrN`, and `expected_launch_digest` to
   `launch_digest`. Init-data policy is `init_data` for TDX, `host_data` for SNP.
