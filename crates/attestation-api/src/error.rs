@@ -21,6 +21,11 @@ pub enum ApiError {
     #[error("invalid request: {0}")]
     Body(#[from] JsonRejection),
 
+    /// Genuine evidence that did not satisfy a request in the v0.6.0 `params`
+    /// shape, where that is an error and not a result.
+    #[error("verification failed: {0}")]
+    Refused(String),
+
     #[error("token issuer not configured")]
     TokenNotConfigured,
 
@@ -42,7 +47,22 @@ struct ErrorBody {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        self.respond(false)
+    }
+}
+
+impl ApiError {
+    /// The response. With `in_params`, to a request in the v0.6.0 `params`
+    /// shape: the same response under the error code of that contract.
+    pub(crate) fn respond(self, in_params: bool) -> Response {
         let (status, error_key) = match &self {
+            // v0.6.0 had two answers to a verifier error, whatever its kind.
+            ApiError::Verification(AttestationError::CollateralUnavailable { .. }) if in_params => {
+                (StatusCode::BAD_GATEWAY, "cert_fetch_failed")
+            }
+            ApiError::Verification(_) if in_params => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "verification_failed")
+            }
             // Collateral this service could not fetch, so it is the upstream that
             // failed and not the submitted evidence. Retryable.
             ApiError::Verification(AttestationError::CollateralUnavailable { .. }) => {
@@ -54,7 +74,9 @@ impl IntoResponse for ApiError {
             ApiError::Verification(AttestationError::PlatformNotAllowed(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "platform_not_allowed")
             }
-            ApiError::Verification(_) => (StatusCode::UNPROCESSABLE_ENTITY, "verification_failed"),
+            ApiError::Verification(_) | ApiError::Refused(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "verification_failed")
+            }
             ApiError::NoPlatform => (StatusCode::SERVICE_UNAVAILABLE, "no_platform"),
             ApiError::AttestNotAvailable => (StatusCode::BAD_REQUEST, "attest_not_available"),
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
@@ -130,6 +152,30 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(resp.headers()["retry-after"], "1");
         assert_eq!(error_key(resp).await, "collateral_unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_params_request_is_told_so_in_the_code_of_its_contract() {
+        let unavailable = |collateral: &str| {
+            ApiError::Verification(AttestationError::CollateralUnavailable {
+                collateral: collateral.into(),
+                retry_after: Some(7),
+                detail: "HTTP 429".into(),
+            })
+        };
+        let resp = unavailable("vcek genoa").respond(true);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(resp.headers()["retry-after"], "7");
+        assert_eq!(error_key(resp).await, "cert_fetch_failed");
+
+        let invalid = || ApiError::Verification(AttestationError::InvalidParams("x".into()));
+        assert_eq!(invalid().respond(false).status(), StatusCode::BAD_REQUEST);
+        let refused = ApiError::Refused("report_data mismatch".into());
+        for refused in [refused, invalid()] {
+            let resp = refused.respond(true);
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(error_key(resp).await, "verification_failed");
+        }
     }
 
     #[tokio::test]
