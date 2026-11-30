@@ -1,5 +1,6 @@
 pub mod attest;
 pub mod health;
+pub mod legacy;
 pub mod platform;
 pub mod token;
 pub mod verify;
