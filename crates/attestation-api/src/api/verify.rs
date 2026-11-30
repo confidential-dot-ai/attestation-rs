@@ -1,10 +1,12 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+use crate::api::legacy;
 use crate::config::{normalize_platform, AttestationConfig};
 use crate::error::ApiError;
 use crate::token::issuer::PassedVerification;
@@ -24,10 +26,38 @@ pub struct VerifyRequest {
     pub collateral: Option<Value>,
     /// Accepted platforms and their params. Evidence for a platform without an
     /// entry is refused. Issued tokens carry it as their `policy` claim.
-    #[serde(default, deserialize_with = "api_policies")]
-    pub policies: attestation::Policies,
+    #[serde(default, deserialize_with = "some_api_policies")]
+    pub policies: Option<attestation::Policies>,
+    /// The v0.6.0 request shape, in place of `policies`; see [`legacy`].
+    #[serde(default, deserialize_with = "object")]
+    pub params: Option<legacy::Params>,
     #[serde(default)]
     pub issue_token: bool,
+}
+
+/// A member that is present is a JSON object: `null` is not absence, and an
+/// array is not its fields in order.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    let object = Object(std::marker::PhantomData);
+    deserializer.deserialize_map(object).map(Some)
+}
+
+fn some_api_policies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<attestation::Policies>, D::Error> {
+    api_policies(deserializer).map(Some)
 }
 
 // Filter keys while streaming, so library serde still rejects duplicate keys.
@@ -77,6 +107,14 @@ fn api_policies<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(ApiPolicies)
 }
 
+/// What `/verify` answers: the shape of the contract the request was made in.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum VerifyAnswer {
+    Policies(VerifyResponse),
+    Params(legacy::Response),
+}
+
 #[derive(Serialize)]
 pub struct VerifyResponse {
     pub result: attestation::Verified,
@@ -90,16 +128,41 @@ pub struct VerifyResponse {
 pub async fn handler(
     State(state): State<AppState>,
     payload: Result<Json<VerifyRequest>, JsonRejection>,
-) -> Result<Json<VerifyResponse>, ApiError> {
-    let Json(req) = payload?;
+) -> Response {
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => return ApiError::from(rejection).into_response(),
+    };
+    // An error is answered in the contract of its request, as a result is.
+    let in_params = req.params.is_some();
+    match answer(state, req).await {
+        Ok(answer) => answer.into_response(),
+        Err(error) => error.respond(in_params),
+    }
+}
+
+async fn answer(state: AppState, req: VerifyRequest) -> Result<Json<VerifyAnswer>, ApiError> {
     let platform = canonical_platform(req.platform.as_deref())?;
-    check_server_floors(&req.policies, &state.config.attestation)?;
-    if req.issue_token
-        && req
-            .policies
-            .report_data(platform)
-            .is_none_or(<[u8]>::is_empty)
-    {
+    let (policies, in_params) = match (req.policies, req.params) {
+        (policies, None) => (policies.unwrap_or_default(), false),
+        (None, Some(params)) => {
+            legacy_allowed(&state.config.attestation, req.issue_token)?;
+            // That contract had no such member, and has no grace period for one.
+            if req.collateral.is_some() {
+                return Err(ApiError::BadRequest(
+                    "collateral requires policies, not params".to_string(),
+                ));
+            }
+            (legacy::policies(platform, params)?, true)
+        }
+        (Some(_), Some(_)) => {
+            return Err(ApiError::BadRequest(
+                "send policies or params, not both".to_string(),
+            ))
+        }
+    };
+    check_server_floors(&policies, &state.config.attestation)?;
+    if req.issue_token && policies.report_data(platform).is_none_or(<[u8]>::is_empty) {
         return Err(ApiError::BadRequest(format!(
             "issue_token requires a non-empty policies.{platform}.report_data"
         )));
@@ -113,8 +176,16 @@ pub async fn handler(
 
     // Verify offline on a worker. If collateral (or an NRAS answer) is
     // missing, fetch all of it once, then verify again offline.
-    let nonce = Vec::from(req.policies.report_data(platform).unwrap_or_default());
-    let (policies, token) = (Arc::new(req.policies), req.issue_token);
+    let nonce = Vec::from(policies.report_data(platform).unwrap_or_default());
+    let (policies, token) = (Arc::new(policies), req.issue_token);
+    let shaped = |verified: Result<VerifyResponse, ApiError>| {
+        let verified = verified?;
+        Ok(Json(if in_params {
+            VerifyAnswer::Params(legacy::Response::of(verified.result)?)
+        } else {
+            VerifyAnswer::Policies(verified)
+        }))
+    };
     let job = |evidence: Arc<Vec<u8>>, fetched: bool| {
         let (state, policies) = (state.clone(), policies.clone());
         let runtime = tokio::runtime::Handle::current();
@@ -123,11 +194,28 @@ pub async fn handler(
     let evidence = Arc::new(evidence_json);
     match state.admission.run(job(evidence.clone(), false)).await? {
         Err(ApiError::Verification(e)) if e.is_retryable() => {}
-        answer => return answer.map(Json),
+        verified => return shaped(verified),
     }
     let fetch = state.admission.fetch(&state.verifier, &evidence, nonce);
     let attached = Arc::new(fetch.await?);
-    state.admission.run(job(attached, true)).await?.map(Json)
+    shaped(state.admission.run(job(attached, true)).await?)
+}
+
+/// A request in the v0.6.0 shape is served unless the server config turns
+/// that contract off. Its token carried a result this service no longer
+/// produces, so a token needs `policies`.
+fn legacy_allowed(config: &AttestationConfig, issue_token: bool) -> Result<(), ApiError> {
+    if !config.allow_legacy_params {
+        return Err(ApiError::BadRequest(
+            "params is disabled by server configuration; send policies".to_string(),
+        ));
+    }
+    if issue_token {
+        return Err(ApiError::BadRequest(
+            "issue_token requires policies, not params".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Verify, and sign a token for a passing result when asked.
