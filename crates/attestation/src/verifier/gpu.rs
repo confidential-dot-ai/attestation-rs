@@ -1,9 +1,9 @@
 //! The NVIDIA GPU bundle an envelope may carry, verified next to its CPU evidence.
 
 use crate::{
-    collateral, platforms, AttestationError, AttestationEvidence, CollateralUsed, HeldResponse,
-    NvidiaGpuEvidenceBundle, NvidiaGpuParams, PlatformResult, PlatformType, Policies, Result,
-    Verified,
+    collateral, platforms, AttestationError, AttestationEvidence, CollateralUsed, Context,
+    HeldResponse, NvidiaGpuEvidenceBundle, NvidiaGpuParams, PlatformResult, PlatformType, Policies,
+    Result, Verified,
 };
 
 pub(super) fn check_request(envelope: &AttestationEvidence, policies: &Policies) -> Result<()> {
@@ -40,6 +40,7 @@ fn check_nonce_is_report_data(
 }
 
 pub(super) async fn verified(
+    ctx: &Context,
     platform: PlatformResult,
     mut used: Vec<CollateralUsed>,
     bundle: Option<NvidiaGpuEvidenceBundle>,
@@ -54,10 +55,11 @@ pub(super) async fn verified(
             collateral: used,
         });
     };
-    let (collateral, jwks) =
-        platforms::nvidia_gpu::gather_bundle(&bundle, params, store, now).await?;
-    let gpu = platforms::nvidia_gpu::verify_bundle(&bundle, params, &collateral, now)?;
-    used.push(jwks);
+    let (gpu, gpu_used) = ctx
+        .gpu_verification()
+        .verify(&bundle, params, store, now)
+        .await?;
+    used.extend(gpu_used);
     Ok(Verified {
         platform,
         gpu: Some(gpu),

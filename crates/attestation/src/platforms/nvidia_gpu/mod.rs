@@ -69,8 +69,37 @@ pub mod attest;
 pub use provider::{jwks_url_for_endpoint, Jwks, JwksKey, NrasRequest};
 pub use verify::{gather_bundle, verify_bundle, GpuCollateralSet};
 
+use crate::collateral::{CollateralUsed, Store};
 use crate::error::{AttestationError, Result};
-use crate::types::{NvidiaGpuBinding, NvidiaGpuHashAlgo};
+use crate::types::{
+    NvidiaGpuBinding, NvidiaGpuEvidenceBundle, NvidiaGpuHashAlgo, NvidiaGpuParams, NvidiaGpuResult,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum GpuVerification {
+    Nras,
+}
+
+impl GpuVerification {
+    /// Verify `bundle` and evaluate every rule in `params`, at `now` (Unix
+    /// seconds), with vendor answers only from `store`. Also returns what the
+    /// verdict should say about each piece of collateral used.
+    ///
+    /// INVARIANT: every device claim in an `Ok` result is for evidence bound
+    /// to the nonce derived from `params.user_nonce`; a device without a
+    /// claim shows as `device_count_match` false.
+    pub(crate) async fn verify(
+        self,
+        bundle: &NvidiaGpuEvidenceBundle,
+        params: &NvidiaGpuParams,
+        store: &Store,
+        now: i64,
+    ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+        match self {
+            Self::Nras => verify::verify_with_nras(bundle, params, store, now).await,
+        }
+    }
+}
 
 /// Minimum acceptable length for the GPU user nonce.
 ///

@@ -19,6 +19,17 @@ pub struct GpuCollateralSet {
     pub jwks: NrasJwks,
 }
 
+pub(crate) async fn verify_with_nras(
+    bundle: &NvidiaGpuEvidenceBundle,
+    params: &NvidiaGpuParams,
+    store: &Store,
+    now: i64,
+) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+    let (answers, signing_keys_used) = gather_bundle(bundle, params, store, now).await?;
+    let result = verify_bundle(bundle, params, &answers, now)?;
+    Ok((result, vec![signing_keys_used]))
+}
+
 /// Send each architecture group of the bundle to NRAS and get its signing
 /// keys, refetching them once if a token names a key they lack.
 pub async fn gather_bundle(

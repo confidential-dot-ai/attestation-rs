@@ -35,6 +35,15 @@ impl Verifier {
         let (platform, used) = self
             .verify_platform(store, envelope.platform, envelope.evidence, policies, now)
             .await?;
-        gpu::verified(platform, used, envelope.nvidia_gpu, policies, store, now).await
+        gpu::verified(
+            &self.ctx,
+            platform,
+            used,
+            envelope.nvidia_gpu,
+            policies,
+            store,
+            now,
+        )
+        .await
     }
 }

@@ -307,6 +307,38 @@ async fn a_gpu_nonce_must_be_the_cpu_report_data_before_any_fetch() {
     assert!(!verifier.context().store().missing().is_empty(), "{err}");
 }
 
+#[cfg(feature = "nvidia-gpu")]
+#[tokio::test]
+async fn a_gpu_bundle_without_devices_is_refused_before_any_fetch() {
+    let mut envelope: serde_json::Value = serde_json::from_slice(&tdx_envelope()).unwrap();
+    envelope["nvidia_gpu"] = serde_json::json!({
+        "devices": [],
+        "binding": NvidiaGpuBinding::default(),
+    });
+    let nonce = vec![1; 32];
+    let policies = Policies {
+        tdx: Some(TdxParams {
+            report_data: Some(nonce.clone()),
+            ..Default::default()
+        }),
+        gpu: Some(NvidiaGpuParams {
+            user_nonce: Some(nonce),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let verifier = Verifier::new(Context::held([]));
+    let err = verifier
+        .verify(&serde_json::to_vec(&envelope).unwrap(), &policies)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::NvidiaGpuBundleEmpty),
+        "{err}"
+    );
+    assert!(verifier.context().store().missing().is_empty());
+}
+
 #[cfg(feature = "az-tdx")]
 #[test]
 fn with_report_data_reaches_the_cloud_platforms() {
