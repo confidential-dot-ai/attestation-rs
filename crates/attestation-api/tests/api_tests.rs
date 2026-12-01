@@ -8,7 +8,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 use attestation_api::config::Config;
+use attestation_api::mode::Mode;
 use attestation_api::server::{build_api_router, build_router};
+use attestation_api::site::{Site, SiteConfig};
 use attestation_api::AppState;
 
 /// Build a test state with no auth and attestation enabled (default).
@@ -24,7 +26,9 @@ fn test_state_with(f: impl FnOnce(&mut Config)) -> AppState {
         admission: Arc::new(attestation_api::admission::Admission::new(&config.verify)),
         config: Arc::new(config),
         token_issuer: None,
-        verifier: Arc::new(attestation::Verifier::new(attestation::Context::new())),
+        mode: Mode::Stock(Arc::new(attestation::Verifier::new(
+            attestation::Context::new(),
+        ))),
     }
 }
 
@@ -84,7 +88,7 @@ const GCP_ENDORSEMENT: &[u8] =
 /// A verifier that holds the fixtures' collateral, with a token issuer.
 fn offline_state_with(f: impl FnOnce(&mut Config)) -> AppState {
     let mut state = test_state_with(f);
-    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    state.mode = Mode::Stock(held_verifier(GCP_ENDORSEMENT));
     let signing_key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
     let issuer = attestation_api::token::issuer::TokenIssuer::new(
         signing_key,
@@ -162,6 +166,8 @@ async fn health_returns_ok() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["status"], "ok");
+    assert_eq!(json["mode"], "stock");
+    assert!(json.get("generation").is_none());
     assert_eq!(json["token_issuer"], false);
 }
 
@@ -484,13 +490,13 @@ async fn verify_checks_gcp_launch_endorsement() {
         "policies": { "gcp-tdx": {} },
     });
     let mut state = test_state();
-    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    state.mode = Mode::Stock(held_verifier(GCP_ENDORSEMENT));
     let (status, json) = post_verify(state.clone(), body.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["result"]["endorsement_match"], true);
     assert_eq!(json["passed"], true);
 
-    state.verifier = held_verifier(OTHER_BUILD);
+    state.mode = Mode::Stock(held_verifier(OTHER_BUILD));
     let (status, json) = post_verify(state.clone(), body.clone()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(json["error"], "verification_failed");
@@ -504,7 +510,7 @@ async fn verify_checks_gcp_launch_endorsement() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
     assert!(json["message"].as_str().unwrap().contains("endorsement"));
     let mut state = test_state();
-    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    state.mode = Mode::Stock(held_verifier(GCP_ENDORSEMENT));
     let (status, json) = post_verify(state, params).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["result"]["platform"], "gcp-tdx");
@@ -515,7 +521,9 @@ async fn verify_checks_gcp_launch_endorsement() {
 #[tokio::test]
 async fn collateral_held_nowhere_is_a_502() {
     let mut state = test_state();
-    state.verifier = Arc::new(attestation::Verifier::new(attestation::Context::offline()));
+    state.mode = Mode::Stock(Arc::new(attestation::Verifier::new(
+        attestation::Context::offline(),
+    )));
     let (status, json) = post_verify(
         state,
         serde_json::json!({
@@ -576,7 +584,7 @@ fn online_state(base: &str) -> AppState {
         .with_test_vendor(base)
         .at(1_792_108_800)
         .unwrap();
-    state.verifier = Arc::new(attestation::Verifier::new(ctx));
+    state.mode = Mode::Stock(Arc::new(attestation::Verifier::new(ctx)));
     state
 }
 
@@ -639,7 +647,7 @@ async fn a_measurement_register_token_carries_the_full_log_registers() {
             .with_held(vec![(crl, GENOA_CRL.to_vec(), None)])
             .at(1_792_454_400)
             .unwrap();
-        state.verifier = Arc::new(attestation::Verifier::new(ctx));
+        state.mode = Mode::Stock(Arc::new(attestation::Verifier::new(ctx)));
         state
     };
 
@@ -694,7 +702,7 @@ async fn the_answer_is_the_librarys() {
     const QUOTE: &[u8] = include_bytes!("../../attestation/test_data/gcp_tdx/boot-quote.dat");
     let evidence = serde_json::json!({ "quote": BASE64.encode(QUOTE) });
     let mut state = test_state();
-    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    state.mode = Mode::Stock(held_verifier(GCP_ENDORSEMENT));
     let (status, json) = post_verify(
         state,
         serde_json::json!({
@@ -726,7 +734,7 @@ async fn verify_accepts_mrtd_in_allowed_set() {
     const QUOTE: &[u8] = include_bytes!("../../attestation/test_data/gcp_tdx/boot-quote.dat");
     const MRTD: &str = "c1ee9c16e3afc506cfe042c5b846a368528f3b37618eafb27469bc114cf914e9222c91618470e7f2b28ac360968270a5";
     let mut state = test_state();
-    state.verifier = held_verifier(GCP_ENDORSEMENT);
+    state.mode = Mode::Stock(held_verifier(GCP_ENDORSEMENT));
 
     for (allowed, passed) in [
         (vec![[0xAA; 48].to_vec(), hex::decode(MRTD).unwrap()], true),
@@ -1397,7 +1405,7 @@ fn online_held_state(base: &str, f: impl FnOnce(&mut Config)) -> AppState {
     let nras = format!("{base}/v3/attest/gpu");
     let ctx = attestation::Context::new().with_test_vendor(base);
     let ctx = ctx.with_nras_urls(nras.clone(), nras).unwrap();
-    state.verifier = Arc::new(held_in(ctx, None));
+    state.mode = Mode::Stock(Arc::new(held_in(ctx, None)));
     state
 }
 
@@ -1450,7 +1458,7 @@ async fn an_endorsement_google_does_not_publish_is_a_verdict() {
     const QUOTE: &[u8] = include_bytes!("../../attestation/test_data/gcp_tdx/boot-quote.dat");
     let mut state = test_state();
     let ctx = attestation::Context::new().with_test_vendor(&vendor(vec![]).await);
-    state.verifier = Arc::new(held_in(ctx, None));
+    state.mode = Mode::Stock(Arc::new(held_in(ctx, None)));
     let body = json!({ "platform": "gcp-tdx", "evidence": { "quote": BASE64.encode(QUOTE) }, "policies": { "gcp-tdx": {} } });
     let (status, json) = post_verify(state, body).await;
     assert_eq!(json["result"]["endorsement_match"], false, "{status}");
@@ -1749,7 +1757,9 @@ async fn params_take_no_collateral_past_its_next_update() {
         let mut state = test_state();
         // 2026-11-10 01:00Z; the list's nextUpdate is 2026-11-09 01:00Z.
         let ctx = attestation::Context::new().with_test_vendor(&base);
-        state.verifier = Arc::new(attestation::Verifier::new(ctx.at(1_794_272_400).unwrap()));
+        state.mode = Mode::Stock(Arc::new(attestation::Verifier::new(
+            ctx.at(1_794_272_400).unwrap(),
+        )));
         state
     };
     let (status, json) = post_verify(state(), snp_body(false)).await;
@@ -1796,4 +1806,240 @@ async fn gpu_params_reach_nras_and_an_upstream_failure_keeps_its_code() {
     assert_eq!(json["error"], "cert_fetch_failed");
     let (_, json) = post_verify(online_held_state(&base, |_| {}), gpu_body(&["HOPPER"])).await;
     assert_eq!(json["error"], "collateral_unavailable");
+}
+
+/// A generation of Intel's four objects for the TDX fixture and two NVIDIA objects.
+fn generation() -> serde_json::Value {
+    use attestation::collateral::{Collateral, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
+    let fixture = |name: &str| {
+        std::fs::read(format!(
+            "{}/../attestation/test_data/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let intel = |name: &str| fixture(&format!("collateral/2026-10-14/{name}"));
+    let object = |url: String, body: Vec<u8>, chain: Option<&str>| json!({"url":url,"body":BASE64.encode(body), "issuer_chain":chain.map(|name| String::from_utf8(intel(name)).unwrap())});
+    let chain = Some("tcb_signing_chain.pem");
+    const CERT_ID: &str = "09f4f868e5cf384c098ff855dedc628b168e725d44214fa9f8d01beec251c2d9";
+    const RIM: &str = "NV_GPU_CC_DRIVER_GB100_595.71.05";
+    let objects = [
+        object(
+            TcbInfo::url(&[0x00, 0xa0, 0x6d, 0x08, 0x00, 0x00]),
+            intel("tcb_info_00a06d080000.json"),
+            chain,
+        ),
+        object(QeIdentity::url(&()), intel("td_qe_identity.json"), chain),
+        object(
+            format!("{}&encoding=der", PckCrl::url(&PckCa::Platform)),
+            intel("pck_crl_platform.der"),
+            Some("pck_crl_platform_chain.pem"),
+        ),
+        object(RootCrl::url(&()), intel("root_ca_crl.der"), None),
+        object(
+            format!("https://rim.attestation.nvidia.com/v1/rim/{RIM}"),
+            fixture(&format!("nvidia_gpu/b200/rims/{RIM}.json")),
+            None,
+        ),
+        object(
+            format!("https://ocsp.ndis.nvidia.com#cert-id={CERT_ID}"),
+            fixture(&format!("nvidia_gpu/b200/ocsp-responses/{CERT_ID}.der")),
+            None,
+        ),
+    ];
+    json!({"prepared_at":"2026-10-16T00:00:00Z","objects":objects})
+}
+
+/// `generation` written to `dir/generation.json`, and a `[verify.site]` naming it.
+fn site_config(
+    dir: &std::path::Path,
+    generation: &serde_json::Value,
+    local_gpu_verification: bool,
+) -> SiteConfig {
+    let path = dir.join("generation.json");
+    std::fs::write(&path, generation.to_string()).unwrap();
+    SiteConfig {
+        generation: path,
+        local_gpu_verification,
+    }
+}
+
+fn site_state(config: &SiteConfig) -> AppState {
+    let mut state = test_state();
+    state.mode = Mode::Site(Arc::new(Site::load(config).unwrap()));
+    state
+}
+
+const SITE_QUOTE: &[u8] = include_bytes!("../../attestation/test_data/tdx_quote_00a06d080000.dat");
+
+/// The generation is read once, at startup: removing its file changes no verdict.
+/// Its Intel objects are past their nextUpdate by the clock, so a pass is judged
+/// at its preparation time.
+#[tokio::test]
+async fn site_mode_verifies_against_the_generation_loaded_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = site_config(dir.path(), &generation(), false);
+    let state = site_state(&config);
+    std::fs::remove_file(&config.generation).unwrap();
+    let quote = SITE_QUOTE;
+    let request =
+        json!({"platform":"tdx","evidence":{"quote":BASE64.encode(quote)},"policies":{"tdx":{}}});
+    let (status, reply) = post_verify(state.clone(), request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["passed"], true, "{reply}");
+    assert!(reply.get("token").is_none());
+    // The v0.6.0 shape meets the same generation and is answered in its own shape.
+    let in_params = |params: serde_json::Value| {
+        let quote = BASE64.encode(quote);
+        let request = json!({"platform":"tdx","evidence":{"quote":quote},"params":params});
+        post_verify(state.clone(), request)
+    };
+    let report_data = BASE64.encode(&quote[568..632]);
+    let (status, reply) = in_params(json!({"expected_report_data":report_data})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["report_data_match"], true, "{reply}");
+    assert_eq!(reply["result"]["collateral_verified"], true, "{reply}");
+    for refused in [
+        json!({"expected_report_data":BASE64.encode([0; 64])}),
+        json!({"nvidia_gpu_required":true}),
+        json!({"nvidia_gpu_user_nonce":report_data}),
+        json!({"nvidia_gpu_expected_archs":["HOPPER"]}),
+    ] {
+        let (status, reply) = in_params(refused).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn health_reports_site_mode_and_the_generation_it_loaded() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let config = site_config(dir.path(), &generation(), false);
+    let digest = hex::encode(Sha256::digest(std::fs::read(&config.generation).unwrap()));
+    let resp = build_api_router(site_state(&config))
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["mode"], "site");
+    assert_eq!(json["generation"], digest);
+    assert_eq!(json["cache"]["collateral"], 6);
+}
+
+/// GPU requests need local GPU verification, and tokens and attachments are refused.
+#[tokio::test]
+async fn site_mode_refuses_what_it_does_not_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = site_state(&site_config(dir.path(), &generation(), false));
+    let report_data = BASE64.encode(&SITE_QUOTE[568..632]);
+    let gpu_policy = json!({"platform":"tdx","evidence":{"quote":BASE64.encode(SITE_QUOTE)},
+        "policies":{"tdx":{"report_data":report_data},"nvidia_gpu":{"user_nonce":report_data}}});
+    let mut gpu_evidence = gpu_policy.clone();
+    gpu_evidence["nvidia_gpu"] = json!({"devices":[]});
+    for request in [&gpu_policy, &gpu_evidence] {
+        let (status, reply) = post_verify(state.clone(), request.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["error"], "platform_not_allowed", "{reply}");
+    }
+    let mut token = gpu_policy.clone();
+    token["policies"] = json!({"tdx":{"report_data":report_data}});
+    token["issue_token"] = true.into();
+    let mut attached = token.clone();
+    attached["issue_token"] = false.into();
+    attached["collateral"] = json!([]);
+    for request in [token, attached] {
+        let (status, reply) = post_verify(state.clone(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(
+            reply["message"].as_str().unwrap().contains("site mode"),
+            "{reply}"
+        );
+    }
+}
+
+/// A config file for a site verifier listening on `dir/api.sock`.
+#[cfg(unix)]
+fn service_config(dir: &std::path::Path, site: &SiteConfig) -> std::path::PathBuf {
+    let config = dir.join("service.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nbind='unix:{}/api.sock'\n[verify.site]\ngeneration='{}'\nlocal_gpu_verification={}\n",
+            dir.display(),
+            site.generation.display(),
+            site.local_gpu_verification,
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// The service binary, started on `config`.
+#[cfg(unix)]
+fn start_service(config: &std::path::Path) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_attestation-api"))
+        .arg("--config")
+        .arg(config)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// The stderr of a service that must exit unsuccessfully without listening on `dir/api.sock`.
+#[cfg(unix)]
+async fn refused_start(dir: &std::path::Path, service: tokio::process::Child) -> String {
+    let output = tokio::time::timeout(Duration::from_secs(10), service.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.join("api.sock").exists());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_service_listens_only_on_a_config_and_generation_it_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+    let stderr = refused_start(dir.path(), start_service(&missing)).await;
+    assert!(stderr.contains("missing.toml"), "{stderr}");
+
+    let site = site_config(dir.path(), &generation(), false);
+    let config = service_config(dir.path(), &site);
+    let mut with_expiry = generation();
+    with_expiry["expires_at"] = with_expiry["prepared_at"].clone();
+    std::fs::write(&site.generation, with_expiry.to_string()).unwrap();
+    let stderr = refused_start(dir.path(), start_service(&config)).await;
+    assert!(stderr.contains("unknown field `expires_at`"), "{stderr}");
+    std::fs::remove_file(&site.generation).unwrap();
+    let stderr = refused_start(dir.path(), start_service(&config)).await;
+    assert!(stderr.contains("generation.json"), "{stderr}");
+
+    std::fs::write(&site.generation, generation().to_string()).unwrap();
+    let mut service = start_service(&config);
+    let socket = dir.path().join("api.sock");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the service listens");
+    service.kill().await.unwrap();
+}
+
+#[cfg(all(unix, not(feature = "nvidia-gpu-attest")))]
+#[tokio::test]
+async fn a_build_without_nvidias_sdk_refuses_to_start_for_local_gpu_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = site_config(dir.path(), &generation(), true);
+    let service = start_service(&service_config(dir.path(), &site));
+    let stderr = refused_start(dir.path(), service).await;
+    assert!(stderr.contains("nvidia-gpu-attest"), "{stderr}");
 }

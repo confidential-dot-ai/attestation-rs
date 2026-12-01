@@ -8,7 +8,7 @@ pub mod verify;
 /// Keep hardware discovery within the service's platform surface even when
 /// workspace feature unification enables dstack in the library.
 #[cfg(target_os = "linux")]
-fn detect_platform() -> Result<attestation::PlatformType, crate::error::ApiError> {
+pub(crate) fn detect_platform() -> Result<attestation::PlatformType, crate::error::ApiError> {
     static DETECTED: std::sync::OnceLock<Option<attestation::PlatformType>> =
         std::sync::OnceLock::new();
     DETECTED

@@ -74,6 +74,7 @@ pub struct VerifyConfig {
     pub queue_deadline_ms: u64,
     pub fetch_deadline_ms: u64,
     pub warm: Vec<String>,
+    pub site: Option<crate::site::SiteConfig>,
 }
 
 impl Default for VerifyConfig {
@@ -84,6 +85,7 @@ impl Default for VerifyConfig {
             queue_deadline_ms: 50,
             fetch_deadline_ms: 10_000,
             warm: default_warm(),
+            site: None,
         }
     }
 }
@@ -405,7 +407,8 @@ impl Config {
     /// Read the config file. An unknown key (a typo, or a knob that was
     /// removed) is an error naming it.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let contents = std::fs::read_to_string(path)?;
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         toml::from_str(&contents).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
     }
 

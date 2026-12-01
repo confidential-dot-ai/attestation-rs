@@ -168,3 +168,43 @@ CPU/GPU co-location: an attester can relay another GPU's evidence. The verifier
 checks each NRAS submodule's signed nonce rather than re-deriving NVIDIA's
 detached submodule digest. No live GPU end-to-end validation is implied by
 these interfaces.
+
+## Site mode
+
+The service runs in site mode for its whole life when its configuration has
+a `[verify.site]` table. At startup it reads the generation file that
+`generation` names, once, and refuses to start if the file is missing or
+invalid. It never fetches collateral, and judges every verdict at the
+generation's preparation time.
+
+The generation file is one JSON object, and unknown fields are refused:
+
+```json
+{
+  "prepared_at": "2026-12-01T10:00:00Z",
+  "objects": [
+    { "url": "https://api.trustedservices.intel.com/...", "body": "<base64>", "issuer_chain": "<PEM>" }
+  ]
+}
+```
+
+`prepared_at` is an RFC 3339 time. Each object carries the exact vendor
+`url` it was fetched from, its standard base64 `body`, and the literal PEM
+`issuer_chain` where Intel supplies one. The objects are one each of the
+FMSPC's TCB Info, TD QE Identity, the PCK CA's CRL (with `&encoding=der`)
+and the Root CA CRL, and any number of NVIDIA objects: RIMs at
+`https://rim.attestation.nvidia.com/v1/rim/<id>` and certificate statuses at
+`https://ocsp.ndis.nvidia.com#cert-id=<hex>`, where `<hex>` is 64 lowercase
+hex digits. NVIDIA objects carry no issuer chain, and each URL appears once.
+An empty body or any other URL is refused.
+
+`/attest` emits bare TDX evidence, with GPU evidence when asked, and
+attaches no collateral. `/verify` returns its verdict directly and verifies
+NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
+NVIDIA's SDK against the generation's RIMs and statuses. A service so
+configured refuses to start in a build without `nvidia-gpu-attest` or with a
+libcurl proxy variable set. `/verify` answers 422 to evidence other than
+bare-metal TDX, and to GPU evidence or a GPU policy without local GPU
+verification. It answers 400 to `issue_token: true` and to any `collateral`
+field. `/health` reports `"mode": "site"` and, in `generation`, the
+lowercase hex SHA-256 of the generation file's bytes.
