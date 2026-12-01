@@ -4,5 +4,7 @@
 #[cfg(test)]
 mod b200;
 pub(crate) mod findings;
+#[cfg(target_os = "linux")]
+pub(crate) mod listener;
 mod rim;
 pub(crate) mod status;

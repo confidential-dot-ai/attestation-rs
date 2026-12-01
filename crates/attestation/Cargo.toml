@@ -29,7 +29,7 @@ nvidia-gpu = []
 test-vendor = []
 # `nvidia-gpu-attest` pulls in NVIDIA's official Rust attestation SDK
 # (nv-attestation-sdk). Build prereqs documented in README.md.
-nvidia-gpu-attest = ["nvidia-gpu", "dep:nv-attestation-sdk", "dep:x509-ocsp", "dep:roxmltree"]
+nvidia-gpu-attest = ["nvidia-gpu", "dep:nv-attestation-sdk", "dep:x509-ocsp", "dep:roxmltree", "hyper/server"]
 
 # Guest-side evidence generation (Linux-only, requires TEE hardware).
 # Combine with platform features for per-platform builds:
@@ -135,6 +135,10 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 tempfile = "3"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
 time = { version = "0.3", features = ["std", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Tests run the loopback listener that answers NVIDIA's SDK.
+hyper = { version = "1", features = ["server"] }
 
 [[bench]]
 name = "snp"

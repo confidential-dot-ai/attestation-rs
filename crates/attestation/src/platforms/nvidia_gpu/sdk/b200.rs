@@ -64,3 +64,22 @@ pub(super) fn rims() -> Vec<NvidiaSignedRim> {
         .map(|body| NvidiaSignedRim::of(&body).unwrap())
         .collect()
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn status_url(cert_id: &str) -> String {
+    format!("https://ocsp.ndis.nvidia.com#cert-id={cert_id}")
+}
+
+/// The two RIMs and seven statuses, as a site's generation supplies them.
+#[cfg(target_os = "linux")]
+pub(super) fn selection() -> Vec<crate::context::HeldResponse> {
+    let rims = RIMS.iter().map(|id| {
+        let body = read(&format!("rims/{id}.json"));
+        (super::listener::rim_url(id), body, None)
+    });
+    let statuses = cert_ids().into_iter().map(|id| {
+        let body = read(&format!("ocsp-responses/{id}.der"));
+        (status_url(&id), body, None)
+    });
+    rims.chain(statuses).collect()
+}
