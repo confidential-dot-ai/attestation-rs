@@ -1,0 +1,394 @@
+//! Rules for verifying NVIDIA GPU evidence: the bundle and params checked
+//! before any verification, the nonce each device must carry, the device
+//! rules in the params, and NRAS's per-architecture grouping.
+
+use crate::error::{AttestationError, Result};
+use crate::platforms::nvidia_gpu::{gpu_nonce, switch_nonce};
+use crate::types::{
+    NvidiaGpuArch, NvidiaGpuClaims, NvidiaGpuDeviceClaims, NvidiaGpuEvidenceBundle,
+    NvidiaGpuParams, NvidiaGpuResult,
+};
+
+pub(crate) fn arch_nonce(
+    arch: NvidiaGpuArch,
+    user_nonce: &[u8],
+    bundle: &NvidiaGpuEvidenceBundle,
+) -> [u8; 32] {
+    match arch {
+        NvidiaGpuArch::Ls10 => switch_nonce(user_nonce, &bundle.binding),
+        _ => gpu_nonce(user_nonce, &bundle.binding),
+    }
+}
+
+/// Whether NRAS's answer for the `arch` group attests that group: one
+/// submodule per device, none signed as another architecture. Hopper and
+/// Blackwell answers carry the same nonce, so without this an answer for one
+/// group could be counted for the other's devices.
+pub(crate) fn attests_group(
+    arch: NvidiaGpuArch,
+    devices: usize,
+    claims: &[NvidiaGpuDeviceClaims],
+) -> bool {
+    let claimed = claims.iter().map(|claim| claim.arch.or(Some(arch)));
+    one_claim_per_device(std::iter::repeat_n(arch, devices), claimed)
+}
+
+pub(crate) fn one_claim_per_device(
+    devices: impl IntoIterator<Item = NvidiaGpuArch>,
+    claims: impl IntoIterator<Item = Option<NvidiaGpuArch>>,
+) -> bool {
+    let mut expected: Vec<_> = devices.into_iter().map(Some).collect();
+    let mut claimed: Vec<_> = claims.into_iter().collect();
+    expected.sort();
+    claimed.sort();
+    let matches = claimed == expected;
+    if !matches {
+        log::warn!("NVIDIA GPU attestation: claims for {claimed:?}, devices {expected:?}");
+    }
+    matches
+}
+
+pub(crate) fn gpu_result(
+    claims: NvidiaGpuClaims,
+    params: &NvidiaGpuParams,
+    device_count_match: bool,
+    device_policy_met: bool,
+) -> NvidiaGpuResult {
+    let archs_allowed = params
+        .expected_archs
+        .as_ref()
+        .map(|allowed| archs_match(&claims, allowed));
+    NvidiaGpuResult {
+        claims,
+        archs_allowed,
+        device_count_match,
+        device_policy_met,
+    }
+}
+
+fn archs_match(claims: &NvidiaGpuClaims, allowed: &[NvidiaGpuArch]) -> bool {
+    claims
+        .devices
+        .iter()
+        .all(|d| d.arch.is_some_and(|arch| allowed.contains(&arch)))
+}
+
+pub(crate) const MAX_GPU_DEVICES: usize = 32;
+
+/// Validate bundle and params before any network or crypto work. Returns the
+/// validated `user_nonce` slice on success.
+pub(crate) fn check_preconditions<'a>(
+    bundle: &NvidiaGpuEvidenceBundle,
+    params: &'a NvidiaGpuParams,
+) -> Result<&'a [u8]> {
+    if bundle.devices.is_empty() {
+        return Err(AttestationError::NvidiaGpuBundleEmpty);
+    }
+    if bundle.devices.len() > MAX_GPU_DEVICES {
+        return Err(AttestationError::NvidiaGpuTooManyDevices(
+            bundle.devices.len(),
+            MAX_GPU_DEVICES,
+        ));
+    }
+    let user_nonce = params
+        .user_nonce
+        .as_deref()
+        .ok_or(AttestationError::NvidiaGpuUserNonceMissing)?;
+    super::check_user_nonce_len(user_nonce)?;
+
+    // Enforce allowed binding algorithms. Default: only Concat { Sha256 }.
+    let default_allowed = [crate::types::NvidiaGpuBinding::default()];
+    let allowed = params
+        .allowed_bindings
+        .as_deref()
+        .unwrap_or(&default_allowed);
+    if allowed.is_empty() {
+        return Err(AttestationError::InvalidParams(
+            "allowed_bindings: the allowed set is empty".into(),
+        ));
+    }
+    if !allowed.contains(&bundle.binding) {
+        return Err(AttestationError::NvidiaGpuBindingNotAllowed);
+    }
+
+    Ok(user_nonce)
+}
+
+/// NRAS requires one request per arch. Group the bundle accordingly.
+pub(crate) fn group_by_arch(
+    bundle: &NvidiaGpuEvidenceBundle,
+) -> std::collections::BTreeMap<NvidiaGpuArch, Vec<&crate::types::NvidiaGpuDeviceEvidence>> {
+    let mut by_arch: std::collections::BTreeMap<
+        NvidiaGpuArch,
+        Vec<&crate::types::NvidiaGpuDeviceEvidence>,
+    > = Default::default();
+    for dev in &bundle.devices {
+        by_arch.entry(dev.arch).or_default().push(dev);
+    }
+    by_arch
+}
+
+/// Bind one submodule to the attestation session by checking its `eat_nonce`
+/// against the derived SPDM nonce. NRAS encodes `eat_nonce` as a hex string
+/// (see the overall-token DEVIATION note); we hex-decode and compare in
+/// constant time. A missing, non-string, non-hex, or mismatched nonce fails
+/// closed — this is what stops a valid-but-foreign submodule from being spliced
+/// into the response.
+pub(crate) fn check_submodule_nonce(
+    name: &str,
+    sub_claims: &serde_json::Value,
+    nonce_bytes: &[u8],
+) -> Result<()> {
+    let ok = sub_claims
+        .get("eat_nonce")
+        .and_then(|v| v.as_str())
+        .and_then(|n| hex::decode(n).ok())
+        .map(|decoded| {
+            use subtle::ConstantTimeEq;
+            decoded.ct_eq(nonce_bytes).into()
+        })
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch {
+            name: name.to_string(),
+        })
+    }
+}
+
+/// The device's SPDM report must have been produced for this session's nonce
+/// (`x-nvidia-gpu-attestation-report-nonce-match`); otherwise it could be a
+/// replay, so the evidence is not genuine.
+pub(crate) fn check_device_report_nonce(name: &str, dc: &NvidiaGpuDeviceClaims) -> Result<()> {
+    if dc.nonce_match == Some(true) {
+        Ok(())
+    } else {
+        Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch {
+            name: name.to_string(),
+        })
+    }
+}
+
+/// Check per-device policy against a submodule's claims, independent of NRAS's
+/// opaque overall boolean. Each gate fails closed by default (see
+/// [`crate::types::NvidiaGpuDevicePolicy`]). A claim that is absent when its
+/// gate is enabled counts as a failure — we do not trust a device whose state
+/// we cannot read.
+pub(crate) fn device_policy_holds(
+    name: &str,
+    dc: &NvidiaGpuDeviceClaims,
+    policy: &crate::types::NvidiaGpuDevicePolicy,
+) -> bool {
+    let failed = if !policy.allow_debug && dc.dbgstat.as_deref() != Some("disabled") {
+        Some("dbgstat is not \"disabled\"")
+    } else if policy.require_secboot && dc.secboot != Some(true) {
+        Some("secboot is not true")
+    } else if policy.require_measres_success && dc.measres.as_deref() != Some("success") {
+        Some("measres is not \"success\"")
+    } else {
+        None
+    };
+    if let Some(reason) = failed {
+        log::warn!("GPU device {name} failed policy: {reason}");
+    }
+    failed.is_none()
+}
+
+/// Decode a single GPU submodule JWT body into [`NvidiaGpuDeviceClaims`].
+pub(crate) fn device_claims_from_submodule(body: &serde_json::Value) -> NvidiaGpuDeviceClaims {
+    let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(String::from);
+    let b = |k: &str| body.get(k).and_then(|v| v.as_bool());
+
+    NvidiaGpuDeviceClaims {
+        arch: body
+            .get("hwmodel")
+            .and_then(|v| v.as_str())
+            .and_then(arch_from_hwmodel),
+        ueid: s("ueid"),
+        hwmodel: s("hwmodel"),
+        measres: s("measres"),
+        secboot: b("secboot"),
+        dbgstat: s("dbgstat"),
+        driver_version: s("x-nvidia-gpu-driver-version"),
+        vbios_version: s("x-nvidia-gpu-vbios-version"),
+        arch_check: b("x-nvidia-gpu-arch-check"),
+        nonce_match: b("x-nvidia-gpu-attestation-report-nonce-match"),
+        report_signature_verified: b("x-nvidia-gpu-attestation-report-signature-verified"),
+        driver_rim_fetched: b("x-nvidia-gpu-driver-rim-fetched"),
+        vbios_rim_fetched: b("x-nvidia-gpu-vbios-rim-fetched"),
+        raw: body.clone(),
+    }
+}
+
+pub(crate) fn arch_from_hwmodel(s: &str) -> Option<NvidiaGpuArch> {
+    let up = s.to_ascii_uppercase();
+    if up.contains("HOPPER") || up.starts_with("GH100") {
+        Some(NvidiaGpuArch::Hopper)
+    } else if up.contains("BLACKWELL") || up.starts_with("GB") {
+        Some(NvidiaGpuArch::Blackwell)
+    } else if up.contains("LS10") || up.contains("SWITCH") {
+        Some(NvidiaGpuArch::Ls10)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn architecture_policy_uses_signed_device_claims() {
+        // Synthetic post-signature payloads through production extraction.
+        // No bundle architecture enters this claims-construction path.
+        for (payload, blackwell, hopper) in [
+            (serde_json::json!({"hwmodel": "Blackwell"}), true, false),
+            (serde_json::json!({"hwmodel": "Hopper"}), false, true),
+            (serde_json::json!({"hwmodel": "unknown"}), false, false),
+            (serde_json::json!({}), false, false),
+        ] {
+            let claims = NvidiaGpuClaims {
+                overall_ok: true,
+                eat_nonce: None,
+                overall_raw: serde_json::Value::Null,
+                devices: vec![device_claims_from_submodule(&payload)],
+            };
+            assert_eq!(archs_match(&claims, &[NvidiaGpuArch::Blackwell]), blackwell);
+            assert_eq!(archs_match(&claims, &[NvidiaGpuArch::Hopper]), hopper);
+        }
+    }
+
+    #[test]
+    fn an_nras_answer_attests_only_its_own_arch_group() {
+        let device = |arch| NvidiaGpuDeviceClaims {
+            arch,
+            ..Default::default()
+        };
+        let hopper = [
+            device(Some(NvidiaGpuArch::Hopper)),
+            device(Some(NvidiaGpuArch::Hopper)),
+        ];
+        assert!(attests_group(NvidiaGpuArch::Hopper, 2, &hopper));
+        assert!(attests_group(NvidiaGpuArch::Hopper, 1, &[device(None)]));
+        assert!(!attests_group(NvidiaGpuArch::Hopper, 3, &hopper));
+        assert!(!attests_group(NvidiaGpuArch::Hopper, 1, &hopper));
+        assert!(!attests_group(NvidiaGpuArch::Blackwell, 2, &hopper));
+    }
+
+    #[test]
+    fn submodule_nonce_matches_derived() {
+        let nonce = [9u8; 32];
+        let claims = serde_json::json!({ "eat_nonce": hex::encode(nonce) });
+        check_submodule_nonce("GPU-0", &claims, &nonce).expect("matching nonce must pass");
+    }
+
+    #[test]
+    fn submodule_nonce_mismatch_is_rejected() {
+        let nonce = [9u8; 32];
+        let other = [8u8; 32];
+        let claims = serde_json::json!({ "eat_nonce": hex::encode(other) });
+        match check_submodule_nonce("GPU-1", &claims, &nonce) {
+            Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { name }) => {
+                assert_eq!(name, "GPU-1");
+            }
+            other => panic!("expected submodule nonce mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submodule_missing_nonce_is_rejected() {
+        let nonce = [9u8; 32];
+        let claims = serde_json::json!({ "foo": 1 });
+        assert!(matches!(
+            check_submodule_nonce("GPU-2", &claims, &nonce),
+            Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { .. })
+        ));
+    }
+
+    fn compliant_device() -> NvidiaGpuDeviceClaims {
+        NvidiaGpuDeviceClaims {
+            secboot: Some(true),
+            dbgstat: Some("disabled".into()),
+            measres: Some("success".into()),
+            nonce_match: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn device_policy_accepts_compliant_device() {
+        let policy = crate::types::NvidiaGpuDevicePolicy::default();
+        assert!(
+            device_policy_holds("GPU-0", &compliant_device(), &policy),
+            "fully compliant device must pass default policy"
+        );
+    }
+
+    /// Each default gate must reject a device that violates it (including the
+    /// absent-claim case, which must fail closed). One mutation per gate.
+    #[test]
+    fn device_policy_rejects_each_gate_violation() {
+        let policy = crate::types::NvidiaGpuDevicePolicy::default();
+        let mutate: &[fn(&mut NvidiaGpuDeviceClaims)] = &[
+            |dc| dc.dbgstat = Some("enabled".into()),
+            |dc| dc.dbgstat = None,
+            |dc| dc.secboot = Some(false),
+            |dc| dc.secboot = None,
+            |dc| dc.measres = Some("failure".into()),
+            |dc| dc.measres = None,
+        ];
+        for (i, m) in mutate.iter().enumerate() {
+            let mut dc = compliant_device();
+            m(&mut dc);
+            assert!(
+                !device_policy_holds("GPU-0", &dc, &policy),
+                "mutation #{i} should have been rejected by default policy"
+            );
+        }
+    }
+
+    #[test]
+    fn device_report_nonce_mismatch_is_an_error() {
+        check_device_report_nonce("GPU-0", &compliant_device()).expect("matching nonce");
+        for nonce_match in [Some(false), None] {
+            let dc = NvidiaGpuDeviceClaims {
+                nonce_match,
+                ..compliant_device()
+            };
+            assert!(matches!(
+                check_device_report_nonce("GPU-0", &dc),
+                Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn device_policy_allows_debug_when_opted_in() {
+        let policy = crate::types::NvidiaGpuDevicePolicy {
+            allow_debug: true,
+            ..Default::default()
+        };
+        let mut dc = compliant_device();
+        dc.dbgstat = Some("enabled".into());
+        assert!(
+            device_policy_holds("GPU-0", &dc, &policy),
+            "debug-enabled device must pass when allow_debug is set"
+        );
+    }
+
+    #[test]
+    fn device_policy_gates_are_independently_disablable() {
+        // With every gate off, even a fully non-compliant device passes.
+        let policy = crate::types::NvidiaGpuDevicePolicy {
+            allow_debug: true,
+            require_secboot: false,
+            require_measres_success: false,
+        };
+        let dc = NvidiaGpuDeviceClaims::default();
+        assert!(
+            device_policy_holds("GPU-0", &dc, &policy),
+            "all-gates-off policy must accept any device"
+        );
+    }
+}

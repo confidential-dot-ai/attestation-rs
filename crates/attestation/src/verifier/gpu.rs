@@ -13,7 +13,7 @@ pub(super) fn check_request(envelope: &AttestationEvidence, policies: &Policies)
         (None, Some(params)) if params.required => Err(AttestationError::NvidiaGpuRequired),
         (None, Some(params)) => check_nonce_is_report_data(envelope.platform, params, policies),
         (Some(bundle), Some(params)) => {
-            platforms::nvidia_gpu::verify::check_preconditions(bundle, params)?;
+            platforms::nvidia_gpu::rules::check_preconditions(bundle, params)?;
             check_nonce_is_report_data(envelope.platform, params, policies)
         }
     }
