@@ -1,0 +1,169 @@
+//! Local verification through NVIDIA's SDK, on a B200's evidence, RIMs and
+//! certificate status saved on 1 December 2026.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::b200::{
+    bundle, cert_ids, params_with, read, selection, status_url, CAPTURED, DAY,
+    DEVICE_CHAIN_STATUS_TIME, RIMS,
+};
+use super::listener::rim_url;
+use crate::collateral::{CollateralUsed, Store, VersionFloors};
+use crate::context::{Context, HeldResponse};
+use crate::error::{AttestationError, Result};
+use crate::platforms::nvidia_gpu::GpuVerification;
+use crate::types::NvidiaGpuResult;
+
+/// 2027-03-18T23:59:59Z, when the first of NVIDIA's status signers expires.
+const FIRST_STATUS_SIGNER_EXPIRY: i64 = 1_805_414_399;
+const VBIOS_SIGNER_STATUS: &str =
+    "3982c62202e0f6e330f4429ab4359137b3f2c6af94ac1617029b74b8b8b305d4";
+
+/// The SDK checks NVIDIA's status signers by the system clock, so the saved
+/// status verifies only while they are valid.
+fn require_capture_clock() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        (DEVICE_CHAIN_STATUS_TIME..=FIRST_STATUS_SIGNER_EXPIRY).contains(&now),
+        "run under a fixed clock: FAKETIME='@2026-12-01 05:00:00' \
+         FAKETIME_DONT_FAKE_MONOTONIC=1 LD_PRELOAD=.../libfaketime.so.1"
+    );
+}
+
+fn without(url: &str) -> Vec<HeldResponse> {
+    selection().into_iter().filter(|(u, ..)| u != url).collect()
+}
+
+async fn verify(
+    store: &Store,
+    nonce_file: &str,
+    now: i64,
+) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+    GpuVerification::Sdk
+        .verify(&bundle(), &params_with(nonce_file), store, now)
+        .await
+}
+
+fn refusal(result: Result<(NvidiaGpuResult, Vec<CollateralUsed>)>) -> AttestationError {
+    let err = result.map(|_| ()).unwrap_err();
+    assert!(!err.is_retryable());
+    err
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_saved_b200_evidence_passes_from_held_rims_and_status() {
+    require_capture_clock();
+    let ctx = Context::held(selection());
+    let recording = ctx
+        .store()
+        .view(Vec::new(), &VersionFloors::default(), true);
+    let (result, used) = verify(&recording, "user-nonce.b64", CAPTURED)
+        .await
+        .unwrap();
+
+    assert!(result.passed(), "{result:?}");
+    let ueid = result.claims.devices[0].ueid.as_deref();
+    assert_eq!(
+        ueid,
+        Some("429642830443261298946467304028136857378647582545")
+    );
+
+    let mut recorded: Vec<String> = recording.used().into_iter().map(|(url, ..)| url).collect();
+    let mut expected: Vec<String> = selection().into_iter().map(|(url, ..)| url).collect();
+    recorded.sort();
+    expected.sort();
+    assert_eq!(recorded, expected);
+
+    assert_eq!(used.len(), 9);
+    assert!(used.iter().all(CollateralUsed::acceptable));
+    let rim_ends: Vec<_> = used
+        .iter()
+        .filter(|u| u.name.starts_with("https://rim.attestation.nvidia.com/"))
+        .map(|u| u.next_update)
+        .collect();
+    // The VBIOS RIM signer's chain ends first: 2028-03-03T19:58:37Z.
+    assert_eq!(rim_ends, [Some(1_835_726_317); 2]);
+    let device_chain_end = used
+        .iter()
+        .filter(|u| u.name.starts_with("https://ocsp.ndis.nvidia.com#"))
+        .filter_map(|u| u.next_update)
+        .min();
+    assert_eq!(device_chain_end, Some(DEVICE_CHAIN_STATUS_TIME + DAY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_under_another_challenge_is_refused() {
+    require_capture_clock();
+    let ctx = Context::held(selection());
+    refusal(verify(ctx.store(), "other-user-nonce.b64", CAPTURED).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_or_rim_the_caller_did_not_hold_is_refused_with_its_reason() {
+    require_capture_clock();
+    let missing_status = &cert_ids()[0];
+    let ctx = Context::held(without(&status_url(missing_status)));
+    let err = refusal(verify(ctx.store(), "user-nonce.b64", CAPTURED).await);
+    assert!(err.to_string().contains(missing_status.as_str()));
+
+    let ctx = Context::held(without(&rim_url(RIMS[1])));
+    let err = refusal(verify(ctx.store(), "user-nonce.b64", CAPTURED).await);
+    assert!(err.to_string().contains(RIMS[1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_past_its_next_update_at_the_verification_time_is_refused() {
+    require_capture_clock();
+    let ctx = Context::held(selection());
+    let too_late = DEVICE_CHAIN_STATUS_TIME + DAY + 1;
+    let err = refusal(verify(ctx.store(), "user-nonce.b64", too_late).await);
+    assert!(err.to_string().contains("past its nextUpdate"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_altered_after_nvidia_signed_it_fails() {
+    require_capture_clock();
+    let url = status_url(VBIOS_SIGNER_STATUS);
+    let mut body = read(&format!("ocsp-responses/{VBIOS_SIGNER_STATUS}.der"));
+    let good_then_this_update = b"\x80\x00\x18\x0f20261201041825Z";
+    let at = body
+        .windows(good_then_this_update.len())
+        .position(|w| w == good_then_this_update)
+        .unwrap();
+    let last_second_digit = at + good_then_this_update.len() - 2;
+    body[last_second_digit] = b'6';
+    let mut held = without(&url);
+    held.push((url, body, None));
+    let ctx = Context::held(held);
+    let (result, _) = verify(ctx.store(), "user-nonce.b64", CAPTURED)
+        .await
+        .unwrap();
+    assert!(!result.claims.overall_ok);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_verifications_at_once_each_answer_from_their_own_caller() {
+    require_capture_clock();
+    let complete = Context::held(selection());
+    let missing = Context::held(without(&rim_url(RIMS[0])));
+    let (passing, refused) = tokio::join!(
+        verify(complete.store(), "user-nonce.b64", CAPTURED),
+        verify(missing.store(), "user-nonce.b64", CAPTURED),
+    );
+    assert!(passing.unwrap().0.passed());
+    let err = refusal(refused);
+    assert!(err.to_string().contains(RIMS[0]));
+}
+
+#[test]
+fn local_verification_is_chosen_only_on_a_context_that_fetches_nothing() {
+    assert!(Context::held([]).with_local_gpu_verification().is_ok());
+    assert!(Context::offline().with_local_gpu_verification().is_ok());
+    assert!(matches!(
+        Context::new().with_local_gpu_verification(),
+        Err(AttestationError::InvalidParams(_))
+    ));
+}

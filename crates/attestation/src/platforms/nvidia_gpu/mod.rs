@@ -6,9 +6,9 @@
 //! (Entity Attestation Token, RFC 9711) which is verified locally against
 //! NRAS's JWKS.
 //!
-//! Verification is pure JSON + JWS (ES384) + base64 + SHA-256, so it works on
-//! every target the rest of this library supports — including `wasm32` — with
-//! no FFI to NVIDIA's Python/C++ SDKs.
+//! The NRAS path is pure JSON + JWS (ES384) + base64 + SHA-256, so it works on
+//! every target the rest of this library supports, including `wasm32`. Local
+//! verification (`nvidia-gpu-attest`, Linux) calls NVIDIA's C SDK in process.
 //!
 //! ## Trust model
 //!
@@ -20,10 +20,12 @@
 //! that accepts both quotes proves that **both** the CPU and the GPU
 //! committed to the caller's nonce in the same attestation session.
 //!
-//! Relying on NRAS shifts trust to NVIDIA's signing key. There is no local
-//! GPU-verification feature: when no usable nonce-bound NRAS answer is attached,
-//! native verification needs NRAS. The shipped JS/WASM harness does not enable
-//! this library feature.
+//! Relying on NRAS shifts trust to NVIDIA's signing key. When no usable
+//! nonce-bound NRAS answer is attached, native verification needs NRAS,
+//! unless the context chose local verification
+//! ([`crate::Context::with_local_gpu_verification`]): NVIDIA's SDK, in this
+//! process, from RIMs and certificate status the caller holds. The shipped
+//! JS/WASM harness does not enable this library feature.
 //!
 //! When an attached NRAS answer is used, the verifier authenticates its signed
 //! claims and nonce, but does not bind that answer to the supplied bundle's
@@ -62,15 +64,21 @@ use sha2::{Digest, Sha256};
 
 pub mod provider;
 pub(crate) mod rules;
-#[cfg(test)]
+#[cfg(any(test, feature = "nvidia-gpu-attest"))]
 pub(crate) mod sdk;
 pub mod verify;
 
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
 pub mod attest;
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+pub(crate) use sdk::local;
+#[cfg(not(all(feature = "nvidia-gpu-attest", target_os = "linux")))]
+#[path = "no_sdk.rs"]
+pub(crate) mod local;
 
 pub use provider::{jwks_url_for_endpoint, Jwks, JwksKey, NrasRequest};
-pub use verify::{gather_bundle, verify_bundle, GpuCollateralSet};
+pub(crate) use verify::gather_bundle;
+pub use verify::GpuCollateralSet;
 
 use crate::collateral::{CollateralUsed, Store};
 use crate::error::{AttestationError, Result};
@@ -81,12 +89,14 @@ use crate::types::{
 #[derive(Clone, Copy)]
 pub(crate) enum GpuVerification {
     Nras,
+    Sdk,
 }
 
 impl GpuVerification {
     /// Verify `bundle` and evaluate every rule in `params`, at `now` (Unix
     /// seconds), with vendor answers only from `store`. Also returns what the
-    /// verdict should say about each piece of collateral used.
+    /// verdict should say about each piece of collateral used. The caller has
+    /// run [`rules::check_preconditions`] on `bundle` and `params`.
     ///
     /// INVARIANT: every device claim in an `Ok` result is for evidence bound
     /// to the nonce derived from `params.user_nonce`; a device without a
@@ -100,6 +110,7 @@ impl GpuVerification {
     ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
         match self {
             Self::Nras => verify::verify_with_nras(bundle, params, store, now).await,
+            Self::Sdk => local::verify(bundle, params, store, now).await,
         }
     }
 }
@@ -112,7 +123,7 @@ pub(crate) const MIN_GPU_USER_NONCE_LEN: usize = 16;
 
 /// Reject GPU user nonces shorter than [`MIN_GPU_USER_NONCE_LEN`].
 ///
-/// Integration-tested via `verify_bundle` in `verify::tests`; the attest
+/// Integration-tested through attaching in `verifier::tests`; the attest
 /// path call site is verified by code review (FFI-gated, not exercised by CI).
 pub(crate) fn check_user_nonce_len(user_nonce: &[u8]) -> Result<()> {
     if user_nonce.len() < MIN_GPU_USER_NONCE_LEN {

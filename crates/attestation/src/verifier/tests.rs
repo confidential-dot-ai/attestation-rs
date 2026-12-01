@@ -339,6 +339,33 @@ async fn a_gpu_bundle_without_devices_is_refused_before_any_fetch() {
     assert!(verifier.context().store().missing().is_empty());
 }
 
+/// Attaching takes the report data as the GPU nonce, checked before any fetch.
+#[cfg(feature = "nvidia-gpu")]
+#[tokio::test]
+async fn attaching_refuses_a_short_gpu_nonce_before_any_fetch() {
+    let mut envelope: serde_json::Value = serde_json::from_slice(&tdx_envelope()).unwrap();
+    envelope["nvidia_gpu"] = serde_json::json!({
+        "devices": [{
+            "arch": NvidiaGpuArch::Blackwell,
+            "uuid": "GPU-0",
+            "evidence_b64": "",
+            "cert_chain_b64": "",
+        }],
+        "binding": NvidiaGpuBinding::default(),
+    });
+    let too_short = vec![1; crate::platforms::nvidia_gpu::MIN_GPU_USER_NONCE_LEN - 1];
+    let verifier = Verifier::new(Context::held([]));
+    let err = verifier
+        .attach_collateral(&serde_json::to_vec(&envelope).unwrap(), &too_short)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::NvidiaGpuNonceTooShort(n) if n == too_short.len()),
+        "{err}"
+    );
+    assert!(verifier.context().store().missing().is_empty());
+}
+
 #[cfg(feature = "az-tdx")]
 #[test]
 fn with_report_data_reaches_the_cloud_platforms() {

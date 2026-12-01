@@ -42,7 +42,7 @@ impl<T, E: Display> GpuCollectionCtx<T> for std::result::Result<T, E> {
 /// rather than poisoning the whole process.
 static SDK_INITIALIZED: Mutex<bool> = Mutex::new(false);
 
-fn ensure_sdk_init() -> Result<()> {
+pub(crate) fn ensure_sdk_init() -> Result<()> {
     let mut initialized = SDK_INITIALIZED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

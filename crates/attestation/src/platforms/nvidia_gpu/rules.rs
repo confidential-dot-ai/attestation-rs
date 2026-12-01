@@ -75,12 +75,11 @@ fn archs_match(claims: &NvidiaGpuClaims, allowed: &[NvidiaGpuArch]) -> bool {
 
 pub(crate) const MAX_GPU_DEVICES: usize = 32;
 
-/// Validate bundle and params before any network or crypto work. Returns the
-/// validated `user_nonce` slice on success.
-pub(crate) fn check_preconditions<'a>(
+/// Validate bundle and params before any network or crypto work.
+pub(crate) fn check_preconditions(
     bundle: &NvidiaGpuEvidenceBundle,
-    params: &'a NvidiaGpuParams,
-) -> Result<&'a [u8]> {
+    params: &NvidiaGpuParams,
+) -> Result<()> {
     if bundle.devices.is_empty() {
         return Err(AttestationError::NvidiaGpuBundleEmpty);
     }
@@ -90,11 +89,7 @@ pub(crate) fn check_preconditions<'a>(
             MAX_GPU_DEVICES,
         ));
     }
-    let user_nonce = params
-        .user_nonce
-        .as_deref()
-        .ok_or(AttestationError::NvidiaGpuUserNonceMissing)?;
-    super::check_user_nonce_len(user_nonce)?;
+    super::check_user_nonce_len(user_nonce(params)?)?;
 
     // Enforce allowed binding algorithms. Default: only Concat { Sha256 }.
     let default_allowed = [crate::types::NvidiaGpuBinding::default()];
@@ -111,7 +106,15 @@ pub(crate) fn check_preconditions<'a>(
         return Err(AttestationError::NvidiaGpuBindingNotAllowed);
     }
 
-    Ok(user_nonce)
+    Ok(())
+}
+
+/// The caller's nonce, which every device's evidence is bound to.
+pub(crate) fn user_nonce(params: &NvidiaGpuParams) -> Result<&[u8]> {
+    params
+        .user_nonce
+        .as_deref()
+        .ok_or(AttestationError::NvidiaGpuUserNonceMissing)
 }
 
 /// NRAS requires one request per arch. Group the bundle accordingly.

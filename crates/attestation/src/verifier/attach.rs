@@ -44,6 +44,7 @@ impl Verifier {
         partial: bool,
     ) -> Result<Vec<u8>> {
         let mut envelope = parse_envelope(evidence_json)?;
+        gpu::check_attach(&envelope, report_data)?;
         let policies = Policies::all();
         let store = self
             .ctx

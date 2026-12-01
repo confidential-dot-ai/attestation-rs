@@ -12,6 +12,10 @@ pub(super) fn check_request(envelope: &AttestationEvidence, _policies: &Policies
     Ok(())
 }
 
+pub(super) fn check_attach(_envelope: &AttestationEvidence, _report_data: &[u8]) -> Result<()> {
+    Ok(())
+}
+
 pub(super) async fn verified(
     _ctx: &Context,
     platform: PlatformResult,

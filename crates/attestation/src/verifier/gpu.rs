@@ -19,6 +19,23 @@ pub(super) fn check_request(envelope: &AttestationEvidence, policies: &Policies)
     }
 }
 
+/// Check the GPU bundle as attaching gathers for it, with `report_data` as the nonce.
+pub(super) fn check_attach(envelope: &AttestationEvidence, report_data: &[u8]) -> Result<()> {
+    match &envelope.nvidia_gpu {
+        Some(bundle) => {
+            platforms::nvidia_gpu::rules::check_preconditions(bundle, &attach_params(report_data))
+        }
+        None => Ok(()),
+    }
+}
+
+fn attach_params(report_data: &[u8]) -> NvidiaGpuParams {
+    NvidiaGpuParams {
+        user_nonce: Some(report_data.to_vec()),
+        ..Default::default()
+    }
+}
+
 // INVARIANT: the GPU nonce is the CPU report data, so one challenge binds both.
 fn check_nonce_is_report_data(
     platform: PlatformType,
@@ -76,10 +93,7 @@ pub(super) async fn gather(
     let Some(bundle) = &envelope.nvidia_gpu else {
         return Ok(store.used());
     };
-    let params = NvidiaGpuParams {
-        user_nonce: Some(report_data.to_vec()),
-        ..Default::default()
-    };
+    let params = attach_params(report_data);
     let (set, _) = platforms::nvidia_gpu::gather_bundle(bundle, &params, store, now).await?;
     let jwks_url = store.nras_jwks_url()?;
     let mut used = store.used();

@@ -43,7 +43,11 @@ pub use intel::{PckCrl, QeIdentity, RootCrl, TcbInfo};
 pub use nvidia::NrasJwks;
 #[cfg(not(target_arch = "wasm32"))]
 pub use serve::Served;
-#[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+#[cfg(all(
+    feature = "nvidia-gpu",
+    target_os = "linux",
+    any(test, feature = "nvidia-gpu-attest")
+))]
 pub(crate) use store::HeldBodies;
 pub use store::{CollateralUsed, Source, Store};
 #[cfg(not(target_arch = "wasm32"))]

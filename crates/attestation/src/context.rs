@@ -4,7 +4,7 @@
 use crate::collateral::Store;
 use crate::error::{AttestationError, Result};
 #[cfg(feature = "nvidia-gpu")]
-use crate::platforms::nvidia_gpu::GpuVerification;
+use crate::platforms::nvidia_gpu::{local, GpuVerification};
 
 /// A vendor response the caller already has: the URL it came from, the body,
 /// and the issuer chain Intel PCS sent in a header (PEM), if any.
@@ -198,6 +198,19 @@ impl Context {
     pub(crate) fn gpu_verification(&self) -> GpuVerification {
         self.gpu_verification
     }
+
+    /// Verify NVIDIA GPU evidence in this process with NVIDIA's SDK instead
+    /// of asking NRAS. The SDK gets RIMs and certificate status only from
+    /// what this context holds. Needs a build with the SDK
+    /// (`nvidia-gpu-attest`, Linux), else
+    /// [`AttestationError::PlatformNotEnabled`]; a context that fetches
+    /// nothing from vendors, and none of libcurl's proxy variables set, else
+    /// [`AttestationError::InvalidParams`].
+    pub fn with_local_gpu_verification(mut self) -> Result<Self> {
+        local::check_ready(&self.store)?;
+        self.gpu_verification = GpuVerification::Sdk;
+        Ok(self)
+    }
 }
 
 #[cfg(not(feature = "nvidia-gpu"))]
@@ -237,6 +250,15 @@ mod tests {
                 Err(AttestationError::InvalidParams(_))
             ));
         }
+    }
+
+    #[cfg(all(feature = "nvidia-gpu", not(feature = "nvidia-gpu-attest")))]
+    #[test]
+    fn local_gpu_verification_needs_a_build_with_the_sdk() {
+        assert!(matches!(
+            Context::held([]).with_local_gpu_verification(),
+            Err(AttestationError::PlatformNotEnabled(_))
+        ));
     }
 
     #[test]
