@@ -364,7 +364,9 @@ mod tests {
         second.uuid = "gpu-cert:second".into();
         two.devices.push(second);
         let good = saved_findings().remove(0);
-        let mut revoked = good.clone();
+        let mut other_good = good.clone();
+        other_good["ueid"] = json!("1");
+        let mut revoked = other_good.clone();
         revoked["x-nvidia-gpu-attestation-report-cert-chain"]["x-nvidia-cert-ocsp-status"] =
             json!("revoked");
         let verified = |findings: &[Value]| {
@@ -372,9 +374,45 @@ mod tests {
             assert!(result.device_policy_met && result.device_count_match);
             result.claims.overall_ok
         };
-        assert!(verified(&[good.clone(), good.clone()]));
+        assert!(verified(&[good.clone(), other_good]));
         assert!(!verified(&[good.clone(), revoked.clone()]));
         assert!(!verified(&[revoked, good]));
+    }
+
+    /// The B200's evidence named for two GPUs.
+    fn two_gpus() -> NvidiaGpuEvidenceBundle {
+        let mut two = bundle();
+        let mut second = two.devices[0].clone();
+        second.uuid = "gpu-cert:second".into();
+        two.devices.push(second);
+        two
+    }
+
+    #[test]
+    fn the_same_gpu_twice_counts_once() {
+        let good = saved_findings().remove(0);
+        let result = judge(
+            &[good.clone(), good],
+            &rims(),
+            &two_gpus(),
+            &params(),
+            &nonce(),
+            CAPTURED,
+        );
+        let result = result.unwrap();
+        assert!(!result.device_count_match);
+        assert!(!result.passed());
+    }
+
+    #[test]
+    fn a_gpu_without_a_device_identity_does_not_count() {
+        let mut nameless = saved_findings().remove(0);
+        nameless.as_object_mut().unwrap().remove("ueid");
+        let one = std::slice::from_ref(&nameless);
+        assert!(!judged(one, CAPTURED).device_count_match);
+        let twice = [nameless.clone(), nameless];
+        let result = judge(&twice, &rims(), &two_gpus(), &params(), &nonce(), CAPTURED);
+        assert!(!result.unwrap().device_count_match);
     }
 
     #[test]
@@ -397,6 +435,7 @@ mod tests {
         let blackwell = saved_findings().remove(0);
         let mut hopper = blackwell.clone();
         hopper["hwmodel"] = json!("GH100 A01 GSP BROM");
+        hopper["ueid"] = json!("1");
         let mut mixed = bundle();
         let mut hopper_device = mixed.devices[0].clone();
         hopper_device.arch = NvidiaGpuArch::Hopper;

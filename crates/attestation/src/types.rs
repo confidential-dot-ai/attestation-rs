@@ -538,8 +538,8 @@ pub struct NvidiaGpuResult {
     pub claims: NvidiaGpuClaims,
     /// Every device's arch is in `expected_archs` (`None` if no allowlist).
     pub archs_allowed: Option<bool>,
-    /// For each arch group, NRAS returned one device claim per device in the
-    /// group, none of another arch.
+    /// One device claim per device, none of another arch, each naming a
+    /// device identity that no other claim names.
     pub device_count_match: bool,
     /// Every device satisfied the [`NvidiaGpuDevicePolicy`].
     pub device_policy_met: bool,
