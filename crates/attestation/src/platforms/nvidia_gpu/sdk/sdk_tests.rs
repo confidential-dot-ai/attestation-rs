@@ -1,10 +1,12 @@
 //! Local verification through NVIDIA's SDK, on a B200's evidence, RIMs and
 //! certificate status saved on 1 December 2026.
 
+use std::ops::RangeBounds;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tdx")]
 use base64::Engine;
+use serde_json::Value;
 
 use super::b200::{
     bundle, cert_ids, params_with, read, selection, status_url, CAPTURED, DAY,
@@ -22,17 +24,24 @@ const FIRST_STATUS_SIGNER_EXPIRY: i64 = 1_805_414_399;
 const VBIOS_SIGNER_STATUS: &str =
     "3982c62202e0f6e330f4429ab4359137b3f2c6af94ac1617029b74b8b8b305d4";
 
-/// The SDK checks NVIDIA's status signers by the system clock, so the saved
-/// status verifies only while they are valid.
-fn require_capture_clock() {
+/// The SDK checks NVIDIA's status signers by the system clock.
+fn require_clock(within: impl RangeBounds<i64>, faketime: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     assert!(
-        (DEVICE_CHAIN_STATUS_TIME..=FIRST_STATUS_SIGNER_EXPIRY).contains(&now),
-        "run under a fixed clock: FAKETIME='@2026-12-01 05:00:00' \
+        within.contains(&now),
+        "run under a fixed clock: FAKETIME='{faketime}' \
          FAKETIME_DONT_FAKE_MONOTONIC=1 LD_PRELOAD=.../libfaketime.so.1"
+    );
+}
+
+/// The saved status verifies only while NVIDIA's status signers are valid.
+fn require_capture_clock() {
+    require_clock(
+        DEVICE_CHAIN_STATUS_TIME..=FIRST_STATUS_SIGNER_EXPIRY,
+        "@2026-12-01 05:00:00",
     );
 }
 
@@ -159,6 +168,26 @@ async fn two_verifications_at_once_each_answer_from_their_own_caller() {
     assert!(passing.unwrap().0.passed());
     let err = refusal(refused);
     assert!(err.to_string().contains(RIMS[0]));
+}
+
+/// The limit of a saved generation: whatever the verification time, the SDK
+/// finds the device chain's status invalid once its signers expire by the
+/// guest clock, and finds nothing else different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a clock past FIRST_STATUS_SIGNER_EXPIRY; CI runs it"]
+async fn the_sdk_refuses_the_device_chains_status_once_its_signers_expire() {
+    require_clock(FIRST_STATUS_SIGNER_EXPIRY + 1.., "@2027-03-20 00:00:00");
+    let ctx = Context::held(selection());
+    let (result, _) = verify(ctx.store(), "user-nonce.b64", CAPTURED)
+        .await
+        .unwrap();
+    assert!(!result.passed());
+
+    let mut expected: Vec<Value> = serde_json::from_slice(&read("sdk-findings.json")).unwrap();
+    let device_chain = &mut expected[0]["x-nvidia-gpu-attestation-report-cert-chain"];
+    device_chain["x-nvidia-cert-ocsp-response-valid"] = false.into();
+    let found: Vec<&Value> = result.claims.devices.iter().map(|d| &d.raw).collect();
+    assert_eq!(found, expected.iter().collect::<Vec<_>>());
 }
 
 #[test]
