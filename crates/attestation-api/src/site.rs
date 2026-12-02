@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context as _};
-use attestation::collateral::{Collateral, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
+use attestation::collateral::{Collateral, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
 use attestation::platforms::nvidia_gpu::is_site_gpu_collateral;
 use attestation::{AttachedCollateral, AttestationError, HeldResponse, PlatformType};
 use chrono::{DateTime, Utc};
@@ -42,9 +42,12 @@ struct GenerationFile {
     objects: Vec<AttachedCollateral>,
 }
 
-/// A generation's objects as the verifier holds them.
+/// A generation's objects as the verifier holds them, and the platform its
+/// Intel objects are for.
 struct Generation {
     prepared_at: DateTime<Utc>,
+    fmspc: Fmspc,
+    ca: PckCa,
     intel: Vec<HeldResponse>,
     nvidia: Vec<HeldResponse>,
 }
@@ -69,8 +72,9 @@ pub(crate) fn detect_tdx() -> Result<PlatformType, ApiError> {
 
 impl Site {
     /// Load the generation file named in `config`, refusing a missing or
-    /// invalid one, or local GPU verification this build cannot do.
-    pub fn load(config: &SiteConfig) -> anyhow::Result<Self> {
+    /// invalid one, one whose Intel objects fail their own checks at its
+    /// preparation time, or local GPU verification this build cannot do.
+    pub async fn load(config: &SiteConfig) -> anyhow::Result<Self> {
         if config.local_gpu_verification {
             attestation::Context::held([]).with_local_gpu_verification()?;
         }
@@ -79,6 +83,10 @@ impl Site {
             .with_context(|| format!("reading the generation {}", path.display()))?;
         let generation = Generation::parse(&bytes)
             .with_context(|| format!("the generation {}", path.display()))?;
+        generation
+            .check_intel()
+            .await
+            .with_context(|| format!("the Intel objects of the generation {}", path.display()))?;
         let site = Self {
             local_gpu_verification: config.local_gpu_verification,
             digest: hex::encode(Sha256::digest(&bytes)),
@@ -144,25 +152,48 @@ impl Generation {
         let file: GenerationFile = serde_json::from_slice(bytes).context("malformed")?;
         let (mut intel, mut nvidia) = (Vec::with_capacity(INTEL_KINDS), Vec::new());
         let (mut intel_kinds, mut nvidia_urls) = (HashSet::new(), HashSet::new());
+        let (mut fmspc, mut ca) = (None, None);
         for object in file.objects {
             let (kind, response) = held(object)?;
-            if kind == Kind::Nvidia {
+            if matches!(kind, Kind::Nvidia) {
                 ensure!(
                     nvidia_urls.insert(response.0.clone()),
                     "duplicate NVIDIA object"
                 );
                 nvidia.push(response);
-            } else {
-                ensure!(intel_kinds.insert(kind), "duplicate Intel object");
-                intel.push(response);
+                continue;
             }
+            ensure!(
+                intel_kinds.insert(std::mem::discriminant(&kind)),
+                "duplicate Intel object"
+            );
+            match kind {
+                Kind::TcbInfo(id) => fmspc = Some(id),
+                Kind::PckCrl(issuer) => ca = Some(issuer),
+                _ => {}
+            }
+            intel.push(response);
         }
         ensure!(intel_kinds.len() == INTEL_KINDS, "missing Intel object");
         Ok(Self {
             prepared_at: file.prepared_at,
+            fmspc: fmspc.context("missing TCB Info")?,
+            ca: ca.context("missing PCK CRL")?,
             intel,
             nvidia,
         })
+    }
+
+    /// Intel's four objects, their signers and CRLs, at the preparation time.
+    async fn check_intel(&self) -> attestation::Result<()> {
+        let prepared_at = self.prepared_at.timestamp();
+        attestation::check_selected_tdx_collateral(
+            self.fmspc,
+            self.ca,
+            self.intel.clone(),
+            prepared_at,
+        )
+        .await
     }
 }
 
@@ -181,11 +212,11 @@ fn held(object: AttachedCollateral) -> anyhow::Result<(Kind, HeldResponse)> {
 
 const INTEL_KINDS: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 enum Kind {
-    TcbInfo,
+    TcbInfo(Fmspc),
     QeIdentity,
-    PckCrl,
+    PckCrl(PckCa),
     RootCrl,
     Nvidia,
 }
@@ -193,7 +224,7 @@ enum Kind {
 impl Kind {
     fn issuer_chain_is_valid(self, chain: Option<&str>) -> bool {
         match self {
-            Kind::TcbInfo | Kind::QeIdentity | Kind::PckCrl => {
+            Kind::TcbInfo(_) | Kind::QeIdentity | Kind::PckCrl(_) => {
                 chain.is_some_and(|chain| !chain.is_empty())
             }
             Kind::RootCrl | Kind::Nvidia => chain.is_none(),
@@ -209,7 +240,7 @@ fn classify(url: &str) -> Option<(Kind, String)> {
     if let Some((_, id)) = url.rsplit_once("?fmspc=") {
         let id = hex::decode(id).ok()?.try_into().ok()?;
         let expected = TcbInfo::url(&id);
-        return (url == expected).then_some((Kind::TcbInfo, expected));
+        return (url == expected).then_some((Kind::TcbInfo(id), expected));
     }
     if url == QeIdentity::url(&()) {
         return Some((Kind::QeIdentity, url.to_string()));
@@ -217,7 +248,7 @@ fn classify(url: &str) -> Option<(Kind, String)> {
     for ca in [PckCa::Platform, PckCa::Processor] {
         let expected = PckCrl::url(&ca);
         if url.strip_suffix("&encoding=der") == Some(&expected) {
-            return Some((Kind::PckCrl, expected));
+            return Some((Kind::PckCrl(ca), expected));
         }
     }
     (url == RootCrl::url(&())).then(|| (Kind::RootCrl, url.to_string()))
@@ -272,6 +303,8 @@ mod tests {
         let objects = with_intel(vec![object(RIM, None), object(&status(CERT_ID), None)]);
         let generation = parse(json!({ "prepared_at": PREPARED_AT, "objects": objects })).unwrap();
         assert_eq!(generation.prepared_at.timestamp(), 1_792_108_800);
+        assert_eq!(generation.fmspc, [0x00, 0xa0, 0x6d, 0x08, 0x00, 0x00]);
+        assert_eq!(generation.ca, PckCa::Platform);
         let intel: Vec<&str> = generation
             .intel
             .iter()
@@ -349,6 +382,8 @@ mod tests {
             digest: String::new(),
             generation: Generation {
                 prepared_at: DateTime::UNIX_EPOCH,
+                fmspc: [0; 6],
+                ca: PckCa::Platform,
                 intel: Vec::new(),
                 nvidia: Vec::new(),
             },

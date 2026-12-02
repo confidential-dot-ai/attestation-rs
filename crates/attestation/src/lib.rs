@@ -97,7 +97,7 @@ pub use platforms::snp::{Snp, SnpParams, SnpResult};
 #[cfg(all(feature = "attest", feature = "tdx", target_os = "linux"))]
 pub use platforms::tdx::attest::TdxQuoteMethod;
 #[cfg(feature = "tdx")]
-pub use platforms::tdx::{Tdx, TdxParams, TdxResult};
+pub use platforms::tdx::{verify::check_selected_tdx_collateral, Tdx, TdxParams, TdxResult};
 pub use types::*;
 #[cfg(feature = "tdx")]
 pub use verifier::verify_with_site_selection;

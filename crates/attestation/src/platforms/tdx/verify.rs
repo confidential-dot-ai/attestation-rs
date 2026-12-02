@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::b64;
 
-use crate::collateral::{CollateralUsed, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo};
+use crate::collateral::{
+    Collateral, CollateralUsed, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo,
+};
 use crate::error::{AttestationError, Result};
 use crate::platform::Platform;
 use crate::types::{Claims, DcapVerificationStatus, PlatformType, TdxTcbStatus};
@@ -495,10 +497,19 @@ impl TdxCollateralSet {
         now: i64,
     ) -> Result<(Self, Vec<CollateralUsed>)> {
         let pck = PckChain::of(quote_bytes, quote)?;
+        Self::gather_for(pck.extension.fmspc, pck.ca, store, now).await
+    }
+
+    async fn gather_for(
+        fmspc: Fmspc,
+        ca: PckCa,
+        store: &Store,
+        now: i64,
+    ) -> Result<(Self, Vec<CollateralUsed>)> {
         let (tcb_info, qe_identity, pck_crl, root_crl) = futures_util::join!(
-            store.get::<TcbInfo>(&pck.extension.fmspc, now),
+            store.get::<TcbInfo>(&fmspc, now),
             store.get::<QeIdentity>(&(), now),
-            store.get::<PckCrl>(&pck.ca, now),
+            store.get::<PckCrl>(&ca, now),
             store.get::<RootCrl>(&(), now)
         );
         let ((tcb_info, u1), (qe_identity, u2), (pck_crl, u3), (root_crl, u4)) =
@@ -511,6 +522,94 @@ impl TdxCollateralSet {
         };
         Ok((collateral, vec![u1, u2, u3, u4]))
     }
+}
+
+/// Check a site generation's four Intel objects, their signers and CRLs, at its
+/// preparation time `prepared_at`, without a quote. The generation names the
+/// FMSPC and the PCK CA; grading a platform needs a quote.
+pub async fn check_selected_tdx_collateral(
+    fmspc: Fmspc,
+    ca: PckCa,
+    responses: Vec<crate::HeldResponse>,
+    prepared_at: i64,
+) -> Result<()> {
+    if responses.len() != 4 {
+        return Err(AttestationError::CertChainError(
+            "expected the generation's four Intel objects".into(),
+        ));
+    }
+    // INVARIANT: each issuer chain is valid at `prepared_at` as well as at its object's issue date.
+    let crl_url = PckCrl::url(&ca);
+    let root_url = RootCrl::url(&());
+    for (url, _, chain) in &responses {
+        if *url == root_url {
+            continue;
+        }
+        let signer = if *url == crl_url {
+            ca.signer()
+        } else {
+            super::dcap::TCB_SIGNING
+        };
+        let chain = chain
+            .as_ref()
+            .ok_or_else(|| AttestationError::CertChainError("missing Intel issuer chain".into()))?;
+        super::dcap::verify_signing_cert_chain(chain.as_bytes(), prepared_at, signer)?;
+    }
+    let context = crate::Context::held(responses).at(prepared_at)?;
+    let (set, used) = TdxCollateralSet::gather_for(fmspc, ca, context.store(), prepared_at)
+        .await
+        .map_err(|e| {
+            if e.is_retryable() {
+                AttestationError::CertChainError(
+                    "Intel collateral is missing or outside its validity or version floor".into(),
+                )
+            } else {
+                e
+            }
+        })?;
+    for piece in used {
+        if !piece.current
+            || !piece.acceptable()
+            || piece.next_update.is_none_or(|end| prepared_at >= end)
+        {
+            return Err(AttestationError::CertChainError(format!(
+                "{} is outside its validity or below the shipped version floor",
+                piece.name
+            )));
+        }
+    }
+    set.check_site_signers(prepared_at)
+}
+
+impl TdxCollateralSet {
+    fn check_site_signers(&self, now: i64) -> Result<()> {
+        super::dcap::verify_cert_validity_period(
+            super::dcap::INTEL_SGX_ROOT_CA,
+            "Intel SGX Root CA",
+            now,
+        )?;
+        self.check_tcb_signers(now)?;
+        let pck_ca = self.pck_crl.ca.signer();
+        super::dcap::verify_cert_validity_period(&self.pck_crl.signer, pck_ca, now)?;
+        refuse_revoked(&self.pck_crl.signer, pck_ca, &self.root_crl.der)
+    }
+
+    fn check_tcb_signers(&self, now: i64) -> Result<()> {
+        for signer in [&self.tcb_info.signer, &self.qe_identity.signer] {
+            super::dcap::verify_cert_validity_period(signer, super::dcap::TCB_SIGNING, now)?;
+            refuse_revoked(signer, "TCB Signing", &self.root_crl.der)?;
+        }
+        Ok(())
+    }
+}
+
+fn refuse_revoked(signer: &[u8], name: &str, root_crl: &[u8]) -> Result<()> {
+    if super::dcap::cert_revoked(signer, root_crl)? {
+        return Err(AttestationError::CertChainError(format!(
+            "Intel revoked the {name} certificate"
+        )));
+    }
+    Ok(())
 }
 
 /// What the quote's PCK chain says about which collateral applies.
@@ -714,17 +813,7 @@ pub(crate) fn check_collateral(
             "the collateral is not for this quote's platform".into(),
         ));
     }
-    for signer in [&collateral.tcb_info.signer, &collateral.qe_identity.signer] {
-        super::dcap::verify_cert_validity_period(signer, super::dcap::TCB_SIGNING, now)?;
-        if super::dcap::cert_revoked_from_der(
-            std::slice::from_ref(signer),
-            &collateral.root_crl.der,
-        )? {
-            return Err(AttestationError::CertChainError(
-                "Intel revoked the TCB Signing certificate".into(),
-            ));
-        }
-    }
+    collateral.check_tcb_signers(now)?;
     // A CA name alone cannot bind a CRL to the issuing key in this quote's PCK chain.
     if collateral.pck_crl.signer != pck.der[1] {
         return Err(AttestationError::CertChainError(
@@ -1039,9 +1128,56 @@ mod tests {
         assert_eq!(result(&set, &params).crl_ok, Some(false));
         (set.root_crl.der, set.pck_crl.der) = (listing.der().to_vec(), fresh.pck_crl.der.clone());
         assert_eq!(result(&set, &params).crl_ok, Some(false));
+        assert!(set
+            .check_site_signers(now)
+            .unwrap_err()
+            .to_string()
+            .contains("revoked the Intel SGX PCK Platform CA"));
+
+        // Isolate signer validity from object nextUpdate using the already-verified collateral.
+        let mut cert = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        cert.not_before = rcgen::date_time_ymd(2026, 10, 1);
+        cert.not_after = rcgen::date_time_ymd(2026, 10, 16) - std::time::Duration::from_secs(1);
+        set.root_crl.der = fresh.root_crl.der.clone();
+        set.tcb_info.signer = cert.self_signed(&key).unwrap().der().to_vec();
+        assert!(now < set.tcb_info.next_update);
+        assert!(set.check_site_signers(set.tcb_info.issue_date).is_ok());
+        let expired = set.check_site_signers(now).unwrap_err();
+        assert!(expired.to_string().contains("certificate has expired"));
+        assert!(!expired.is_retryable());
         let status = result(&fresh, &params).tcb_status.unwrap().tcb_status;
         params.accepted_tcb_statuses.retain(|s| *s != status);
         assert!(!result(&fresh, &params).passed());
+    }
+
+    #[tokio::test]
+    async fn selected_tdx_preflight_checks_all_four_vendor_signatures_without_a_quote() {
+        let check = |responses| {
+            check_selected_tdx_collateral(
+                [0x00, 0xa0, 0x6d, 0x08, 0x00, 0x00],
+                PckCa::Platform,
+                responses,
+                crate::testing::NOW,
+            )
+        };
+        assert!(check(crate::testing::selected()).await.is_ok());
+        for i in 0..4 {
+            let mut pieces = crate::testing::selected();
+            let (url, body, _) = &mut pieces[i];
+            if url.contains("/tcb?") || url.ends_with("/identity") {
+                let prefix = br#""signature":""#;
+                let at = body
+                    .windows(prefix.len())
+                    .position(|part| part == prefix)
+                    .unwrap()
+                    + prefix.len();
+                body[at] = if body[at] == b'1' { b'2' } else { b'1' };
+            } else {
+                // Flip a CRL signature bit while keeping the DER object parseable.
+                *body.last_mut().unwrap() ^= 1;
+            }
+            assert!(check(pieces).await.is_err());
+        }
     }
 
     // Load real test fixtures at compile time

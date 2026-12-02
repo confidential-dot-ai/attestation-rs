@@ -97,8 +97,9 @@ omitted when not issued. **HTTP 200 does not mean passed.**
 
 With `[verify.site]` (site mode), the service loads one generation of
 vendor objects from the file `generation` names, once at startup, refuses to
-start if it is missing or invalid, and never fetches collateral. Every
-verdict is judged at the generation's preparation time. `/attest` on a TDX
+start if it is missing or invalid or its Intel objects fail their own
+checks, and never fetches collateral. Every verdict is judged at the
+generation's preparation time. `/attest` on a TDX
 guest produces bare TDX evidence, with GPU evidence when asked, and attaches
 no collateral. `/verify` checks bare-metal TDX evidence against the
 generation, and takes GPU evidence or a GPU policy only with

@@ -196,7 +196,10 @@ and the Root CA CRL, and any number of NVIDIA objects: RIMs at
 `https://rim.attestation.nvidia.com/v1/rim/<id>` and certificate statuses at
 `https://ocsp.ndis.nvidia.com#cert-id=<hex>`, where `<hex>` is 64 lowercase
 hex digits. NVIDIA objects carry no issuer chain, and each URL appears once.
-An empty body or any other URL is refused.
+An empty body or any other URL is refused. Before listening, the service
+checks the four Intel objects, their signing certificates and CRLs, and their
+signed validity and version floors at the preparation time, and exits if any
+check fails.
 
 `/attest` emits bare TDX evidence, with GPU evidence when asked, and
 attaches no collateral. `/verify` returns its verdict directly and verifies
