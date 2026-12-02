@@ -49,14 +49,15 @@ impl CertIdDigest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClaimedStatus {
     this_update: i64,
-    next_update: Option<i64>,
+    next_update: i64,
     responder_not_before: i64,
     responder_not_after: i64,
 }
 
 impl ClaimedStatus {
     /// `response`, when it is a successful status answering "good" for
-    /// exactly the certificate `asked` names and for nothing else.
+    /// exactly the certificate `asked` names and for nothing else, until a
+    /// nextUpdate no earlier than its thisUpdate.
     pub(crate) fn parse(response: &[u8], asked: CertIdDigest) -> Result<Self> {
         let response = OcspResponse::from_der(response)
             .map_err(|e| refused(format!("unreadable certificate status: {e}")))?;
@@ -91,23 +92,31 @@ impl ClaimedStatus {
                 "a stored status must carry exactly its responder's certificate",
             ));
         };
+        let next_update = single
+            .next_update
+            .ok_or_else(|| refused("a stored status must carry a nextUpdate"))?;
         let validity = &responder.tbs_certificate.validity;
-        Ok(Self {
+        let status = Self {
             this_update: unix_seconds(single.this_update.0.to_unix_duration()),
-            next_update: single
-                .next_update
-                .map(|next| unix_seconds(next.0.to_unix_duration())),
+            next_update: unix_seconds(next_update.0.to_unix_duration()),
             responder_not_before: unix_seconds(validity.not_before.to_unix_duration()),
             responder_not_after: unix_seconds(validity.not_after.to_unix_duration()),
-        })
+        };
+        if status.next_update < status.this_update {
+            return Err(refused("certificate status ends before it begins"));
+        }
+        if status.responder_not_after < status.responder_not_before {
+            return Err(refused(
+                "the certificate status responder's certificate ends before it begins",
+            ));
+        }
+        Ok(status)
     }
 
     /// The last second this status counts: its nextUpdate, or when its
     /// responder's certificate expires if sooner.
     pub(crate) fn validity_end(&self) -> i64 {
-        self.next_update.map_or(self.responder_not_after, |next| {
-            next.min(self.responder_not_after)
-        })
+        self.next_update.min(self.responder_not_after)
     }
 
     /// Refuse this status at `now` (Unix seconds) unless
@@ -121,11 +130,11 @@ impl ClaimedStatus {
                 utc(now)
             )));
         }
-        if let Some(next_update) = self.next_update.filter(|next| now > *next) {
+        if now > self.next_update {
             return Err(refused(format!(
                 "certificate status made at {} is past its nextUpdate {} at {}",
                 utc(self.this_update),
-                utc(next_update),
+                utc(self.next_update),
                 utc(now)
             )));
         }
@@ -206,7 +215,7 @@ mod tests {
                     .contains(&status.this_update),
                 "{status:?}"
             );
-            assert_eq!(status.next_update, Some(status.this_update + DAY));
+            assert_eq!(status.next_update, status.this_update + DAY);
         }
     }
 
@@ -317,36 +326,60 @@ mod tests {
         responder_inside_status.check_at(made + DAY - 1).unwrap();
         for outside in [made, made + DAY] {
             let err = responder_inside_status.check_at(outside).unwrap_err();
-            assert!(err.to_string().contains("responder's certificate"), "{err}");
+            assert!(
+                err.to_string().contains("responder's certificate"),
+                "at {outside}"
+            );
         }
+    }
 
-        let without_next_update = ClaimedStatus {
-            next_update: None,
-            ..saved
-        };
-        assert_eq!(
-            without_next_update.validity_end(),
-            saved.responder_not_after
-        );
-        without_next_update
-            .check_at(saved.responder_not_after)
-            .unwrap();
-        assert!(without_next_update
-            .check_at(saved.responder_not_after + 1)
-            .is_err());
+    /// `response` with its basic response changed by `edit`, unsigned.
+    fn edited(response: &[u8], edit: impl FnOnce(&mut BasicOcspResponse)) -> Vec<u8> {
+        let mut response = OcspResponse::from_der(response).unwrap();
+        let bytes = response.response_bytes.as_mut().unwrap();
+        let mut basic = BasicOcspResponse::from_der(bytes.response.as_bytes()).unwrap();
+        edit(&mut basic);
+        bytes.response = der::asn1::OctetString::new(basic.to_der().unwrap()).unwrap();
+        response.to_der().unwrap()
+    }
+
+    #[test]
+    fn a_status_without_a_next_update_or_with_an_inverted_window_is_refused() {
+        let (digest, body) = device_chain_response();
+        assert!(ClaimedStatus::parse(&edited(&body, |_| {}), digest).is_ok());
+        type Edit = fn(&mut BasicOcspResponse);
+        let edits: [(Edit, &str); 3] = [
+            (
+                |basic| basic.tbs_response_data.responses[0].next_update = None,
+                "a stored status must carry a nextUpdate",
+            ),
+            (
+                |basic| {
+                    let single = &mut basic.tbs_response_data.responses[0];
+                    let next_update = single.next_update.replace(single.this_update);
+                    single.this_update = next_update.unwrap();
+                },
+                "certificate status ends before it begins",
+            ),
+            (
+                |basic| {
+                    let validity = &mut basic.certs.as_mut().unwrap()[0].tbs_certificate.validity;
+                    std::mem::swap(&mut validity.not_before, &mut validity.not_after);
+                },
+                "responder's certificate ends before it begins",
+            ),
+        ];
+        for (case, (edit, why)) in edits.into_iter().enumerate() {
+            let refusal = ClaimedStatus::parse(&edited(&body, edit), digest).unwrap_err();
+            assert!(refusal.to_string().contains(why), "case {case}");
+        }
     }
 
     #[test]
     fn a_status_must_carry_exactly_its_responders_certificate() {
         let (digest, body) = device_chain_response();
-        let carrying = |certs: Option<Vec<x509_cert::Certificate>>| {
-            let mut response = OcspResponse::from_der(&body).unwrap();
-            let bytes = response.response_bytes.as_mut().unwrap();
-            let mut basic = BasicOcspResponse::from_der(bytes.response.as_bytes()).unwrap();
-            basic.certs = certs;
-            bytes.response = der::asn1::OctetString::new(basic.to_der().unwrap()).unwrap();
-            response.to_der().unwrap()
-        };
+        let carrying =
+            |certs: Option<Vec<x509_cert::Certificate>>| edited(&body, |basic| basic.certs = certs);
         let responder = basic_response(&body).certs.unwrap().remove(0);
         let saved = ClaimedStatus::parse(&body, digest).unwrap();
         let rebuilt = carrying(Some(vec![responder.clone()]));

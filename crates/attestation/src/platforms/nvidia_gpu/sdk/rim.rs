@@ -216,6 +216,7 @@ fn the_signature<'a, 'input>(
 /// The certificates, as DER, in the `KeyInfo` of a signature over the whole
 /// document, which names no key but theirs.
 fn signature_certificates(signature: Node) -> std::result::Result<Vec<Vec<u8>>, String> {
+    exact_attributes(signature)?;
     let [signed_info, value, key_info] =
         dsig_children(signature, ["SignedInfo", "SignatureValue", "KeyInfo"])?;
     signs_the_whole_document(signed_info)?;
@@ -228,6 +229,34 @@ fn signature_certificates(signature: Node) -> std::result::Result<Vec<Vec<u8>>, 
         ));
     }
     certificates.into_iter().map(certificate).collect()
+}
+
+/// Every element of `signature`, itself included, with exactly the attributes
+/// XML-DSig gives it here, unprefixed, since libxml2 reads an attribute by its
+/// local name alone.
+fn exact_attributes(signature: Node) -> std::result::Result<(), String> {
+    for element in signature.descendants().filter(Node::is_element) {
+        let name = element.tag_name().name();
+        let expected: &[&str] = match name {
+            "CanonicalizationMethod" | "SignatureMethod" | "Transform" | "DigestMethod" => {
+                &["Algorithm"]
+            }
+            "Reference" => &["URI"],
+            _ => &[],
+        };
+        if !has_exactly(element, expected) {
+            return Err(format!("{name} with attributes other than {expected:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The attributes of `element` are `expected`, unprefixed, in any order.
+fn has_exactly(element: Node, expected: &[&str]) -> bool {
+    element.attributes().len() == expected.len()
+        && element
+            .attributes()
+            .all(|a| a.namespace().is_none() && expected.contains(&a.name()))
 }
 
 /// One reference, to the document without its signature, canonicalized and
@@ -319,8 +348,9 @@ fn certificate(node: Node) -> std::result::Result<Vec<u8>, String> {
 }
 
 /// `chain`, leaf first, parsed: the last certificate is NVIDIA's RIM root,
-/// byte for byte, and each other is signed by the next, checked from the
-/// root down, within X.509 path constraints.
+/// byte for byte, no certificate appears twice, even signed anew, and each
+/// other is issued by the next, checked from the root down, within X.509 path
+/// constraints.
 fn issued_by_nvidia(chain: &[Vec<u8>]) -> std::result::Result<Vec<Certificate>, String> {
     let root = pem::parse(NVIDIA_RIM_ROOT).map_err(|e| e.to_string())?;
     if chain.last().map(Vec::as_slice) != Some(root.contents()) {
@@ -331,17 +361,52 @@ fn issued_by_nvidia(chain: &[Vec<u8>]) -> std::result::Result<Vec<Certificate>, 
         .map(|der| Certificate::from_der(der))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| format!("unreadable signer certificate: {e}"))?;
+    let twice = (1..chain.len()).any(|index| {
+        let tbs = &chain[index].tbs_certificate;
+        chain[..index]
+            .iter()
+            .any(|earlier| earlier.tbs_certificate == *tbs)
+    });
+    if twice {
+        return Err("a signer certificate twice in the chain".into());
+    }
     for (index, pair) in chain.windows(2).enumerate().rev() {
-        verify_cert_signature(&pair[0], &pair[1], index)
-            .map_err(|_| format!("signer certificate {index} is not issued by the next"))?;
+        issued_by(&pair[0], &pair[1], index)?;
     }
     within_path_constraints(&chain)?;
     Ok(chain)
 }
 
+/// `certificate`, at `index` in its chain, issued by `issuer`: named as its
+/// issuer, and signed by its key under the one algorithm `certificate` names.
+fn issued_by(
+    certificate: &Certificate,
+    issuer: &Certificate,
+    index: usize,
+) -> std::result::Result<(), String> {
+    if certificate.tbs_certificate.issuer != issuer.tbs_certificate.subject {
+        return Err(format!(
+            "signer certificate {index} names an issuer other than the next"
+        ));
+    }
+    if certificate.signature_algorithm != certificate.tbs_certificate.signature {
+        return Err(format!(
+            "signer certificate {index} names two signature algorithms"
+        ));
+    }
+    // INVARIANT: the raw bytes `verify_cert_signature` checks are the whole signature.
+    if certificate.signature.as_bytes().is_none() {
+        return Err(format!(
+            "signer certificate {index} has a signature with unused bits"
+        ));
+    }
+    verify_cert_signature(certificate, issuer, index)
+        .map_err(|_| format!("signer certificate {index} is not issued by the next"))
+}
+
 /// `chain`, leaf first, within X.509 path constraints: every issuer a CA that
 /// may sign certificates, with no more CAs below it than its path length
-/// allows, and the leaf a certificate that may sign.
+/// allows, and the leaf a certificate that may sign and is not a CA.
 fn within_path_constraints(chain: &[Certificate]) -> std::result::Result<(), String> {
     let [leaf, issuers @ ..] = chain else {
         return Err("no signer certificate".into());
@@ -372,6 +437,9 @@ fn within_path_constraints(chain: &[Certificate]) -> std::result::Result<(), Str
     if !extension::<KeyUsage>(leaf)?.is_some_and(|usage| usage.digital_signature()) {
         return Err("a signing certificate without keyUsage digitalSignature".into());
     }
+    if extension::<BasicConstraints>(leaf)?.is_some_and(|constraints| constraints.ca) {
+        return Err("a signing certificate that is a CA".into());
+    }
     Ok(())
 }
 
@@ -389,6 +457,7 @@ where
 mod tests {
     use std::time::{Duration, Instant};
 
+    use der::Encode;
     use rcgen::BasicConstraints::{Constrained, Unconstrained};
     use rcgen::DnType::{self, *};
     use rcgen::IsCa;
@@ -435,7 +504,7 @@ mod tests {
         match NvidiaSignedRim::of(answer) {
             Ok(_) => true,
             Err(AttestationError::CertChainError(_)) => false,
-            Err(other) => panic!("{other}"),
+            Err(_) => panic!("a refusal that is not final"),
         }
     }
 
@@ -522,7 +591,7 @@ mod tests {
             )
             .replacen("ecdsa-sha384", "rsa-sha256", 1)
             .replacen(X509_DATA, &format!("{KEY_VALUE}{X509_DATA}"), 1);
-        assert!(!accepted(&attack), "the reviewer's attack");
+        assert!(!accepted(&attack), "a KeyValue beside NVIDIA's chain");
         let declared = format!(r#"<ds:KeyValue xmlns:ds="{DSIG}">"#);
         let outside = KEY_VALUE.replacen("<ds:KeyValue>", &declared, 1) + "<ds:Signature ";
         let name = format!("<ds:KeyName>N</ds:KeyName>{X509_DATA}");
@@ -574,9 +643,74 @@ mod tests {
     fn a_signer_chain_of_over_five_certificates_is_refused() {
         let nvidia = nvidia_chain();
         let [leaf, l3, ca, root] = [&nvidia[0][..], &nvidia[1], &nvidia[2], &nvidia[3]];
-        // NVIDIA's RIM root signs itself.
-        assert!(accepted_with(&[leaf, l3, ca, root, root]));
-        assert!(!accepted_with(&[leaf, l3, ca, root, root, root]));
+        let refusal = |chain: &[&[u8]]| {
+            let refusal = NvidiaSignedRim::of(&answer(&with_chain(chain))).unwrap_err();
+            refusal.to_string()
+        };
+        assert!(refusal(&[leaf, l3, ca, root, root]).contains("twice in the chain"));
+        let too_many = refusal(&[leaf, l3, ca, root, root, root]);
+        assert!(too_many.contains("over 5 signer certificates"));
+    }
+
+    #[test]
+    fn a_signer_certificate_twice_is_refused() {
+        let nvidia = nvidia_chain();
+        let [leaf, l3, ca, root] = [&nvidia[0][..], &nvidia[1], &nvidia[2], &nvidia[3]];
+        for (case, chain) in [vec![root, root], vec![leaf, l3, l3, ca, root]]
+            .iter()
+            .enumerate()
+        {
+            let refusal = NvidiaSignedRim::of(&answer(&with_chain(chain))).unwrap_err();
+            let twice = refusal.to_string().contains("twice in the chain");
+            assert!(twice, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_signer_certificate_naming_another_issuer_is_refused() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let named = |name: &str| {
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name.push(CommonName, name);
+            params.self_signed(&key).unwrap()
+        };
+        let (issuer, other) = (named("issuer"), named("other"));
+        let signed = rcgen::CertificateParams::default().signed_by(&key, &other, &key);
+        let parsed = |der: &[u8]| Certificate::from_der(der).unwrap();
+        let signed = parsed(signed.unwrap().der());
+        assert_eq!(issued_by(&signed, &parsed(other.der()), 0), Ok(()));
+        let refused = "signer certificate 0 names an issuer other than the next";
+        assert_eq!(
+            issued_by(&signed, &parsed(issuer.der()), 0),
+            Err(refused.into())
+        );
+    }
+
+    #[test]
+    fn a_signer_certificate_signed_otherwise_than_it_states_is_refused() {
+        let nvidia = nvidia_chain();
+        let [leaf, l3, ca, root] = [&nvidia[0][..], &nvidia[1], &nvidia[2], &nvidia[3]];
+        let parsed = |der: &[u8]| Certificate::from_der(der).unwrap();
+        let (signer, issuer) = (parsed(leaf), parsed(l3));
+        assert_eq!(issued_by(&signer, &issuer, 0), Ok(()));
+
+        let mut two_algorithms = signer.clone();
+        let null = der::Any::from_der(&[0x05, 0x00]).unwrap();
+        two_algorithms.signature_algorithm.parameters = Some(null);
+        let refused = "signer certificate 0 names two signature algorithms";
+        assert_eq!(issued_by(&two_algorithms, &issuer, 0), Err(refused.into()));
+        assert!(!accepted_with(&[
+            &two_algorithms.to_der().unwrap(),
+            l3,
+            ca,
+            root
+        ]));
+
+        let mut unused_bits = signer.clone();
+        let signature = signer.signature.raw_bytes();
+        unused_bits.signature = der::asn1::BitString::new(1, signature).unwrap();
+        let refused = "signer certificate 0 has a signature with unused bits";
+        assert_eq!(issued_by(&unused_bits, &issuer, 0), Err(refused.into()));
     }
 
     const CA_USAGES: &[KeyUsagePurpose] = &[KeyCertSign, CrlSign];
@@ -624,11 +758,9 @@ mod tests {
     #[test]
     fn nvidias_rim_root_may_not_sign_a_rim() {
         let root = &nvidia_chain()[3][..];
-        for chain in [vec![root], vec![root, root]] {
-            let refusal = NvidiaSignedRim::of(&answer(&with_chain(&chain))).unwrap_err();
-            let why = "a signing certificate without keyUsage digitalSignature";
-            assert!(refusal.to_string().contains(why), "{refusal}");
-        }
+        let refusal = NvidiaSignedRim::of(&answer(&with_chain(&[root]))).unwrap_err();
+        let why = "a signing certificate without keyUsage digitalSignature";
+        assert!(refusal.to_string().contains(why));
     }
 
     #[test]
@@ -687,6 +819,13 @@ mod tests {
             let refused = "a signing certificate without keyUsage digitalSignature";
             assert_eq!(path_refusal(&chain), refused, "{usages:?}");
         }
+    }
+
+    #[test]
+    fn a_signing_certificate_that_is_a_ca_is_refused() {
+        let mut chain = nvidia_shaped();
+        chain[0] = with_extensions(IsCa::Ca(Unconstrained), &[DigitalSignature]);
+        assert_eq!(path_refusal(&chain), "a signing certificate that is a CA");
     }
 
     #[test]
@@ -749,8 +888,62 @@ mod tests {
             let refusal = NvidiaSignedRim::of(&answer(&padded(pad, 1))).unwrap_err();
             assert!(
                 refusal.to_string().contains(&format!("{misread:?}")),
-                "{refusal}"
+                "{misread:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_attribute_xml_dsig_does_not_give_an_element_is_refused() {
+        let prefix = r#"xmlns:p="urn:x""#;
+        let method = "<ds:SignatureMethod Algorithm=";
+        let bogus_method =
+            format!(r#"<ds:SignatureMethod {prefix} p:Algorithm="urn:bogus" Algorithm="#);
+        let reference = r#"<ds:Reference URI="""#;
+        let evil_reference = format!(r##"<ds:Reference {prefix} p:URI="#evil" URI="""##);
+        let digest = "<ds:DigestMethod Algorithm=";
+        let after_digest =
+            format!(r#"<ds:DigestMethod Algorithm="{SHA384}" {prefix} p:Algorithm="#);
+        assert_refused(&[
+            ("prefixed Algorithm first", method, &bogus_method),
+            ("prefixed URI first", reference, &evil_reference),
+            ("a prefixed Algorithm after it", digest, &after_digest),
+            ("an Id", "<ds:Signature ", r#"<ds:Signature Id="s" "#),
+            (
+                "a prefixed one",
+                SIGNED_INFO,
+                &format!("<ds:SignedInfo {prefix} p:a=\"\">"),
+            ),
+            (
+                "one on a certificate",
+                CERTIFICATE,
+                r#"<ds:X509Certificate a="">"#,
+            ),
+            (
+                "a second unprefixed one",
+                reference,
+                r#"<ds:Reference Type="t" URI="""#,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn expected_attributes_are_matched_in_any_order() {
+        let expected = ["a", "b"];
+        for (case, (xml, exact)) in [
+            (r#"<e a="" b=""/>"#, true),
+            (r#"<e b="" a=""/>"#, true),
+            (r#"<e a=""/>"#, false),
+            (r#"<e a="" c=""/>"#, false),
+            (r#"<e a="" b="" c=""/>"#, false),
+            (r#"<e xmlns:p="urn:x" p:a="" b=""/>"#, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let document = roxmltree::Document::parse(xml).unwrap();
+            let element = document.root_element();
+            assert_eq!(has_exactly(element, &expected), exact, "case {case}");
         }
     }
 
@@ -820,7 +1013,7 @@ mod tests {
         assert!(!with_spaces(MAX_RIM_BYTES - answer.len() + 1));
         let unreadable = NvidiaSignedRim::of(&[b'['; MAX_RIM_BYTES + 1]).unwrap_err();
         let too_big = format!("over {MAX_RIM_BYTES} bytes");
-        assert!(unreadable.to_string().contains(&too_big), "{unreadable}");
+        assert!(unreadable.to_string().contains(&too_big));
         assert!(accepted(&padded("<ns0:Pad/>", 1000)));
         assert!(!accepted(&padded("<ns0:Pad/>", 5000)));
     }
@@ -845,7 +1038,7 @@ mod tests {
     fn a_rim_over_the_namespace_or_attribute_limits_is_refused() {
         let xml = driver_rim_xml();
         let declared = |count| accepted(&on_key_info(&declarations(count), ""));
-        let attributed = |count| accepted(&on_key_info(&attributes(count), ""));
+        let attributed = |count| accepted(&padded(&format!("<ns0:Pad{}/>", attributes(count)), 1));
         let pads = |count| accepted(&padded(r#"<ns0:Pad a=""/>"#, count));
         let namespaces = MAX_NAMESPACES - xml.matches("xmlns").count();
         assert!(declared(namespaces) && !declared(namespaces + 1));
@@ -873,7 +1066,7 @@ mod tests {
             let answer = answer(&xml);
             let start = Instant::now();
             let refusal = NvidiaSignedRim::of(&answer).unwrap_err().to_string();
-            assert!(start.elapsed() < Duration::from_secs(1), "{refusal}");
+            assert!(start.elapsed() < Duration::from_secs(1), "slow");
             (answer.len() <= MAX_RIM_BYTES, refusal)
         };
         for xml in [declaring(1 << 20), attributed(1 << 20), chain(1900)] {
@@ -889,7 +1082,7 @@ mod tests {
             (chain(150), "signer certificates"),
         ] {
             let (within, why) = refusal(xml);
-            assert!(within && why.contains(expected), "{why}");
+            assert!(within && why.contains(expected), "{expected}");
         }
     }
 
