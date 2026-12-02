@@ -156,6 +156,29 @@ async fn a_status_altered_after_nvidia_signed_it_fails() {
     assert!(!result.claims.overall_ok);
 }
 
+#[test]
+fn a_served_rim_is_current_only_once_its_signer_chain_began() {
+    let (url, body) = (rim_url(RIMS[0]), read(&format!("rims/{}.json", RIMS[0])));
+    let rim = super::rim::NvidiaSignedRim::of(&body).unwrap();
+    let findings: Vec<serde_json::Value> =
+        serde_json::from_slice(&read("sdk-findings.json")).unwrap();
+    let current_at = |now| {
+        let served = super::listener::Served {
+            url: url.clone(),
+            body: body.clone().into(),
+            claims: super::listener::Claims::Rim(rim),
+        };
+        let record = super::listener::Record {
+            served: vec![served],
+            first_refusal: None,
+        };
+        let used = super::local::collateral_used(Context::held([]).store(), record, &findings, now);
+        used[0].current
+    };
+    assert!(current_at(rim.signer_chain_began()));
+    assert!(!current_at(rim.signer_chain_began() - 1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_verifications_at_once_each_answer_from_their_own_caller() {
     require_capture_clock();

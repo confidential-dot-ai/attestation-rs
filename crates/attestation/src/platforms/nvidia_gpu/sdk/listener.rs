@@ -3,14 +3,16 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Read;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinSet;
 
 use super::rim::NvidiaSignedRim;
@@ -46,25 +48,39 @@ pub(crate) struct Record {
     pub first_refusal: Option<String>,
 }
 
+/// The SDK sends a request's headers as soon as it connects.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Verifications whose work may run at once, each on a thread of its own
+/// until the work returns. A verification waits here for one to finish.
+const MAX_WORKERS: usize = 64;
+static WORKERS: Semaphore = Semaphore::const_new(MAX_WORKERS);
+
 /// Run `work` on a thread of its own, given the URL of a loopback listener that
 /// answers it from the bodies the caller supplied to `store`, judging each
 /// status at `now` (Unix seconds). The listener answers until `work`
-/// returns, even if this future is dropped first. A RIM the caller supplied
-/// whose signature anything but a chain NVIDIA's RIM root issued could check
-/// is an error, and `work` does not run.
+/// returns, even if this future is dropped first, and only requests under
+/// the URL's random path: anything else gets 404 and is not recorded. A RIM
+/// the caller supplied whose signature anything but a chain NVIDIA's RIM root
+/// issued could check is an error, and `work` does not run.
 pub(crate) async fn answer_during<T, W>(store: &Store, now: i64, work: W) -> Result<(T, Record)>
 where
     T: Send + 'static,
     W: FnOnce(&str) -> T + Send + 'static,
 {
     // INVARIANT: only caller-held RIMs, all checked first: the SDK trusts any key a RIM names.
-    let answers = Arc::new(Answers::new(store, now)?);
+    let answers = Arc::new(Answers::new(store, now, random_token()?)?);
     let socket = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| refused(format!("loopback listener: {e}")))?;
     let address = socket
         .local_addr()
         .map_err(|e| refused(format!("loopback listener: {e}")))?;
+    let url = format!("http://{address}{}", answers.under);
+    let worker = WORKERS
+        .acquire()
+        .await
+        .map_err(|e| refused(format!("GPU verification worker: {e}")))?;
     let (work_running, work_done) = oneshot::channel::<()>();
     let listening = tokio::spawn(answer_until(work_done, socket, answers));
     let (finished, working) = oneshot::channel();
@@ -72,7 +88,8 @@ where
     std::thread::Builder::new()
         .name("nvidia-gpu-sdk".into())
         .spawn(move || {
-            let _ = finished.send(work(&format!("http://{address}")));
+            let _worker = worker;
+            let _ = finished.send(work(&url));
             drop(work_running);
         })
         .map_err(|e| refused(format!("GPU verification worker: {e}")))?;
@@ -107,14 +124,27 @@ async fn answer_until(
         });
         connections.spawn(
             hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), service),
         );
+        while connections.try_join_next().is_some() {}
     }
     drop(connections);
     std::mem::take(&mut *answers.lock_record())
 }
 
+/// A random 128-bit token, lowercase hex.
+fn random_token() -> Result<String> {
+    let mut token = [0; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut token));
+    read.map_err(|e| refused(format!("loopback listener token: {e}")))?;
+    Ok(hex::encode(token))
+}
+
 struct Answers {
+    /// The path every request the SDK sends starts with: `/` and the token.
+    under: String,
     rims: HashMap<String, (Bytes, NvidiaSignedRim)>,
     held: HeldBodies,
     now: i64,
@@ -122,8 +152,9 @@ struct Answers {
 }
 
 impl Answers {
-    /// Answers from the bodies `store` holds, once each RIM among them passes.
-    fn new(store: &Store, now: i64) -> Result<Self> {
+    /// Answers from the bodies `store` holds, once each RIM among them passes,
+    /// to requests under `/{token}`.
+    fn new(store: &Store, now: i64, token: String) -> Result<Self> {
         let held = store.held_bodies();
         let prefix = rim_url("");
         let rims = held.under(&prefix).map(|(url, body)| {
@@ -132,6 +163,7 @@ impl Answers {
         });
         let rims = rims.collect::<Result<_>>()?;
         Ok(Self {
+            under: format!("/{token}"),
             rims,
             held,
             now,
@@ -141,10 +173,14 @@ impl Answers {
 
     async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let method = request.method().clone();
-        let path = request.uri().path().to_string();
+        let Some(path) = request.uri().path().strip_prefix(&self.under) else {
+            return not_found();
+        };
+        let path = path.to_string();
         let answer = match (&method, path.as_str()) {
+            _ if request.uri().query().is_some() => Err(format!("unexpected query in {path}")),
             (&Method::GET, rim) if rim.starts_with(RIM_PATH) => self.rim(&rim[RIM_PATH.len()..]),
-            (&Method::POST, "/") => self.status(request.into_body()).await,
+            (&Method::POST, "") => self.status(request.into_body()).await,
             _ => Err(format!("unexpected request {method} {path}")),
         };
         match answer {
@@ -155,9 +191,7 @@ impl Answers {
             }
             Err(reason) => {
                 self.refuse(reason);
-                let mut response = Response::new(Full::default());
-                *response.status_mut() = StatusCode::NOT_FOUND;
-                response
+                not_found()
             }
         }
     }
@@ -220,14 +254,21 @@ impl Answers {
     }
 }
 
+fn not_found() -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::default());
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+    use tokio::io::AsyncReadExt;
 
     use super::super::b200::{
         cert_ids, read, selection, status_url, CAPTURED, DAY, DEVICE_CHAIN_STATUS_TIME, RIMS,
@@ -251,7 +292,7 @@ mod tests {
     /// request for `cert_id` with, as the SDK sent it.
     async fn ask_status(base: &str, cert_id: &str) -> (u16, Vec<u8>) {
         let request = read(&format!("ocsp-requests/{cert_id}.der"));
-        post(base, "/", request).await
+        post(base, "", request).await
     }
 
     async fn post(base: &str, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
@@ -467,7 +508,7 @@ mod tests {
         });
         let ctx = Context::held(selection());
         let record = record_after(ctx.store(), CAPTURED, |base| async move {
-            assert_eq!(get(&base, "/").await.0, 404);
+            assert_eq!(get(&base, "").await.0, 404);
             assert_eq!(get(&base, "/v1/rim").await.0, 404);
             assert_eq!(
                 post(&base, &format!("{RIM_PATH}{}", RIMS[0]), vec![])
@@ -475,15 +516,128 @@ mod tests {
                     .0,
                 404
             );
-            assert_eq!(post(&base, "/", b"not a request".to_vec()).await.0, 404);
-            assert_eq!(post(&base, "/", two_certificates).await.0, 404);
-            assert_eq!(post(&base, "/", oversized).await.0, 404);
+            assert_eq!(post(&base, "", b"not a request".to_vec()).await.0, 404);
+            assert_eq!(post(&base, "", two_certificates).await.0, 404);
+            assert_eq!(post(&base, "", oversized).await.0, 404);
             let valid = read(&format!("ocsp-requests/{}.der", cert_ids()[0]));
-            let put = client().put(format!("{base}/")).body(valid).send().await;
+            assert_eq!(post(&base, "/", valid.clone()).await.0, 404);
+            assert_eq!(post(&format!("{base}?x"), "", valid.clone()).await.0, 404);
+            let rim_with_query = format!("{RIM_PATH}{}?x", RIMS[0]);
+            assert_eq!(get(&base, &rim_with_query).await.0, 404);
+            let put = client().put(&base).body(valid).send().await;
             assert_eq!(put.unwrap().status().as_u16(), 404);
         })
         .await;
         assert!(record.served.is_empty());
+    }
+
+    /// What another process on loopback could ask without the listener's URL.
+    async fn ask_without_the_token(base: &str) {
+        let (origin, token) = base.rsplit_once('/').unwrap();
+        assert_eq!(token.len(), 32);
+        let paths = [
+            String::new(),
+            "/".into(),
+            format!("{RIM_PATH}{}", RIMS[0]),
+            format!("/{}{RIM_PATH}{}", "0".repeat(32), RIMS[0]),
+            format!("/{}", &token[..31]),
+        ];
+        for path in paths {
+            assert_eq!(get(origin, &path).await.0, 404, "{path}");
+            assert_eq!(
+                ask_status(&format!("{origin}{path}"), &cert_ids()[0])
+                    .await
+                    .0,
+                404
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_without_the_token_change_nothing() {
+        let ctx = Context::held(selection());
+        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+            ask_without_the_token(&base).await;
+        })
+        .await;
+        assert!(record.served.is_empty());
+        assert_eq!(record.first_refusal, None);
+
+        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+            ask_without_the_token(&base).await;
+            assert_eq!(ask_status(&base, &cert_ids()[0]).await.0, 200);
+            ask_without_the_token(&base).await;
+        })
+        .await;
+        assert_eq!(served_urls(&record), [status_url(&cert_ids()[0])]);
+        assert_eq!(record.first_refusal, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_sends_no_headers_is_closed() {
+        let ctx = Context::held(selection());
+        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+            let address = base
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap();
+            let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+            let started = std::time::Instant::now();
+            let _ = silent.read(&mut [0; 1024]).await;
+            let waited = started.elapsed();
+            assert!((HEADER_READ_TIMEOUT..HEADER_READ_TIMEOUT * 3).contains(&waited));
+        })
+        .await;
+        assert!(record.served.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn at_most_max_workers_run_at_once_even_once_abandoned() {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let started = Arc::new(AtomicUsize::new(0));
+        let held = (0..MAX_WORKERS).map(|_| {
+            let (released, started) = (released.clone(), started.clone());
+            let ctx = Context::held(selection());
+            tokio::spawn(async move {
+                let work = move |_: &str| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    released.lock().unwrap().recv().unwrap()
+                };
+                answer_during(ctx.store(), CAPTURED, work).await
+            })
+        });
+        let held: Vec<_> = held.collect();
+        while started.load(Ordering::SeqCst) < MAX_WORKERS {
+            tokio::task::yield_now().await;
+        }
+        for verification in &held {
+            verification.abort();
+        }
+        let ctx = Context::held(selection());
+        let next = answer_during(ctx.store(), CAPTURED, |_| ());
+        let waited = tokio::time::timeout(Duration::from_millis(200), next).await;
+        assert!(waited.is_err(), "ran while {MAX_WORKERS} others did");
+        release.send(()).unwrap();
+        answer_during(ctx.store(), CAPTURED, |_| ()).await.unwrap();
+        for _ in 1..MAX_WORKERS {
+            release.send(()).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_listener_has_its_own_token() {
+        let ctx = Context::held(selection());
+        let (first, _) = answer_during(ctx.store(), CAPTURED, str::to_string)
+            .await
+            .unwrap();
+        let (second, _) = answer_during(ctx.store(), CAPTURED, str::to_string)
+            .await
+            .unwrap();
+        let token = |url: &str| url.rsplit_once('/').unwrap().1.to_string();
+        assert_ne!(token(&first), token(&second));
+        assert!(token(&first).bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
