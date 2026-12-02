@@ -113,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
 /// Site mode if configured and its generation loads, else stock mode.
 async fn mode(config: &Config) -> anyhow::Result<Mode> {
     match &config.verify.site {
-        Some(site) => Ok(Mode::Site(Arc::new(Site::load(site)?))),
+        Some(site) => Ok(Mode::Site(Arc::new(Site::load(site).await?))),
         None => Ok(Mode::Stock(stock_verifier(config).await?)),
     }
 }

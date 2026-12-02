@@ -1864,9 +1864,9 @@ fn site_config(
     }
 }
 
-fn site_state(config: &SiteConfig) -> AppState {
+async fn site_state(config: &SiteConfig) -> AppState {
     let mut state = test_state();
-    state.mode = Mode::Site(Arc::new(Site::load(config).unwrap()));
+    state.mode = Mode::Site(Arc::new(Site::load(config).await.unwrap()));
     state
 }
 
@@ -1879,7 +1879,7 @@ const SITE_QUOTE: &[u8] = include_bytes!("../../attestation/test_data/tdx_quote_
 async fn site_mode_verifies_against_the_generation_loaded_at_startup() {
     let dir = tempfile::tempdir().unwrap();
     let config = site_config(dir.path(), &generation(), false);
-    let state = site_state(&config);
+    let state = site_state(&config).await;
     std::fs::remove_file(&config.generation).unwrap();
     let quote = SITE_QUOTE;
     let request =
@@ -1916,7 +1916,7 @@ async fn health_reports_site_mode_and_the_generation_it_loaded() {
     let dir = tempfile::tempdir().unwrap();
     let config = site_config(dir.path(), &generation(), false);
     let digest = hex::encode(Sha256::digest(std::fs::read(&config.generation).unwrap()));
-    let resp = build_api_router(site_state(&config))
+    let resp = build_api_router(site_state(&config).await)
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -1933,7 +1933,7 @@ async fn health_reports_site_mode_and_the_generation_it_loaded() {
 #[tokio::test]
 async fn site_mode_refuses_what_it_does_not_verify() {
     let dir = tempfile::tempdir().unwrap();
-    let state = site_state(&site_config(dir.path(), &generation(), false));
+    let state = site_state(&site_config(dir.path(), &generation(), false)).await;
     let report_data = BASE64.encode(&SITE_QUOTE[568..632]);
     let gpu_policy = json!({"platform":"tdx","evidence":{"quote":BASE64.encode(SITE_QUOTE)},
         "policies":{"tdx":{"report_data":report_data},"nvidia_gpu":{"user_nonce":report_data}}});
@@ -2042,4 +2042,27 @@ async fn a_build_without_nvidias_sdk_refuses_to_start_for_local_gpu_verification
     let service = start_service(&service_config(dir.path(), &site));
     let stderr = refused_start(dir.path(), service).await;
     assert!(stderr.contains("nvidia-gpu-attest"), "{stderr}");
+}
+
+/// A generation whose Intel objects fail their own checks at its preparation
+/// time stops the service before it listens.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_service_refuses_to_start_on_intel_objects_that_fail_their_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut corrupt = generation();
+    corrupt["objects"][2]["body"] = BASE64.encode(b"not a CRL").into();
+    // The Platform PCK CRL's nextUpdate.
+    let mut late = generation();
+    late["prepared_at"] = "2026-11-13T22:31:40Z".into();
+    for refused in [corrupt, late] {
+        let site = site_config(dir.path(), &refused, false);
+        let service = start_service(&service_config(dir.path(), &site));
+        let stderr = refused_start(dir.path(), service).await;
+        assert!(
+            stderr.contains("the Intel objects of the generation"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("pck-crl platform"), "{stderr}");
+    }
 }
