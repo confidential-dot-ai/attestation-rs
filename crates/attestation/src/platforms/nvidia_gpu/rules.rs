@@ -58,8 +58,11 @@ pub(crate) fn gpu_result(
         .expected_archs
         .as_ref()
         .map(|allowed| archs_match(&claims, allowed));
+    let devices = &claims.devices;
     NvidiaGpuResult {
-        device_count_match: device_count_match && distinct_devices(&claims.devices),
+        device_count_match: device_count_match
+            && distinct_devices(devices)
+            && match_expected_ueids(devices, params.expected_ueids.as_deref()),
         claims,
         archs_allowed,
         device_policy_met,
@@ -85,6 +88,33 @@ fn distinct_devices(devices: &[NvidiaGpuDeviceClaims]) -> bool {
         log::warn!("NVIDIA GPU attestation: a device identity is missing or appears twice");
     }
     distinct
+}
+
+/// With `expected` set, the device identities (UEIDs) are exactly those in it.
+fn match_expected_ueids(devices: &[NvidiaGpuDeviceClaims], expected: Option<&[String]>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    if devices.len() != expected.len() {
+        log::warn!(
+            "NVIDIA GPU attestation: {} devices, {} expected",
+            devices.len(),
+            expected.len()
+        );
+        return false;
+    }
+    let verified: Option<Vec<&str>> = devices.iter().map(|d| d.ueid.as_deref()).collect();
+    let Some(mut verified) = verified else {
+        return false;
+    };
+    let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    verified.sort_unstable();
+    let matches = verified == expected;
+    if !matches {
+        log::warn!("NVIDIA GPU attestation: devices {verified:?}, expected {expected:?}");
+    }
+    matches
 }
 
 pub(crate) const MAX_GPU_DEVICES: usize = 32;
@@ -270,6 +300,52 @@ mod tests {
         ]));
         assert!(!distinct_devices(&[device(None), device(None)]));
         assert!(!distinct_devices(&[device(None)]));
+    }
+
+    #[test]
+    fn with_expected_ueids_the_devices_are_exactly_those() {
+        let device = |ueid: &str| NvidiaGpuDeviceClaims {
+            ueid: Some(ueid.into()),
+            ..Default::default()
+        };
+        let devices_match = |expected: Option<&[&str]>| {
+            let claims = NvidiaGpuClaims {
+                devices: vec![device("1"), device("2")],
+                ..Default::default()
+            };
+            let expected = expected.map(|ueids| ueids.iter().map(|u| u.to_string()).collect());
+            let params = NvidiaGpuParams {
+                expected_ueids: expected,
+                ..Default::default()
+            };
+            gpu_result(claims, &params, true, true).device_count_match
+        };
+        assert!(devices_match(None), "unset");
+        assert!(
+            devices_match(Some(&["2", "1"])),
+            "the same, in another order"
+        );
+        assert!(!devices_match(Some(&["1", "2", "3"])), "one missing");
+        assert!(!devices_match(Some(&["1"])), "one extra");
+        assert!(!devices_match(Some(&["1", "3"])), "one substituted");
+        assert!(!devices_match(Some(&["1", "1", "2"])), "one expected twice");
+        assert!(!devices_match(Some(&[])), "none expected");
+    }
+
+    #[test]
+    fn a_device_without_an_identity_never_matches_the_expected_ueids() {
+        let device = |ueid: Option<&str>| NvidiaGpuDeviceClaims {
+            ueid: ueid.map(String::from),
+            ..Default::default()
+        };
+        let devices = [device(Some("1")), device(None)];
+        for expected in [&["1", "2"][..], &["1", ""], &["1"]] {
+            let expected: Vec<String> = expected.iter().map(|u| u.to_string()).collect();
+            assert!(
+                !match_expected_ueids(&devices, Some(&expected)),
+                "{expected:?}"
+            );
+        }
     }
 
     #[test]

@@ -491,6 +491,14 @@ mod tests {
         assert_eq!(hopper.archs_allowed, Some(false));
         assert!(!hopper.passed());
 
+        let ueids = |ueid: &str| NvidiaGpuParams {
+            expected_ueids: Some(vec![ueid.into()]),
+            ..params()
+        };
+        let b200 = "429642830443261298946467304028136857378647582545";
+        assert!(with(ueids(b200), &saved_findings()).passed());
+        assert!(!with(ueids("1"), &saved_findings()).device_count_match);
+
         let mut debug = saved_findings();
         debug[0]["dbgstat"] = json!("enabled");
         assert!(!with(params(), &debug).device_policy_met);

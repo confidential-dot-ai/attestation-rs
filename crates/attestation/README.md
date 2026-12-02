@@ -70,7 +70,7 @@ Minimal JSON (illustrative challenge only; use a fresh random challenge):
 | `snp`, `gcp-snp`, `az-snp` | `report_data`, `host_data`, `launch_digest`, `allow_debug`, `min_tcb`, `max_vmpl` |
 | `snp` additionally | `measurement_registers`: [guest kernel measurement registers](#snp-kernel-measurement-registers) |
 | `az-tdx`, `az-snp` additionally | `pcrs`: map of index 0–23 to 32-byte SHA-256 value; duplicate indices refused |
-| `nvidia_gpu` (Rust field `gpu`) | `user_nonce`, `required`, `expected_archs`, `allowed_bindings`, `device_policy` |
+| `nvidia_gpu` (Rust field `gpu`) | `user_nonce`, `required`, `expected_archs`, `expected_ueids`, `allowed_bindings`, `device_policy` |
 | `floors` | [Collateral version floors](../../docs/collateral.md#freshness-and-version-floors) |
 
 Rust cloud wrapper params contain `tdx: TdxParams` or `snp: SnpParams`; JSON

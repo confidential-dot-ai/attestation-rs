@@ -159,6 +159,11 @@ pub struct NvidiaGpuParams {
     /// Optional allowlist of acceptable GPU/switch architectures. Result in
     /// [`NvidiaGpuResult::archs_allowed`].
     pub expected_archs: Option<Vec<NvidiaGpuArch>>,
+    /// Optional device identities (UEIDs, as the device claims carry them)
+    /// that the verified devices must be exactly: none missing, extra or
+    /// substituted. Result in [`NvidiaGpuResult::device_count_match`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_ueids: Option<Vec<String>>,
     /// Allowed nonce-binding algorithms. If `None`, only the default
     /// (`Concat { Sha256 }`) is accepted. Set explicitly to permit future
     /// binding variants.
@@ -539,7 +544,8 @@ pub struct NvidiaGpuResult {
     /// Every device's arch is in `expected_archs` (`None` if no allowlist).
     pub archs_allowed: Option<bool>,
     /// One device claim per device, none of another arch, each naming a
-    /// device identity that no other claim names.
+    /// device identity that no other claim names, and together exactly the
+    /// `expected_ueids` when set.
     pub device_count_match: bool,
     /// Every device satisfied the [`NvidiaGpuDevicePolicy`].
     pub device_policy_met: bool,
