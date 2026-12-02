@@ -99,12 +99,83 @@ jobs:
           grep -F -- '--nvidia-gpu-user-nonce' cli-help.txt
           grep -F -- '--nvidia-gpu-required' cli-help.txt
           grep -F -- '--nvidia-gpu-expected-archs' cli-help.txt
-      # NOTE: the `nvidia-gpu-attest` attest path is intentionally not built in
-      # CI. It links NVIDIA's C++ SDK (nv-attestation-sdk), whose header is
-      # CMake-generated and whose libnvat.so comes only from a from-source build
-      # (CMake + sccache + NVML) or NVIDIA's login-gated download portal — and it
-      # cannot run without a CC-mode GPU regardless. It is exercised on real
-      # confidential-compute hosts per the PR test plan. Tracked in #54.
+      # The `nvidia-gpu-attest` build, which links NVIDIA's SDK, is checked in
+      # `nvidia-gpu-sdk`. Collecting evidence needs a CC-mode GPU and is
+      # exercised on real confidential-compute hosts. Tracked in #54.
+
+  nvidia-gpu-sdk:
+    name: NVIDIA GPU local verification (SDK)
+    # The vendored libnvat links Ubuntu 24.04's libxml2 and ICU 74.
+    runs-on: ubuntu-24.04
+    env:
+      NVAT_USE_SYSTEM_LIB: "1"
+      LIBFAKETIME: /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - run: sudo apt-get update && sudo apt-get install -y libtss2-dev libxml2 libicu74 faketime
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      - name: Install the vendored libnvat
+        env:
+          # Bump all three together with c8s's image build.
+          LIBNVAT_REF: ghcr.io/confidential-dot-ai/libnvat@sha256:4b3c396dbe906b2f60042558ed0f2dc4791a96f840ba0970a6d358027c572819
+          LIBNVAT_SO_SHA256: 1dd6c5429632c8c9ae59aa687cf96593f01c5597afe342f72ec3d8d5ddb0bbae
+          NVAT_H_SHA256: c6c9f32538611c5dfca2a103bfba5a258156a5e7b035ef9f0b7e21f20151314b
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/libnvat
+          oras pull "$LIBNVAT_REF" -o vendor/libnvat
+          echo "$LIBNVAT_SO_SHA256  vendor/libnvat/libnvat.so.1.2.0" | sha256sum -c -
+          echo "$NVAT_H_SHA256  vendor/libnvat/nvat.h" | sha256sum -c -
+          sudo install -m0755 vendor/libnvat/libnvat.so.1.2.0 /usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0
+          sudo ln -sf libnvat.so.1.2.0 /usr/lib/x86_64-linux-gnu/libnvat.so.1
+          sudo ln -sf libnvat.so.1 /usr/lib/x86_64-linux-gnu/libnvat.so
+          sudo install -m0644 vendor/libnvat/nvat.h /usr/include/nvat.h
+          sudo ldconfig
+      # The library as the tests build it, then the SDK builds that ship.
+      - run: cargo clippy --locked -p attestation --features nvidia-gpu-attest --all-targets -- -D warnings
+      - run: cargo clippy --locked -p attestation --features nvidia-gpu-attest,attest --all-targets -- -D warnings
+      - run: cargo clippy --locked -p attestation-api --features nvidia-gpu-attest --all-targets -- -D warnings
+      - run: cargo clippy --locked -p attestation-cli --features nvidia-gpu-attest --all-targets -- -D warnings
+      - name: Build the SDK tests
+        run: |
+          set -euo pipefail
+          bin=$(cargo test --locked -p attestation --features nvidia-gpu-attest --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test and (.target.kind | index("lib"))) | .executable')
+          test -x "$bin"
+          echo "SDK_TESTS=$bin" >> "$GITHUB_ENV"
+      - name: The SDK tests' namespace reaches nothing beyond loopback
+        run: |
+          for address in tcp/1.1.1.1/443 tcp/2606:4700:4700::1111/443 udp/1.1.1.1/53; do
+            if error=$(ci/loopback-only.sh bash -c "exec 3<>/dev/$address" 2>&1); then
+              echo "reached $address from the namespace" >&2
+              exit 1
+            fi
+            echo "$error"
+            grep -q 'Network is unreachable' <<<"$error"
+          done
+      # The saved B200 status verifies in the SDK only while NVIDIA's status
+      # signers are valid by the system clock, so the tests run at the capture
+      # time. Only the test binary gets the fake clock.
+      - name: Local verification against the SDK, offline
+        run: |
+          set -euo pipefail
+          ci/loopback-only.sh env LD_PRELOAD="$LIBFAKETIME" FAKETIME_DONT_FAKE_MONOTONIC=1 \
+            FAKETIME='@2026-12-01 05:00:00' "$SDK_TESTS" platforms::nvidia_gpu::sdk:: | tee sdk-tests.txt
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' sdk-tests.txt
+          grep -q 'sdk_tests::the_saved_b200_evidence_passes_from_held_rims_and_status ... ok' sdk-tests.txt
+          grep -q 'sdk_tests::a_tdx_worker_and_its_gpu_verify_from_the_generation_alone ... ok' sdk-tests.txt
+      - name: Past its signers' expiry, the SDK refuses the saved device chain status
+        run: |
+          set -euo pipefail
+          ci/loopback-only.sh env LD_PRELOAD="$LIBFAKETIME" FAKETIME_DONT_FAKE_MONOTONIC=1 \
+            FAKETIME='@2027-03-20 00:00:00' "$SDK_TESTS" --ignored --exact \
+            platforms::nvidia_gpu::sdk::sdk_tests::the_sdk_refuses_the_device_chains_status_once_its_signers_expire \
+            | tee sdk-clock-limit.txt
+          grep -Eq '^test result: ok\. 1 passed' sdk-clock-limit.txt
 
   # Cross-platform release binaries for attestation-cli and attestation-api.
   # macOS targets compile to verify-only binaries automatically.
