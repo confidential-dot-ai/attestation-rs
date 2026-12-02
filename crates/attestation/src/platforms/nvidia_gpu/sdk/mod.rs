@@ -3,4 +3,5 @@
 
 #[cfg(test)]
 mod b200;
+pub(crate) mod findings;
 pub(crate) mod status;

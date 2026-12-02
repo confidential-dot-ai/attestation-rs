@@ -519,7 +519,9 @@ pub struct NvidiaGpuDeviceClaims {
 #[cfg(feature = "nvidia-gpu")]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NvidiaGpuClaims {
-    /// NRAS's `x-nvidia-overall-att-result` across every arch group.
+    /// Every device verified: NRAS's `x-nvidia-overall-att-result` across every
+    /// arch group, or with local verification every finding the verifier
+    /// requires of each device.
     pub overall_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eat_nonce: Option<String>,
