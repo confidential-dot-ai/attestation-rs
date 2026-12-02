@@ -405,6 +405,14 @@ mod tests {
     }
 
     #[test]
+    fn gpu_expected_ueids_reach_the_policies() {
+        let request = r#"{"evidence":{},"policies":{"nvidia_gpu":{"expected_ueids":["1"]}}}"#;
+        let request: super::VerifyRequest = serde_json::from_str(request).unwrap();
+        let gpu = request.policies.unwrap().gpu.unwrap();
+        assert_eq!(gpu.expected_ueids, Some(vec!["1".to_string()]));
+    }
+
+    #[test]
     fn platform_is_required_and_must_be_known() {
         assert!(matches!(
             canonical_platform(None),
