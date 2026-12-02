@@ -194,11 +194,19 @@ fn piece<C: Collateral>(entry: &Entry, id: &C::Id) -> std::result::Result<C, Fai
 type Responses = HashMap<String, (Vec<u8>, Option<String>)>;
 
 /// The vendor responses a caller supplied, by URL.
-#[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+#[cfg(all(
+    feature = "nvidia-gpu",
+    target_os = "linux",
+    any(test, feature = "nvidia-gpu-attest")
+))]
 #[derive(Clone)]
 pub(crate) struct HeldBodies(Arc<Responses>);
 
-#[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+#[cfg(all(
+    feature = "nvidia-gpu",
+    target_os = "linux",
+    any(test, feature = "nvidia-gpu-attest")
+))]
 impl HeldBodies {
     pub(crate) fn get(&self, url: &str) -> Option<&[u8]> {
         self.0.get(url).map(|(body, _)| body.as_slice())
@@ -296,7 +304,11 @@ impl Store {
     }
 
     /// The bodies the caller supplied, without attached or cached copies.
-    #[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+    #[cfg(all(
+        feature = "nvidia-gpu",
+        target_os = "linux",
+        any(test, feature = "nvidia-gpu-attest")
+    ))]
     pub(crate) fn held_bodies(&self) -> HeldBodies {
         HeldBodies(self.held.clone())
     }

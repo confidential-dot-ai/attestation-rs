@@ -53,12 +53,16 @@ const REQUIRED: [(&str, Required); 8] = [
     ("measres", Required::OneOf(&["success"])),
 ];
 
+const IDENTITY_CHAIN: &str = "x-nvidia-gpu-attestation-report-cert-chain";
+const DRIVER_RIM_SIGNER_CHAIN: &str = "x-nvidia-gpu-driver-rim-cert-chain";
+const VBIOS_RIM_SIGNER_CHAIN: &str = "x-nvidia-gpu-vbios-rim-cert-chain";
+
 /// The certificate chains behind every GPU: its own identity and the signers
 /// of its driver and VBIOS RIMs.
 const CERT_CHAINS: [&str; 3] = [
-    "x-nvidia-gpu-attestation-report-cert-chain",
-    "x-nvidia-gpu-driver-rim-cert-chain",
-    "x-nvidia-gpu-vbios-rim-cert-chain",
+    IDENTITY_CHAIN,
+    DRIVER_RIM_SIGNER_CHAIN,
+    VBIOS_RIM_SIGNER_CHAIN,
 ];
 
 /// What each chain must show: a certificate state the verifier knows, and
@@ -168,11 +172,28 @@ fn unmet_required(finding: &Value, required: &[(&str, Required)]) -> Option<Stri
 
 /// Whether the chain's earliest certificate expiry is not before `now`.
 fn valid_at(chain: &Value, now: i64) -> bool {
+    chain_expiry(chain).is_some_and(|expiry| expiry >= now)
+}
+
+/// When the earliest certificate in the chain expires (Unix seconds).
+fn chain_expiry(chain: &Value) -> Option<i64> {
     chain
         .get("x-nvidia-cert-expiration-date")
         .and_then(Value::as_str)
         .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-        .is_some_and(|expiry| expiry.timestamp() >= now)
+        .map(|expiry| expiry.timestamp())
+}
+
+/// The earliest expiry among the RIM signers' chains in `findings` (Unix
+/// seconds), which ends the validity of every RIM the verdict used.
+pub(crate) fn earliest_rim_signer_expiry(findings: &[Value]) -> Option<i64> {
+    let rim_signer_chains = findings.iter().flat_map(|finding| {
+        [
+            finding.get(DRIVER_RIM_SIGNER_CHAIN),
+            finding.get(VBIOS_RIM_SIGNER_CHAIN),
+        ]
+    });
+    rim_signer_chains.flatten().filter_map(chain_expiry).min()
 }
 
 #[cfg(test)]
@@ -317,6 +338,23 @@ mod tests {
         assert!(!overall_ok(&rims(), driver_signer_start - 1));
         assert!(overall_ok(&rims()[1..], driver_signer_start - 1));
         assert!(!overall_ok(&[], CAPTURED));
+    }
+
+    #[test]
+    fn the_rims_are_valid_until_the_first_rim_signer_expires() {
+        // VBIOS RIM signer chain: 2028-03-03T19:58:37Z; driver: 2028-04-23T05:42:55Z.
+        let findings = saved_findings();
+        assert_eq!(earliest_rim_signer_expiry(&findings), Some(1_835_726_317));
+        let mut driver_only = findings;
+        driver_only[0]
+            .as_object_mut()
+            .unwrap()
+            .remove(VBIOS_RIM_SIGNER_CHAIN);
+        assert_eq!(
+            earliest_rim_signer_expiry(&driver_only),
+            Some(1_840_081_375)
+        );
+        assert_eq!(earliest_rim_signer_expiry(&[]), None);
     }
 
     #[test]

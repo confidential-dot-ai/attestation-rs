@@ -140,7 +140,8 @@ NRAS attestation requests are nonce-bound and go directly to NRAS, never through
 `attestation-cache`. Cached NRAS keys alone cannot replace that request. An
 attached NRAS answer can be reused only while all its tokens are valid; once
 expired it needs a fresh NRAS answer. This is a live external dependency when
-no usable answer is attached. The shipped WASM harness does not enable NVIDIA
+no usable answer is attached, unless the context uses local verification
+(`Context::with_local_gpu_verification`). The shipped WASM harness does not enable NVIDIA
 verification, even though the library's portable feature can compile for WASM.
 When an attached NRAS answer is used, the verifier authenticates its signed
 claims and nonce, but does not bind that answer to the supplied bundle's

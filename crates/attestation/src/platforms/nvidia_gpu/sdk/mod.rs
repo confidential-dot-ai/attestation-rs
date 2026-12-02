@@ -3,8 +3,212 @@
 
 #[cfg(test)]
 mod b200;
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+mod ffi;
 pub(crate) mod findings;
 #[cfg(target_os = "linux")]
 pub(crate) mod listener;
 mod rim;
 pub(crate) mod status;
+
+use serde_json::{json, Value};
+
+use crate::error::{AttestationError, Result};
+use crate::types::{NvidiaGpuArch, NvidiaGpuEvidenceBundle};
+
+/// libcurl's proxy variables for an `http://` address (it reads only the
+/// lower-case `http_proxy`), any of which would send the SDK's requests
+/// somewhere other than the loopback listener.
+const PROXY_VARIABLES: [&str; 3] = ["http_proxy", "all_proxy", "ALL_PROXY"];
+
+/// Refuse local verification while any of [`PROXY_VARIABLES`] is set, even
+/// empty.
+pub(crate) fn refuse_proxy_variables(is_set: impl Fn(&str) -> bool) -> Result<()> {
+    match PROXY_VARIABLES.iter().find(|name| is_set(name)) {
+        Some(name) => Err(AttestationError::InvalidParams(format!(
+            "NVIDIA GPU local verification refuses to run while {name} is set"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// What the SDK is given: each GPU's evidence and certificate chain, and the
+/// one nonce the verifier derived, both in the evidence and as the nonce the
+/// SDK must find in it.
+pub(crate) struct SdkInput {
+    evidence_json: String,
+    nonce: [u8; 32],
+}
+
+impl SdkInput {
+    /// `bundle`'s GPUs under `nonce`. NVSwitch evidence is refused.
+    pub(crate) fn new(bundle: &NvidiaGpuEvidenceBundle, nonce: [u8; 32]) -> Result<Self> {
+        Ok(Self {
+            evidence_json: evidence_json(bundle, &nonce)?,
+            nonce,
+        })
+    }
+}
+
+fn evidence_json(bundle: &NvidiaGpuEvidenceBundle, nonce: &[u8; 32]) -> Result<String> {
+    if bundle.devices.iter().any(|d| d.arch == NvidiaGpuArch::Ls10) {
+        return Err(AttestationError::PlatformNotEnabled(
+            "local verification of NVIDIA NVSwitch evidence".into(),
+        ));
+    }
+    let entries: Vec<Value> = bundle
+        .devices
+        .iter()
+        .map(|device| {
+            json!({
+                "arch": device.arch.to_string(),
+                "certificate": device.cert_chain_b64,
+                "evidence": device.evidence_b64,
+                "nonce": hex::encode(nonce),
+            })
+        })
+        .collect();
+    Ok(Value::Array(entries).to_string())
+}
+
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+pub(crate) mod local {
+    use serde_json::Value;
+
+    use super::findings::{earliest_rim_signer_expiry, judge};
+    use super::listener::{answer_during, Claims, Record};
+    use super::rim::NvidiaSignedRim;
+    use super::{ffi, refuse_proxy_variables, SdkInput};
+    use crate::collateral::{refused, CollateralUsed, Source, Store};
+    use crate::error::{AttestationError, Result};
+    use crate::platforms::nvidia_gpu::gpu_nonce;
+    use crate::platforms::nvidia_gpu::rules::user_nonce;
+    use crate::types::{NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult};
+
+    pub(crate) fn check_ready(store: &Store) -> Result<()> {
+        if store.vendor().is_some() {
+            return Err(AttestationError::InvalidParams(
+                "local GPU verification needs a context that fetches nothing from vendors".into(),
+            ));
+        }
+        refuse_proxy_variables(|name| std::env::var_os(name).is_some())
+    }
+
+    /// Verify GPU evidence in this process with NVIDIA's SDK, which gets RIMs
+    /// and certificate status only from a loopback listener answering from
+    /// what the caller supplied.
+    pub(crate) async fn verify(
+        bundle: &NvidiaGpuEvidenceBundle,
+        params: &NvidiaGpuParams,
+        store: &Store,
+        now: i64,
+    ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+        let nonce = gpu_nonce(user_nonce(params)?, &bundle.binding);
+        let input = SdkInput::new(bundle, nonce)?;
+        let (findings, record) = answer_during(store, now, move |listener_url| {
+            ffi::findings(&input, listener_url)
+        })
+        .await?;
+        if let Some(refusal) = &record.first_refusal {
+            return Err(refused(refusal));
+        }
+        let findings = findings?;
+        let rims = served_rims(&record);
+        let result = judge(&findings, &rims, bundle, params, &nonce, now)?;
+        Ok((result, collateral_used(store, record, &findings, now)))
+    }
+
+    fn served_rims(record: &Record) -> Vec<NvidiaSignedRim> {
+        let claims = record.served.iter().map(|served| &served.claims);
+        let rims = claims.filter_map(|claims| match claims {
+            Claims::Rim(rim) => Some(*rim),
+            Claims::Status(_) => None,
+        });
+        rims.collect()
+    }
+
+    /// One entry per object the listener served, each recorded in `store`
+    /// as a fetched piece would be: a status until its validity end, a RIM
+    /// until the first RIM signer in `findings` expires.
+    fn collateral_used(
+        store: &Store,
+        record: Record,
+        findings: &[Value],
+        now: i64,
+    ) -> Vec<CollateralUsed> {
+        let rims_end = earliest_rim_signer_expiry(findings);
+        record
+            .served
+            .into_iter()
+            .map(|served| {
+                let end = match served.claims {
+                    Claims::Rim(_) => rims_end,
+                    Claims::Status(status) => Some(status.validity_end()),
+                };
+                store.record(served.url.clone(), served.body.to_vec(), None);
+                CollateralUsed {
+                    name: served.url,
+                    from: Source::Held,
+                    version: None,
+                    next_update: end,
+                    current: end.is_some_and(|end| now <= end),
+                    stale: false,
+                    floor: None,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::b200::{bundle, read};
+    use super::*;
+
+    fn read_json(file: &str) -> Value {
+        serde_json::from_slice(&read(file)).unwrap()
+    }
+
+    /// The nonce the B200's evidence was collected under.
+    fn captured_nonce() -> [u8; 32] {
+        let evidence = read_json("sdk-evidence.json");
+        let nonce = hex::decode(evidence[0]["nonce"].as_str().unwrap()).unwrap();
+        nonce.try_into().unwrap()
+    }
+
+    #[test]
+    fn the_sdk_gets_the_evidence_it_collected_under_the_derived_nonce() {
+        let expected = read_json("sdk-evidence.json");
+        let nonce = captured_nonce();
+        let input = SdkInput::new(&bundle(), nonce).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&input.evidence_json).unwrap(),
+            expected
+        );
+        assert_eq!(input.nonce, nonce);
+    }
+
+    #[test]
+    fn nvswitch_evidence_is_not_verified_locally() {
+        let mut with_switch = bundle();
+        let mut switch = with_switch.devices[0].clone();
+        switch.arch = NvidiaGpuArch::Ls10;
+        with_switch.devices.push(switch);
+        assert!(matches!(
+            SdkInput::new(&with_switch, captured_nonce()),
+            Err(AttestationError::PlatformNotEnabled(_))
+        ));
+    }
+
+    #[test]
+    fn each_proxy_variable_refuses_local_verification() {
+        refuse_proxy_variables(|_| false).unwrap();
+        for variable in ["http_proxy", "all_proxy", "ALL_PROXY"] {
+            let err = refuse_proxy_variables(|name| name == variable).unwrap_err();
+            assert!(err.to_string().contains(variable), "{err}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "nvidia-gpu-attest", target_os = "linux"))]
+mod sdk_tests;

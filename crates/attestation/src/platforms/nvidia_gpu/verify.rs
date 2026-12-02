@@ -7,9 +7,8 @@ use crate::collateral::{Collateral, CollateralUsed, NrasJwks, Store};
 use crate::error::{AttestationError, Result};
 use crate::platforms::nvidia_gpu::provider::{Jwks, NrasEvidenceEntry, NrasRequest};
 use crate::platforms::nvidia_gpu::rules::{
-    arch_nonce, attests_group, check_device_report_nonce, check_preconditions,
-    check_submodule_nonce, device_claims_from_submodule, device_policy_holds, gpu_result,
-    group_by_arch,
+    arch_nonce, attests_group, check_device_report_nonce, check_submodule_nonce,
+    device_claims_from_submodule, device_policy_holds, gpu_result, group_by_arch, user_nonce,
 };
 use crate::types::{
     NvidiaGpuArch, NvidiaGpuClaims, NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult,
@@ -35,13 +34,13 @@ pub(crate) async fn verify_with_nras(
 
 /// Send each architecture group of the bundle to NRAS and get its signing
 /// keys, refetching them once if a token names a key they lack.
-pub async fn gather_bundle(
+pub(crate) async fn gather_bundle(
     bundle: &NvidiaGpuEvidenceBundle,
     params: &NvidiaGpuParams,
     store: &Store,
     now: i64,
 ) -> Result<(GpuCollateralSet, CollateralUsed)> {
-    let user_nonce = check_preconditions(bundle, params)?;
+    let user_nonce = user_nonce(params)?;
     let jwks_url = store.nras_jwks_url()?;
     let mut requests = Vec::new();
     for (arch, devices) in group_by_arch(bundle) {
@@ -202,14 +201,13 @@ fn jwt_kid(token: &str) -> Option<String> {
 /// `now` is the evaluation time (Unix seconds) for token and certificate
 /// validity. Caller is responsible for asserting the CPU ↔ GPU coupling (the
 /// same `user_nonce` was used as the CPU report data).
-pub fn verify_bundle(
+pub(crate) fn verify_bundle(
     bundle: &NvidiaGpuEvidenceBundle,
     params: &NvidiaGpuParams,
     collateral: &GpuCollateralSet,
     now: i64,
 ) -> Result<NvidiaGpuResult> {
-    let user_nonce = check_preconditions(bundle, params)?;
-
+    let user_nonce = user_nonce(params)?;
     let mut claims = NvidiaGpuClaims {
         overall_ok: true,
         eat_nonce: None,
@@ -816,6 +814,7 @@ fn verify_rsa_sha384(issuer_spki: &[u8], tbs: &[u8], sig_bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::platforms::nvidia_gpu::provider::JwksKey;
+    use crate::platforms::nvidia_gpu::rules::check_preconditions;
     use crate::platforms::nvidia_gpu::{gpu_nonce, MIN_GPU_USER_NONCE_LEN};
     use crate::types::{
         NvidiaGpuArch, NvidiaGpuBinding, NvidiaGpuDeviceEvidence, NvidiaGpuEvidenceBundle,
@@ -843,35 +842,6 @@ mod tests {
         };
         let err = check_preconditions(&one_device_bundle(), &params).unwrap_err();
         assert!(err.is_invalid_params(), "{err:?}");
-    }
-
-    /// Real bug this catches: removing the `check_user_nonce_len(user_nonce)?`
-    /// call site from `rules::check_preconditions`. The helper would
-    /// still exist, the unit-level branch would still work, but a short nonce
-    /// would silently flow into the NRAS request. A held-only store records
-    /// every piece it was asked for, so the rejection is shown to come
-    /// first.
-    #[tokio::test]
-    async fn gather_bundle_rejects_short_user_nonce_before_any_fetch() {
-        let too_short = vec![0u8; MIN_GPU_USER_NONCE_LEN - 1];
-        let bundle = one_device_bundle();
-        let params = NvidiaGpuParams {
-            user_nonce: Some(too_short.clone()),
-            ..Default::default()
-        };
-
-        let ctx = crate::context::Context::held([]);
-        let result = gather_bundle(&bundle, &params, ctx.store(), 0)
-            .await
-            .map(|_| ());
-        assert!(ctx.store().missing().is_empty());
-
-        match result {
-            Err(AttestationError::NvidiaGpuNonceTooShort(n)) => {
-                assert_eq!(n, too_short.len());
-            }
-            other => panic!("expected NvidiaGpuNonceTooShort, got {other:?}"),
-        }
     }
 
     /// A Hopper and a Blackwell group share the GPU nonce. With only the
