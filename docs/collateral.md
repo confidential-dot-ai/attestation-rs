@@ -57,7 +57,8 @@ It is not a substitute for a trusted current clock in a live verifier.
 At a site, `verify_with_site_selection` verifies bare-metal TDX evidence,
 and the NVIDIA GPU evidence it carries, against the site's generation: the
 vendor objects prepared for it, judged at the time they were prepared.
-Supply bare evidence, the preparation time and the objects: the FMSPC's TCB
+Supply bare evidence and a `SiteSelection` of the preparation time and the
+objects, which verifications share: the FMSPC's TCB
 Info, TD QE Identity, the quote issuer's PCK CRL and the Intel Root CA CRL,
 plus, for GPU evidence, NVIDIA's RIMs at
 `https://rim.attestation.nvidia.com/v1/rim/<id>` and its certificate status
@@ -65,10 +66,11 @@ at `https://ocsp.ndis.nvidia.com#cert-id=<hex>`, where `<hex>` is the
 lowercase SHA-256 of the DER `CertID` the status answers for. GPU evidence
 is verified locally with NVIDIA's SDK, so it needs a build with
 `nvidia-gpu-attest`; the SDK checks NVIDIA's status signers against the
-system clock. Every Intel object must be current and strictly before its
-`nextUpdate`; every NVIDIA status between its `thisUpdate` and `nextUpdate`
-and within its responder certificate's validity; and every RIM's signers
-unexpired. A passing verdict requires the caller's pins and UpToDate
+system clock. Every Intel object must be current through its `nextUpdate`,
+as Intel's QVL judges it, and not below its version floor; every NVIDIA
+status between its `thisUpdate` and `nextUpdate` and within its responder
+certificate's validity; and every RIM's signers unexpired. Anything else is
+an error. A passing verdict requires the caller's pins and UpToDate
 platform, QE, module and, for a TDX 1.5 quote, current-platform grades.
 
 ## Freshness and version floors
@@ -173,9 +175,10 @@ these interfaces.
 
 The service runs in site mode for its whole life when its configuration has
 a `[verify.site]` table. At startup it reads the generation file that
-`generation` names, once, and refuses to start if the file is missing or
-invalid. It never fetches collateral, and judges every verdict at the
-generation's preparation time.
+`generation` names, once, and refuses to start if the file is missing, not a
+regular file, over 16 MiB or 8192 objects, or invalid, and with
+`token.enabled` or `attestation.allow_debug`. It never fetches collateral,
+and judges every verdict at the generation's preparation time.
 
 The generation file is one JSON object, and unknown fields are refused:
 
@@ -191,20 +194,26 @@ The generation file is one JSON object, and unknown fields are refused:
 `prepared_at` is an RFC 3339 time. Each object carries the exact vendor
 `url` it was fetched from, its standard base64 `body`, and the literal PEM
 `issuer_chain` where Intel supplies one. The objects are one each of the
-FMSPC's TCB Info, TD QE Identity, the PCK CA's CRL (with `&encoding=der`)
-and the Root CA CRL, and any number of NVIDIA objects: RIMs at
+FMSPC's TCB Info (its `fmspc` in lowercase hex), TD QE Identity, the PCK
+CA's CRL (with `&encoding=der`) and the Root CA CRL, and any number of
+NVIDIA objects: RIMs at
 `https://rim.attestation.nvidia.com/v1/rim/<id>` and certificate statuses at
 `https://ocsp.ndis.nvidia.com#cert-id=<hex>`, where `<hex>` is 64 lowercase
 hex digits. NVIDIA objects carry no issuer chain, and each URL appears once.
 An empty body or any other URL is refused. Before listening, the service
 checks the four Intel objects, their signing certificates and CRLs, and their
-signed validity and version floors at the preparation time, and exits if any
-check fails.
+signed validity and version floors at the preparation time, and, with
+`local_gpu_verification`, every RIM, signed under NVIDIA's RIM root by a
+chain begun by then, and every status, good then for the certificate its
+URL names. It exits if any check fails.
 
 `/attest` emits bare TDX evidence, with GPU evidence when asked, and
 attaches no collateral. `/verify` returns its verdict directly and verifies
 NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
-NVIDIA's SDK against the generation's RIMs and statuses. A service so
+NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
+certificates that sign NVIDIA's statuses against the guest's clock, not the
+preparation time: once they expire, a few months after NVIDIA issues them,
+GPU evidence no longer verifies against the generation. A service so
 configured refuses to start in a build without `nvidia-gpu-attest` or with a
 libcurl proxy variable set. `/verify` answers 422 to evidence other than
 bare-metal TDX, and to GPU evidence or a GPU policy without local GPU

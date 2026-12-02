@@ -260,6 +260,15 @@ impl Store {
         }
     }
 
+    /// A held-only store of the same held responses, shared rather than copied.
+    #[cfg(feature = "tdx")]
+    pub(crate) fn sharing_held(&self) -> Self {
+        Self {
+            held: self.held.clone(),
+            ..Self::held_only()
+        }
+    }
+
     /// This store for one verdict: with the `attached` pieces, judged
     /// against `floors`, and recording what it used when `record`.
     pub(crate) fn view(

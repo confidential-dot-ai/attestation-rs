@@ -100,7 +100,7 @@ pub use platforms::tdx::attest::TdxQuoteMethod;
 pub use platforms::tdx::{verify::check_selected_tdx_collateral, Tdx, TdxParams, TdxResult};
 pub use types::*;
 #[cfg(feature = "tdx")]
-pub use verifier::verify_with_site_selection;
+pub use verifier::{verify_with_site_selection, SiteSelection};
 pub use verifier::{Verifier, MAX_EVIDENCE_SIZE};
 
 /// Verify attestation evidence from a self-describing JSON envelope.

@@ -10,10 +10,10 @@ default = []
 # dependency below already enables `nvidia-gpu` unconditionally, so GPU bundle
 # verification is always compiled in; this feature is kept for explicitness.
 nvidia-gpu = ["attestation/nvidia-gpu"]
-# Enable the SDK-FFI path so /attest can produce NVIDIA GPU evidence on
-# CC-mode Hopper/Blackwell hosts. Builds require libclang + cmake; runtime
-# needs libnvat.so. Deployments that only verify (no attester role) should
-# leave this off.
+# Link NVIDIA's SDK, so /attest can produce NVIDIA GPU evidence on CC-mode
+# Hopper/Blackwell hosts and site mode can verify GPU evidence locally
+# (`local_gpu_verification`). Builds require libclang + cmake; runtime needs
+# libnvat.so.
 nvidia-gpu-attest = ["nvidia-gpu", "attestation/nvidia-gpu-attest"]
 
 [dependencies]
@@ -54,7 +54,7 @@ sha2 = { workspace = true }
 
 # Utilities
 base64 = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+chrono = { workspace = true, features = ["std", "serde"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

@@ -1,6 +1,7 @@
 //! Without NVIDIA's SDK (`nvidia-gpu-attest` on Linux) local GPU verification is refused.
 
 use crate::collateral::{CollateralUsed, Store};
+use crate::context::HeldResponse;
 use crate::error::{AttestationError, Result};
 use crate::types::{NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult};
 
@@ -14,6 +15,10 @@ pub(crate) async fn verify(
     _store: &Store,
     _now: i64,
 ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+    Err(not_enabled())
+}
+
+pub(crate) fn check_selected(_objects: &[HeldResponse], _at: i64) -> Result<()> {
     Err(not_enabled())
 }
 

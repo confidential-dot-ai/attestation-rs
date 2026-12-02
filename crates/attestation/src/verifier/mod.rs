@@ -15,7 +15,7 @@ mod tests;
 use envelope::parse_envelope;
 pub use envelope::MAX_EVIDENCE_SIZE;
 #[cfg(feature = "tdx")]
-pub use site::verify_with_site_selection;
+pub use site::{verify_with_site_selection, SiteSelection};
 
 #[cfg(doc)]
 use crate::{AttestationError, AttestationEvidence, Platform};

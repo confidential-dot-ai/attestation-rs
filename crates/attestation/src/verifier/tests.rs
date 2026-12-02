@@ -30,12 +30,22 @@ fn verifier() -> Verifier {
     Verifier::new(crate::testing::context(crate::testing::intel()))
 }
 
+async fn verify_at_site(
+    proof: &[u8],
+    policies: &Policies,
+    objects: Vec<HeldResponse>,
+    prepared_at: i64,
+) -> Result<Verified> {
+    let selection = SiteSelection::new(objects, prepared_at)?;
+    verify_with_site_selection(proof, policies, &selection).await
+}
+
 #[tokio::test]
 async fn site_mode_checks_the_signed_quote_and_the_four_intel_objects_at_the_preparation_time() {
     let now = crate::testing::NOW;
     let policy = tdx_policies(TdxParams::default());
     let proof = tdx_envelope();
-    let result = verify_with_site_selection(&proof, &policy, selected(), now)
+    let result = verify_at_site(&proof, &policy, selected(), now)
         .await
         .unwrap();
     #[allow(irrefutable_let_patterns)] // This build can enable only TDX.
@@ -59,12 +69,14 @@ async fn site_mode_checks_the_signed_quote_and_the_four_intel_objects_at_the_pre
         .filter_map(|c| c.next_update)
         .min()
         .unwrap();
-    for time in [next, next + 1, 1_700_000_000] {
-        assert!(
-            verify_with_site_selection(&proof, &policy, selected(), time)
-                .await
-                .is_err()
-        );
+    assert!(verify_at_site(&proof, &policy, selected(), next)
+        .await
+        .unwrap()
+        .passed());
+    for time in [next + 1, 1_700_000_000] {
+        assert!(verify_at_site(&proof, &policy, selected(), time)
+            .await
+            .is_err());
     }
     let mut changed = selected();
     let signature = br#""signature":""#;
@@ -75,27 +87,39 @@ async fn site_mode_checks_the_signed_quote_and_the_four_intel_objects_at_the_pre
         .unwrap()
         + signature.len();
     tcb[start] = if tcb[start] == b'0' { b'1' } else { b'0' };
-    assert!(verify_with_site_selection(&proof, &policy, changed, now)
-        .await
-        .is_err());
+    assert!(verify_at_site(&proof, &policy, changed, now).await.is_err());
     let mut missing = selected();
     missing.pop();
-    assert!(verify_with_site_selection(&proof, &policy, missing, now)
-        .await
-        .is_err());
+    assert!(verify_at_site(&proof, &policy, missing, now).await.is_err());
     let mut wrong = selected();
     wrong[0].0 += "00";
-    let err = verify_with_site_selection(&proof, &policy, wrong, now)
+    let err = verify_at_site(&proof, &policy, wrong, now)
         .await
         .unwrap_err();
     assert!(!err.is_retryable(), "{err}");
     let mismatched = policy.with_report_data(b"wrong nonce");
-    assert!(
-        !verify_with_site_selection(&proof, &mismatched, selected(), now)
+    assert!(!verify_at_site(&proof, &mismatched, selected(), now)
+        .await
+        .unwrap()
+        .passed());
+}
+
+#[tokio::test]
+async fn one_selection_serves_every_verification_alike() {
+    let selection = SiteSelection::new(selected(), crate::testing::NOW).unwrap();
+    let policy = tdx_policies(TdxParams::default());
+    let mismatched = policy.clone().with_report_data(b"wrong nonce");
+    let mut garbled = tdx_envelope();
+    garbled.truncate(40);
+    for _ in 0..2 {
+        let good = verify_with_site_selection(&tdx_envelope(), &policy, &selection).await;
+        assert!(good.unwrap().passed());
+        let refused = verify_with_site_selection(&tdx_envelope(), &mismatched, &selection).await;
+        assert!(!refused.unwrap().passed());
+        assert!(verify_with_site_selection(&garbled, &policy, &selection)
             .await
-            .unwrap()
-            .passed()
-    );
+            .is_err());
+    }
 }
 
 #[tokio::test]
@@ -107,7 +131,7 @@ async fn site_mode_requires_both_the_request_and_the_site_to_accept_the_grade() 
             ..Default::default()
         })
     };
-    let result = verify_with_site_selection(
+    let result = verify_at_site(
         &proof,
         &only(vec![TdxTcbStatus::OutOfDate]),
         selected(),
@@ -116,7 +140,7 @@ async fn site_mode_requires_both_the_request_and_the_site_to_accept_the_grade() 
     .await
     .unwrap();
     assert!(!result.passed());
-    let empty = verify_with_site_selection(&proof, &only(vec![]), selected(), crate::testing::NOW)
+    let empty = verify_at_site(&proof, &only(vec![]), selected(), crate::testing::NOW)
         .await
         .unwrap_err();
     assert!(matches!(empty, AttestationError::InvalidParams(_)));
@@ -128,10 +152,33 @@ async fn site_mode_refuses_attached_collateral() {
     let mut envelope: serde_json::Value = serde_json::from_slice(&tdx_envelope()).unwrap();
     envelope["collateral"] = serde_json::json!([{"url":"https://example.test", "body":""}]);
     let proof = serde_json::to_vec(&envelope).unwrap();
-    let err = verify_with_site_selection(&proof, &policies, selected(), crate::testing::NOW)
+    let err = verify_at_site(&proof, &policies, selected(), crate::testing::NOW)
         .await
         .unwrap_err();
     assert!(matches!(err, AttestationError::InvalidParams(_)), "{err}");
+}
+
+#[cfg(feature = "nvidia-gpu")]
+#[tokio::test]
+async fn site_mode_refuses_a_weakened_gpu_device_policy() {
+    let proof = tdx_envelope();
+    let weakenings: [fn(&mut NvidiaGpuDevicePolicy); 3] = [
+        |device| device.allow_debug = true,
+        |device| device.require_secboot = false,
+        |device| device.require_measres_success = false,
+    ];
+    for weaken in weakenings {
+        let mut gpu = NvidiaGpuParams::default();
+        weaken(&mut gpu.device_policy);
+        let policies = Policies {
+            gpu: Some(gpu),
+            ..tdx_policies(TdxParams::default())
+        };
+        let err = verify_at_site(&proof, &policies, selected(), crate::testing::NOW)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AttestationError::InvalidParams(_)), "{err}");
+    }
 }
 
 #[cfg(not(feature = "nvidia-gpu-attest"))]
@@ -142,7 +189,7 @@ async fn site_mode_refuses_gpu_evidence_in_a_build_without_the_sdk() {
     envelope["nvidia_gpu"] =
         serde_json::json!({"devices": [], "binding": {"kind": "concat", "algo": "sha256"}});
     let proof = serde_json::to_vec(&envelope).unwrap();
-    let err = verify_with_site_selection(&proof, &policies, selected(), crate::testing::NOW)
+    let err = verify_at_site(&proof, &policies, selected(), crate::testing::NOW)
         .await
         .unwrap_err();
     assert!(

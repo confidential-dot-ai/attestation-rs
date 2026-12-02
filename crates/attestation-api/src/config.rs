@@ -456,6 +456,16 @@ impl Config {
             }
         }
 
+        if self.verify.site.is_some() && self.token.enabled {
+            return Err("[verify.site] issues no tokens: token.enabled must be false".into());
+        }
+        if self.verify.site.is_some() && self.attestation.allow_debug {
+            return Err(
+                "[verify.site] takes production evidence only: attestation.allow_debug must be false"
+                    .into(),
+            );
+        }
+
         Ok(bind)
     }
 }
@@ -501,6 +511,22 @@ mod tests {
         }
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
         Config::load(&example).unwrap().validate().unwrap();
+    }
+
+    #[test]
+    fn site_mode_refuses_tokens_and_debug_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let validated = |extra: &str| {
+            let site = "[verify.site]\ngeneration = 'g.json'\nlocal_gpu_verification = false\n";
+            std::fs::write(&path, format!("{site}{extra}")).unwrap();
+            Config::load(&path).unwrap().validate().map(|_| ())
+        };
+        validated("").unwrap();
+        let token = validated("[token]\nenabled = true\n").unwrap_err();
+        assert!(token.contains("token.enabled"), "{token}");
+        let debug = validated("[attestation]\nallow_debug = true\n").unwrap_err();
+        assert!(debug.contains("attestation.allow_debug"), "{debug}");
     }
 
     #[test]

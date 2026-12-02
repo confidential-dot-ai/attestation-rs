@@ -41,8 +41,8 @@ pub(super) fn for_site(ctx: Context, _envelope: &AttestationEvidence) -> Result<
 }
 
 #[cfg(feature = "tdx")]
-pub(super) fn is_site_collateral(_piece: &CollateralUsed) -> bool {
-    false
+pub(super) fn check_site_policy(_policies: &Policies) -> Result<()> {
+    Ok(())
 }
 
 pub(super) async fn gather(
