@@ -6,13 +6,17 @@ use crate::{
 };
 
 pub(super) fn check_request(envelope: &AttestationEvidence, _policies: &Policies) -> Result<()> {
+    refuse_gpu_bundle(envelope)
+}
+
+pub(super) fn check_attach(envelope: &AttestationEvidence, _report_data: &[u8]) -> Result<()> {
+    refuse_gpu_bundle(envelope)
+}
+
+fn refuse_gpu_bundle(envelope: &AttestationEvidence) -> Result<()> {
     if envelope.nvidia_gpu.is_some() {
         return Err(AttestationError::PlatformNotEnabled("nvidia-gpu".into()));
     }
-    Ok(())
-}
-
-pub(super) fn check_attach(_envelope: &AttestationEvidence, _report_data: &[u8]) -> Result<()> {
     Ok(())
 }
 

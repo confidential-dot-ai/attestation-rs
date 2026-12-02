@@ -21,7 +21,7 @@ pub(crate) fn arch_nonce(
 }
 
 /// Whether NRAS's answer for the `arch` group attests that group: one
-/// submodule per device, none signed as another architecture. Hopper and
+/// submodule per device, each signed as that architecture. Hopper and
 /// Blackwell answers carry the same nonce, so without this an answer for one
 /// group could be counted for the other's devices.
 pub(crate) fn attests_group(
@@ -29,10 +29,12 @@ pub(crate) fn attests_group(
     devices: usize,
     claims: &[NvidiaGpuDeviceClaims],
 ) -> bool {
-    let claimed = claims.iter().map(|claim| claim.arch.or(Some(arch)));
+    let claimed = claims.iter().map(|claim| claim.arch);
     one_claim_per_device(std::iter::repeat_n(arch, devices), claimed)
 }
 
+/// Whether there is one claim for each of `devices`, of its architecture. A
+/// claim whose architecture is unknown counts for no device.
 pub(crate) fn one_claim_per_device(
     devices: impl IntoIterator<Item = NvidiaGpuArch>,
     claims: impl IntoIterator<Item = Option<NvidiaGpuArch>>,
@@ -76,13 +78,14 @@ fn archs_match(claims: &NvidiaGpuClaims, allowed: &[NvidiaGpuArch]) -> bool {
         .all(|d| d.arch.is_some_and(|arch| allowed.contains(&arch)))
 }
 
-/// Every device claim names a device identity (UEID), and none twice, so one
-/// device's evidence named twice in a bundle does not count as two devices.
+/// Every device claim names a device identity (UEID), not blank or padded
+/// with whitespace, and none twice, so one device's evidence named twice in a
+/// bundle does not count as two devices.
 fn distinct_devices(devices: &[NvidiaGpuDeviceClaims]) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     let distinct = devices.iter().all(|device| {
         let ueid = device.ueid.as_deref();
-        ueid.is_some_and(|ueid| seen.insert(ueid))
+        ueid.is_some_and(|ueid| !ueid.is_empty() && ueid == ueid.trim() && seen.insert(ueid))
     });
     if !distinct {
         log::warn!("NVIDIA GPU attestation: a device identity is missing or appears twice");
@@ -274,7 +277,7 @@ pub(crate) fn arch_from_hwmodel(s: &str) -> Option<NvidiaGpuArch> {
         Some(NvidiaGpuArch::Hopper)
     } else if up.contains("BLACKWELL") || up.starts_with("GB") {
         Some(NvidiaGpuArch::Blackwell)
-    } else if up.contains("LS10") || up.contains("SWITCH") {
+    } else if up.contains("LS10") || up.starts_with("LS_10") || up.contains("SWITCH") {
         Some(NvidiaGpuArch::Ls10)
     } else {
         None
@@ -300,6 +303,13 @@ mod tests {
         ]));
         assert!(!distinct_devices(&[device(None), device(None)]));
         assert!(!distinct_devices(&[device(None)]));
+        assert!(!distinct_devices(&[device(Some(""))]));
+        assert!(!distinct_devices(&[device(Some("1")), device(Some(" \t"))]));
+        for padded in ["GPU-1 ", " GPU-1", "GPU-1\n"] {
+            let devices = [device(Some("GPU-1")), device(Some(padded))];
+            assert!(!distinct_devices(&devices), "{padded:?}");
+            assert!(!distinct_devices(&[device(Some(padded))]), "{padded:?}");
+        }
     }
 
     #[test]
@@ -352,6 +362,9 @@ mod tests {
     fn architecture_policy_uses_signed_device_claims() {
         // Synthetic post-signature payloads through production extraction.
         // No bundle architecture enters this claims-construction path.
+        let switch =
+            device_claims_from_submodule(&serde_json::json!({"hwmodel": "LS_10 A01 FSP BROM"}));
+        assert_eq!(switch.arch, Some(NvidiaGpuArch::Ls10));
         for (payload, blackwell, hopper) in [
             (serde_json::json!({"hwmodel": "Blackwell"}), true, false),
             (serde_json::json!({"hwmodel": "Hopper"}), false, true),
@@ -380,7 +393,7 @@ mod tests {
             device(Some(NvidiaGpuArch::Hopper)),
         ];
         assert!(attests_group(NvidiaGpuArch::Hopper, 2, &hopper));
-        assert!(attests_group(NvidiaGpuArch::Hopper, 1, &[device(None)]));
+        assert!(!attests_group(NvidiaGpuArch::Hopper, 1, &[device(None)]));
         assert!(!attests_group(NvidiaGpuArch::Hopper, 3, &hopper));
         assert!(!attests_group(NvidiaGpuArch::Hopper, 1, &hopper));
         assert!(!attests_group(NvidiaGpuArch::Blackwell, 2, &hopper));

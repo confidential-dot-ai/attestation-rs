@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod b200;
+mod device_chain;
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
 mod ffi;
 pub(crate) mod findings;
@@ -47,34 +48,32 @@ pub(crate) struct SdkInput {
 }
 
 impl SdkInput {
-    /// `bundle`'s GPUs under `nonce`. NVSwitch evidence is refused.
-    pub(crate) fn new(bundle: &NvidiaGpuEvidenceBundle, nonce: [u8; 32]) -> Result<Self> {
+    /// `bundle`'s GPUs under `nonce`, each with a certificate chain NVIDIA's
+    /// device root issued and that began by `now` (Unix seconds). NVSwitch
+    /// evidence is refused.
+    pub(crate) fn new(bundle: &NvidiaGpuEvidenceBundle, nonce: [u8; 32], now: i64) -> Result<Self> {
         Ok(Self {
-            evidence_json: evidence_json(bundle, &nonce)?,
+            evidence_json: evidence_json(bundle, &nonce, now)?,
             nonce,
         })
     }
 }
 
-fn evidence_json(bundle: &NvidiaGpuEvidenceBundle, nonce: &[u8; 32]) -> Result<String> {
+fn evidence_json(bundle: &NvidiaGpuEvidenceBundle, nonce: &[u8; 32], now: i64) -> Result<String> {
     if bundle.devices.iter().any(|d| d.arch == NvidiaGpuArch::Ls10) {
         return Err(AttestationError::PlatformNotEnabled(
             "local verification of NVIDIA NVSwitch evidence".into(),
         ));
     }
-    let entries: Vec<Value> = bundle
-        .devices
-        .iter()
-        .map(|device| {
-            json!({
-                "arch": device.arch.to_string(),
-                "certificate": device.cert_chain_b64,
-                "evidence": device.evidence_b64,
-                "nonce": hex::encode(nonce),
-            })
-        })
-        .collect();
-    Ok(Value::Array(entries).to_string())
+    let entries = bundle.devices.iter().map(|device| {
+        Ok(json!({
+            "arch": device.arch.to_string(),
+            "certificate": device_chain::checked(&device.cert_chain_b64, now)?,
+            "evidence": device.evidence_b64,
+            "nonce": hex::encode(nonce),
+        }))
+    });
+    Ok(Value::Array(entries.collect::<Result<_>>()?).to_string())
 }
 
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
@@ -110,7 +109,7 @@ pub(crate) mod local {
         now: i64,
     ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
         let nonce = gpu_nonce(user_nonce(params)?, &bundle.binding);
-        let input = SdkInput::new(bundle, nonce)?;
+        let input = SdkInput::new(bundle, nonce, now)?;
         let (findings, record) = answer_during(store, now, move |listener_url| {
             ffi::findings(&input, listener_url)
         })
@@ -168,7 +167,10 @@ pub(crate) mod local {
 
 #[cfg(test)]
 mod tests {
-    use super::b200::{bundle, read};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    use super::b200::{bundle, read, CAPTURED};
     use super::*;
 
     fn read_json(file: &str) -> Value {
@@ -186,7 +188,7 @@ mod tests {
     fn the_sdk_gets_the_evidence_it_collected_under_the_derived_nonce() {
         let expected = read_json("sdk-evidence.json");
         let nonce = captured_nonce();
-        let input = SdkInput::new(&bundle(), nonce).unwrap();
+        let input = SdkInput::new(&bundle(), nonce, CAPTURED).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&input.evidence_json).unwrap(),
             expected
@@ -201,9 +203,25 @@ mod tests {
         switch.arch = NvidiaGpuArch::Ls10;
         with_switch.devices.push(switch);
         assert!(matches!(
-            SdkInput::new(&with_switch, captured_nonce()),
+            SdkInput::new(&with_switch, captured_nonce(), CAPTURED),
             Err(AttestationError::PlatformNotEnabled(_))
         ));
+    }
+
+    /// The SDK reads nothing but an [`SdkInput`].
+    #[test]
+    fn a_gpu_whose_chain_nvidia_did_not_issue_never_reaches_the_sdk() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let self_signed = params.self_signed(&key).unwrap().pem();
+        let mut forged = bundle();
+        forged.devices[0].cert_chain_b64 = STANDARD.encode(self_signed);
+        let refused = SdkInput::new(&forged, captured_nonce(), CAPTURED).map(|_| ());
+        assert!(
+            matches!(&refused, Err(AttestationError::CertChainError(why)) if why.contains("device root")),
+            "{refused:?}"
+        );
     }
 
     #[test]
