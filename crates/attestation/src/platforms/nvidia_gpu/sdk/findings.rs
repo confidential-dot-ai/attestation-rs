@@ -1,12 +1,13 @@
 //! The verifier's own judgment of what NVIDIA's SDK found about each GPU.
 //! The SDK's overall verdict is not used: without a signed token it only
 //! reports, and does not refuse, revoked certificates, an invalid status
-//! signature or mismatched measurements. Certificate expiry is judged at the
-//! verification time.
+//! signature or mismatched measurements. Certificate expiry, and the start of
+//! every RIM signer's certificates, are judged at the verification time.
 
 use chrono::DateTime;
 use serde_json::Value;
 
+use super::rim::NvidiaSignedRim;
 use crate::error::Result;
 use crate::platforms::nvidia_gpu::rules::{
     check_device_report_nonce, check_submodule_nonce, device_claims_from_submodule,
@@ -73,20 +74,23 @@ const REQUIRED_OF_CHAIN: [(&str, Required); 3] = [
     ("x-nvidia-cert-ocsp-response-valid", Required::True),
 ];
 
-/// Judge the SDK's `findings` for `bundle` at `now` (Unix seconds), then apply
-/// the device rules in `params`. `nonce` is the one the verifier derived and
-/// gave the SDK, which refuses evidence under any other.
+/// Judge the SDK's `findings` for `bundle`, and the `rims` it was served, at
+/// `now` (Unix seconds), then apply the device rules in `params`. `nonce` is
+/// the one the verifier derived and gave the SDK, which refuses evidence under
+/// any other.
 ///
 /// Findings made for another nonce, or without the SDK's report nonce match,
-/// are an error. A device that fails any other finding makes `overall_ok`
-/// false.
+/// are an error. A device that fails any other finding, or a RIM signer
+/// certificate that began after `now`, makes `overall_ok` false.
 pub(crate) fn judge(
     findings: &[Value],
+    rims: &[NvidiaSignedRim],
     bundle: &NvidiaGpuEvidenceBundle,
     params: &NvidiaGpuParams,
     nonce: &[u8; 32],
     now: i64,
 ) -> Result<NvidiaGpuResult> {
+    let rim_signers_began = rim_signers_began_by(rims, now);
     let mut devices = Vec::with_capacity(findings.len());
     let mut every_device_verified = true;
     let mut device_policy_met = true;
@@ -107,7 +111,7 @@ pub(crate) fn judge(
         devices.iter().map(|claims| claims.arch),
     );
     let claims = NvidiaGpuClaims {
-        overall_ok: every_device_verified,
+        overall_ok: every_device_verified && rim_signers_began,
         eat_nonce: Some(hex::encode(nonce)),
         devices,
         overall_raw: Value::Null,
@@ -118,6 +122,22 @@ pub(crate) fn judge(
         device_count_match,
         device_policy_met,
     ))
+}
+
+/// Whether every certificate in the signer chains of `rims` began by `now`;
+/// false without any RIM.
+fn rim_signers_began_by(rims: &[NvidiaSignedRim], now: i64) -> bool {
+    let starts = rims.iter().map(NvidiaSignedRim::signer_chain_began);
+    let Some(last_start) = starts.max() else {
+        log::warn!("NVIDIA GPU local verification was served no RIM");
+        return false;
+    };
+    if last_start > now {
+        log::warn!(
+            "a RIM signer certificate began at {last_start}, after the verification time {now}"
+        );
+    }
+    last_start <= now
 }
 
 /// The first finding of [`REQUIRED`], or of a chain in [`CERT_CHAINS`], that
@@ -159,7 +179,7 @@ fn valid_at(chain: &Value, now: i64) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::super::b200::{self, bundle, params, CAPTURED};
+    use super::super::b200::{self, bundle, params, rims, CAPTURED};
     use super::*;
     use crate::error::AttestationError;
     use crate::platforms::nvidia_gpu::gpu_nonce;
@@ -178,7 +198,7 @@ mod tests {
     }
 
     fn judged(findings: &[Value], now: i64) -> NvidiaGpuResult {
-        judge(findings, &bundle(), &params(), &nonce(), now).unwrap()
+        judge(findings, &rims(), &bundle(), &params(), &nonce(), now).unwrap()
     }
 
     #[test]
@@ -284,6 +304,22 @@ mod tests {
     }
 
     #[test]
+    fn every_rim_signer_certificate_must_have_begun_by_the_verification_time() {
+        // The driver RIM signer's certificate begins last: 2026-04-24T05:42:55Z.
+        let driver_signer_start = 1_777_009_375;
+        let overall_ok = |rims: &[NvidiaSignedRim], now| {
+            judge(&saved_findings(), rims, &bundle(), &params(), &nonce(), now)
+                .unwrap()
+                .claims
+                .overall_ok
+        };
+        assert!(overall_ok(&rims(), driver_signer_start));
+        assert!(!overall_ok(&rims(), driver_signer_start - 1));
+        assert!(overall_ok(&rims()[1..], driver_signer_start - 1));
+        assert!(!overall_ok(&[], CAPTURED));
+    }
+
+    #[test]
     fn every_gpu_must_pass() {
         let mut two = bundle();
         let mut second = two.devices[0].clone();
@@ -294,7 +330,7 @@ mod tests {
         revoked["x-nvidia-gpu-attestation-report-cert-chain"]["x-nvidia-cert-ocsp-status"] =
             json!("revoked");
         let verified = |findings: &[Value]| {
-            let result = judge(findings, &two, &params(), &nonce(), CAPTURED).unwrap();
+            let result = judge(findings, &rims(), &two, &params(), &nonce(), CAPTURED).unwrap();
             assert!(result.device_policy_met && result.device_count_match);
             result.claims.overall_ok
         };
@@ -311,7 +347,7 @@ mod tests {
         let mut hopper = bundle();
         hopper.devices[0].arch = NvidiaGpuArch::Hopper;
         let one = std::slice::from_ref(&good);
-        let result = judge(one, &hopper, &params(), &nonce(), CAPTURED).unwrap();
+        let result = judge(one, &rims(), &hopper, &params(), &nonce(), CAPTURED).unwrap();
         assert!(!result.device_count_match);
         let mut unknown_model = good;
         unknown_model["hwmodel"] = json!("unknown");
@@ -327,7 +363,15 @@ mod tests {
         let mut hopper_device = mixed.devices[0].clone();
         hopper_device.arch = NvidiaGpuArch::Hopper;
         mixed.devices.insert(0, hopper_device);
-        let result = judge(&[blackwell, hopper], &mixed, &params(), &nonce(), CAPTURED).unwrap();
+        let result = judge(
+            &[blackwell, hopper],
+            &rims(),
+            &mixed,
+            &params(),
+            &nonce(),
+            CAPTURED,
+        )
+        .unwrap();
         assert!(result.device_count_match);
     }
 
@@ -335,7 +379,7 @@ mod tests {
     fn findings_for_another_nonce_are_an_error() {
         let mismatch = |findings: &[Value], nonce: &[u8; 32]| {
             matches!(
-                judge(findings, &bundle(), &params(), nonce, CAPTURED),
+                judge(findings, &rims(), &bundle(), &params(), nonce, CAPTURED),
                 Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { .. })
             )
         };
@@ -358,7 +402,7 @@ mod tests {
     #[test]
     fn the_device_rules_in_the_params_apply() {
         let with = |params: NvidiaGpuParams, findings: &[Value]| {
-            judge(findings, &bundle(), &params, &nonce(), CAPTURED).unwrap()
+            judge(findings, &rims(), &bundle(), &params, &nonce(), CAPTURED).unwrap()
         };
         let archs = |archs| NvidiaGpuParams {
             expected_archs: Some(archs),

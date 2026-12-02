@@ -719,7 +719,7 @@ fn check_issuer_is_ca(
 /// Verify that `cert` was signed by `issuer`, dispatching on the certificate's
 /// `signatureAlgorithm` OID. Supports the algorithms NRAS uses today:
 /// ECDSA with SHA-256/SHA-384 and RSA PKCS#1 v1.5 with SHA-256/SHA-384.
-fn verify_cert_signature(
+pub(super) fn verify_cert_signature(
     cert: &x509_cert::Certificate,
     issuer: &x509_cert::Certificate,
     index: usize,

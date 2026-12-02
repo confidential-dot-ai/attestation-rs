@@ -144,7 +144,7 @@ impl ClaimedStatus {
 }
 
 /// DER times end in year 9999, so the seconds always fit.
-fn unix_seconds(since_epoch: std::time::Duration) -> i64 {
+pub(super) fn unix_seconds(since_epoch: std::time::Duration) -> i64 {
     since_epoch.as_secs() as i64
 }
 

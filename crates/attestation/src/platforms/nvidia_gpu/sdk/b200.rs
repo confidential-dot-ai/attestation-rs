@@ -2,6 +2,7 @@
 
 use base64::Engine;
 
+use super::rim::NvidiaSignedRim;
 use crate::types::{NvidiaGpuEvidenceBundle, NvidiaGpuParams};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test_data/nvidia_gpu/b200/");
@@ -12,6 +13,12 @@ pub(super) const CAPTURED: i64 = 1_796_101_200;
 /// It made the RIM signers' statuses one second later.
 pub(super) const DEVICE_CHAIN_STATUS_TIME: i64 = 1_796_098_704;
 pub(super) const DAY: i64 = 24 * 3600;
+
+/// The driver and VBIOS RIMs the SDK used.
+pub(super) const RIMS: [&str; 2] = [
+    "NV_GPU_CC_DRIVER_GB100_595.71.05",
+    "NV_GPU_VBIOS_G525_0225_886_9700E40017",
+];
 
 pub(super) fn read(file: &str) -> Vec<u8> {
     std::fs::read(format!("{DIR}{file}")).unwrap()
@@ -48,4 +55,12 @@ pub(super) fn cert_ids() -> Vec<String> {
     ids.sort();
     assert_eq!(ids.len(), 7);
     ids
+}
+
+/// [`RIMS`], checked from the bodies NVIDIA's RIM service answered with.
+pub(super) fn rims() -> Vec<NvidiaSignedRim> {
+    let bodies = RIMS.iter().map(|id| read(&format!("rims/{id}.json")));
+    bodies
+        .map(|body| NvidiaSignedRim::of(&body).unwrap())
+        .collect()
 }

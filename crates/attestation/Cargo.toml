@@ -29,7 +29,7 @@ nvidia-gpu = []
 test-vendor = []
 # `nvidia-gpu-attest` pulls in NVIDIA's official Rust attestation SDK
 # (nv-attestation-sdk). Build prereqs documented in README.md.
-nvidia-gpu-attest = ["nvidia-gpu", "dep:nv-attestation-sdk", "dep:x509-ocsp"]
+nvidia-gpu-attest = ["nvidia-gpu", "dep:nv-attestation-sdk", "dep:x509-ocsp", "dep:roxmltree"]
 
 # Guest-side evidence generation (Linux-only, requires TEE hardware).
 # Combine with platform features for per-platform builds:
@@ -73,6 +73,7 @@ rsa = { version = "0.9", features = ["sha2"] }
 x509-cert = "0.2"
 x509-parser = { version = "0.16", optional = true }
 x509-ocsp = { version = "0.2", optional = true }
+roxmltree = { version = "0.21.2", optional = true }
 der = { version = "0.7", features = ["alloc", "oid"] }
 spki = "0.7"
 signature = "2"
@@ -129,6 +130,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 x509-ocsp = "0.2"
+roxmltree = "0.21.2"
 criterion = { version = "0.5", features = ["async_tokio"] }
 tempfile = "3"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
