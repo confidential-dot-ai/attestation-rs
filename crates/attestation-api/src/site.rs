@@ -2,13 +2,17 @@
 //! objects, loaded once at startup and judged at its preparation time.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context as _};
 use attestation::collateral::{Collateral, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
 use attestation::platforms::nvidia_gpu::is_site_gpu_collateral;
-use attestation::{AttachedCollateral, AttestationError, HeldResponse, PlatformType};
+use attestation::{
+    AttachedCollateral, AttestationError, HeldResponse, PlatformType, SiteSelection,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,6 +20,10 @@ use sha2::{Digest, Sha256};
 use crate::admission::Admission;
 use crate::api::verify::{Verification, VerifyResponse};
 use crate::error::ApiError;
+
+/// About 100 KB for Intel's objects and a GPU model's RIMs, and 1.5 KB a status.
+const MAX_GENERATION_BYTES: u64 = 16 << 20;
+const MAX_OBJECTS: usize = 8192;
 
 /// `[verify.site]`.
 #[derive(Debug, Clone, Deserialize)]
@@ -32,7 +40,8 @@ pub struct Site {
     local_gpu_verification: bool,
     /// Lowercase hex SHA-256 of the generation file's bytes.
     digest: String,
-    generation: Generation,
+    held_objects: u64,
+    selection: SiteSelection,
 }
 
 #[derive(Deserialize)]
@@ -72,14 +81,15 @@ pub(crate) fn detect_tdx() -> Result<PlatformType, ApiError> {
 
 impl Site {
     /// Load the generation file named in `config`, refusing a missing or
-    /// invalid one, one whose Intel objects fail their own checks at its
-    /// preparation time, or local GPU verification this build cannot do.
+    /// invalid one, one whose Intel objects, or with local GPU verification
+    /// NVIDIA objects, fail their own checks at its preparation time, or
+    /// local GPU verification this build cannot do.
     pub async fn load(config: &SiteConfig) -> anyhow::Result<Self> {
         if config.local_gpu_verification {
             attestation::Context::held([]).with_local_gpu_verification()?;
         }
         let path = &config.generation;
-        let bytes = std::fs::read(path)
+        let bytes = read_generation(path)
             .with_context(|| format!("reading the generation {}", path.display()))?;
         let generation = Generation::parse(&bytes)
             .with_context(|| format!("the generation {}", path.display()))?;
@@ -87,14 +97,21 @@ impl Site {
             .check_intel()
             .await
             .with_context(|| format!("the Intel objects of the generation {}", path.display()))?;
+        if config.local_gpu_verification {
+            generation.check_nvidia().with_context(|| {
+                format!("the NVIDIA objects of the generation {}", path.display())
+            })?;
+        }
+        let prepared_at = generation.prepared_at;
         let site = Self {
             local_gpu_verification: config.local_gpu_verification,
             digest: hex::encode(Sha256::digest(&bytes)),
-            generation,
+            held_objects: (generation.intel.len() + generation.nvidia.len()) as u64,
+            selection: generation.selection()?,
         };
         tracing::info!(
             generation = %site.digest,
-            prepared_at = %site.generation.prepared_at,
+            prepared_at = %prepared_at,
             "site mode: generation loaded"
         );
         Ok(site)
@@ -106,7 +123,7 @@ impl Site {
     }
 
     pub(crate) fn held_objects(&self) -> u64 {
-        (self.generation.intel.len() + self.generation.nvidia.len()) as u64
+        self.held_objects
     }
 
     pub(crate) fn admit_verify(&self, request: &Verification) -> Result<(), ApiError> {
@@ -134,12 +151,10 @@ impl Site {
         let runtime = tokio::runtime::Handle::current();
         let verified = admission
             .run(move || {
-                let generation = &self.generation;
                 runtime.block_on(attestation::verify_with_site_selection(
                     &request.evidence,
                     &request.policies,
-                    generation.intel.iter().chain(&generation.nvidia).cloned(),
-                    generation.prepared_at.timestamp(),
+                    &self.selection,
                 ))
             })
             .await??;
@@ -147,9 +162,27 @@ impl Site {
     }
 }
 
+/// The bytes of the regular file at `path`, refused over [`MAX_GENERATION_BYTES`].
+fn read_generation(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "not a regular file");
+    let over = || format!("over {MAX_GENERATION_BYTES} bytes");
+    ensure!(metadata.len() <= MAX_GENERATION_BYTES, over());
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
+    file.take(MAX_GENERATION_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_GENERATION_BYTES, over());
+    Ok(bytes)
+}
+
 impl Generation {
     fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
         let file: GenerationFile = serde_json::from_slice(bytes).context("malformed")?;
+        ensure!(
+            file.objects.len() <= MAX_OBJECTS,
+            "over {MAX_OBJECTS} objects"
+        );
         let (mut intel, mut nvidia) = (Vec::with_capacity(INTEL_KINDS), Vec::new());
         let (mut intel_kinds, mut nvidia_urls) = (HashSet::new(), HashSet::new());
         let (mut fmspc, mut ca) = (None, None);
@@ -182,6 +215,18 @@ impl Generation {
             intel,
             nvidia,
         })
+    }
+
+    /// NVIDIA's RIMs and statuses, at the preparation time.
+    fn check_nvidia(&self) -> attestation::Result<()> {
+        let prepared_at = self.prepared_at.timestamp();
+        attestation::platforms::nvidia_gpu::check_selected_gpu_collateral(&self.nvidia, prepared_at)
+    }
+
+    /// Every object, held once for every verification.
+    fn selection(self) -> attestation::Result<SiteSelection> {
+        let objects = self.intel.into_iter().chain(self.nvidia);
+        SiteSelection::new(objects, self.prepared_at.timestamp())
     }
 
     /// Intel's four objects, their signers and CRLs, at the preparation time.
@@ -376,17 +421,37 @@ mod tests {
     }
 
     #[test]
+    fn a_generation_holds_at_most_max_objects() {
+        let at_most = with_intel(vec![object(RIM, None); MAX_OBJECTS - 4]);
+        assert!(refusal(at_most).contains("duplicate NVIDIA object"));
+        let over = with_intel(vec![object(RIM, None); MAX_OBJECTS - 3]);
+        assert!(refusal(over).contains("over 8192 objects"));
+    }
+
+    #[test]
+    fn only_a_regular_file_within_the_size_limit_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = |path: &Path| format!("{:#}", read_generation(path).unwrap_err());
+        assert!(refusal(dir.path()).contains("not a regular file"));
+        assert!(refusal(Path::new("/dev/zero")).contains("not a regular file"));
+        let path = dir.path().join("generation.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_GENERATION_BYTES).unwrap();
+        assert_eq!(
+            read_generation(&path).unwrap().len() as u64,
+            MAX_GENERATION_BYTES
+        );
+        file.set_len(MAX_GENERATION_BYTES + 1).unwrap();
+        assert!(refusal(&path).contains("over 16777216 bytes"));
+    }
+
+    #[test]
     fn gpu_requests_need_local_gpu_verification() {
         let site = |local_gpu_verification| Site {
             local_gpu_verification,
             digest: String::new(),
-            generation: Generation {
-                prepared_at: DateTime::UNIX_EPOCH,
-                fmspc: [0; 6],
-                ca: PckCa::Platform,
-                intel: Vec::new(),
-                nvidia: Vec::new(),
-            },
+            held_objects: 0,
+            selection: SiteSelection::new([], 0).unwrap(),
         };
         let request = Verification {
             platform: PlatformType::Tdx,

@@ -78,7 +78,7 @@ pub(crate) use sdk::local;
 pub(crate) mod local;
 
 pub use provider::{jwks_url_for_endpoint, Jwks, JwksKey, NrasRequest};
-pub use site::is_site_gpu_collateral;
+pub use site::{check_selected_gpu_collateral, is_site_gpu_collateral};
 pub(crate) use verify::gather_bundle;
 pub use verify::GpuCollateralSet;
 

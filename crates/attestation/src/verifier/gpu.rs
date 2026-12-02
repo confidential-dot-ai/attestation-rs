@@ -93,10 +93,20 @@ pub(super) fn for_site(ctx: Context, envelope: &AttestationEvidence) -> Result<C
     Ok(ctx)
 }
 
-/// Whether `piece` is a RIM or a certificate status from a site's generation.
+/// Site mode takes a GPU device policy only as strict as the default: debug
+/// refused, secure boot and matching measurements required.
 #[cfg(feature = "tdx")]
-pub(super) fn is_site_collateral(piece: &CollateralUsed) -> bool {
-    platforms::nvidia_gpu::is_site_gpu_collateral(&piece.name)
+pub(super) fn check_site_policy(policies: &Policies) -> Result<()> {
+    let weakened = policies.gpu.as_ref().is_some_and(|gpu| {
+        let device = &gpu.device_policy;
+        device.allow_debug || !device.require_secboot || !device.require_measres_success
+    });
+    if weakened {
+        return Err(AttestationError::InvalidParams(
+            "site mode requires the default GPU device policy".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn gather(

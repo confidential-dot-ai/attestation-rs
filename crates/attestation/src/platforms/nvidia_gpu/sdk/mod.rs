@@ -10,6 +10,7 @@ pub(crate) mod findings;
 #[cfg(target_os = "linux")]
 pub(crate) mod listener;
 mod rim;
+mod selection;
 pub(crate) mod status;
 
 use serde_json::{json, Value};
@@ -83,6 +84,7 @@ pub(crate) mod local {
     use super::findings::{earliest_rim_signer_expiry, judge};
     use super::listener::{answer_during, Claims, Record};
     use super::rim::NvidiaSignedRim;
+    pub(crate) use super::selection::check_selected;
     use super::{ffi, refuse_proxy_variables, SdkInput};
     use crate::collateral::{refused, CollateralUsed, Source, Store};
     use crate::error::{AttestationError, Result};

@@ -177,21 +177,22 @@ async fn answer(state: AppState, req: VerifyRequest) -> Result<Json<VerifyAnswer
             "issue_token requires a non-empty policies.{platform}.report_data"
         )));
     }
-    let request = Verification {
+    let mut request = Verification {
         platform,
         policies,
         in_params,
         issue_token: req.issue_token,
         gpu_evidence: req.nvidia_gpu.is_some(),
         attached_collateral: req.collateral.is_some(),
-        evidence: build_evidence_envelope(
-            &platform.to_string(),
-            req.evidence,
-            req.nvidia_gpu,
-            req.collateral,
-        )?,
+        evidence: Vec::new(),
     };
     state.mode.admit_verify(&request)?;
+    request.evidence = build_evidence_envelope(
+        &platform.to_string(),
+        req.evidence,
+        req.nvidia_gpu,
+        req.collateral,
+    )?;
     let verified = state.mode.verify(&state, request).await?;
     Ok(Json(if in_params {
         VerifyAnswer::Params(legacy::Response::of(verified.result)?)

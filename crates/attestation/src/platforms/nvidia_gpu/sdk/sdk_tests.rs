@@ -273,14 +273,11 @@ fn site_policies() -> crate::Policies {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tdx_worker_and_its_gpu_verify_from_the_generation_alone() {
     require_capture_clock();
-    let verified = crate::verify_with_site_selection(
-        &site_evidence(),
-        &site_policies(),
-        site_generation(),
-        PREPARED_AT,
-    )
-    .await
-    .unwrap();
+    let selection = crate::SiteSelection::new(site_generation(), PREPARED_AT).unwrap();
+    let verified =
+        crate::verify_with_site_selection(&site_evidence(), &site_policies(), &selection)
+            .await
+            .unwrap();
     assert!(verified.passed(), "{verified:?}");
     assert!(verified.gpu.as_ref().is_some_and(NvidiaGpuResult::passed));
     assert_eq!(verified.collateral.len(), 4 + RIMS.len() + cert_ids().len());
@@ -290,24 +287,16 @@ async fn a_tdx_worker_and_its_gpu_verify_from_the_generation_alone() {
         .into_iter()
         .filter(|(url, ..)| *url != status_url(missing_status))
         .collect();
-    let err = crate::verify_with_site_selection(
-        &site_evidence(),
-        &site_policies(),
-        without_status,
-        PREPARED_AT,
-    )
-    .await
-    .unwrap_err();
+    let selection = crate::SiteSelection::new(without_status, PREPARED_AT).unwrap();
+    let err = crate::verify_with_site_selection(&site_evidence(), &site_policies(), &selection)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains(missing_status.as_str()));
 
     let too_late = DEVICE_CHAIN_STATUS_TIME + DAY + 1;
-    let err = crate::verify_with_site_selection(
-        &site_evidence(),
-        &site_policies(),
-        site_generation(),
-        too_late,
-    )
-    .await
-    .unwrap_err();
+    let selection = crate::SiteSelection::new(site_generation(), too_late).unwrap();
+    let err = crate::verify_with_site_selection(&site_evidence(), &site_policies(), &selection)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("past its nextUpdate"));
 }

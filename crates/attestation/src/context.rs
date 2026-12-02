@@ -183,6 +183,15 @@ impl Context {
     pub fn store(&self) -> &Store {
         &self.store
     }
+
+    /// A context of the same held responses, shared rather than copied, at
+    /// the same time, and nothing else of this one's.
+    #[cfg(feature = "tdx")]
+    pub(crate) fn sharing_held(&self) -> Self {
+        let mut ctx = Self::from_store(self.store.sharing_held());
+        ctx.time = self.time;
+        ctx
+    }
 }
 
 #[cfg(feature = "nvidia-gpu")]

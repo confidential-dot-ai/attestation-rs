@@ -8,23 +8,41 @@ use crate::{
     PlatformType, Policies, Result, Verified, Verifier,
 };
 
+/// A site's generation: the vendor objects prepared for the site, held once
+/// and shared by every verification against it, and their preparation time.
+pub struct SiteSelection {
+    ctx: Context,
+    prepared_at: i64,
+}
+
+impl SiteSelection {
+    /// `objects`, all judged at `prepared_at` (Unix seconds). A time outside
+    /// years 1-9999 is [`AttestationError::InvalidParams`].
+    pub fn new(objects: impl IntoIterator<Item = HeldResponse>, prepared_at: i64) -> Result<Self> {
+        Ok(Self {
+            ctx: Context::held(objects).at(prepared_at)?,
+            prepared_at,
+        })
+    }
+}
+
 /// Verify bare-metal TDX evidence, and the NVIDIA GPU evidence it carries,
-/// against a site's generation: the vendor objects prepared for the site, all
-/// judged at their preparation time `prepared_at` (Unix seconds). The objects
-/// are the four Intel objects for the quote and, for GPU evidence, NVIDIA's
-/// RIMs and certificate status, which are verified locally
-/// ([`Context::with_local_gpu_verification`]). Besides the caller's policies:
-/// the Intel grades must be UpToDate, every Intel object current and strictly
-/// before its nextUpdate, and every NVIDIA object within its own validity.
+/// against a site's generation, `selection`, at its preparation time. Its
+/// objects are the four Intel objects for the quote and, for GPU evidence,
+/// NVIDIA's RIMs and certificate status, which are verified locally
+/// ([`Context::with_local_gpu_verification`]). Every object is verified anew.
+/// Besides the caller's policies: the Intel grades must be UpToDate, and
+/// every object current through its nextUpdate, as Intel's QVL judges it,
+/// and not below its version floor; anything else is an error.
 pub async fn verify_with_site_selection(
     evidence_json: &[u8],
     policies: &Policies,
-    responses: impl IntoIterator<Item = HeldResponse>,
-    prepared_at: i64,
+    selection: &SiteSelection,
 ) -> Result<Verified> {
     let envelope = parse_envelope(evidence_json)?;
     refuse_outside_site_mode(&envelope, policies)?;
-    let verifier = Verifier::new(site_context(&envelope, responses, prepared_at)?);
+    let prepared_at = selection.prepared_at;
+    let verifier = Verifier::new(gpu::for_site(selection.ctx.sharing_held(), &envelope)?);
     let store = verifier
         .context()
         .store()
@@ -39,7 +57,7 @@ pub async fn verify_with_site_selection(
 }
 
 /// Site mode takes production TDX evidence without collateral of its own,
-/// under the shipped version floors.
+/// under the shipped version floors and the default GPU device policy.
 fn refuse_outside_site_mode(envelope: &AttestationEvidence, policies: &Policies) -> Result<()> {
     if envelope.platform != PlatformType::Tdx {
         return Err(AttestationError::PlatformNotAllowed(
@@ -64,18 +82,7 @@ fn refuse_outside_site_mode(envelope: &AttestationEvidence, policies: &Policies)
             "site mode requires production mode and the shipped version floors".into(),
         ));
     }
-    Ok(())
-}
-
-/// Only the generation's objects, at its preparation time, with GPU evidence
-/// verified locally.
-fn site_context(
-    envelope: &AttestationEvidence,
-    responses: impl IntoIterator<Item = HeldResponse>,
-    prepared_at: i64,
-) -> Result<Context> {
-    let ctx = Context::held(responses).at(prepared_at)?;
-    gpu::for_site(ctx, envelope)
+    gpu::check_site_policy(policies)
 }
 
 /// Something the evidence needs that the generation does not hold is final:
@@ -97,45 +104,53 @@ fn refuse_outside_validity(verified: &Verified, prepared_at: i64) -> Result<()> 
         .find(|piece| !within_validity(piece, prepared_at));
     match outside {
         Some(piece) => Err(AttestationError::CertChainError(format!(
-            "{} is outside its validity at the preparation time",
+            "{} is outside its validity or below its version floor at the preparation time",
             piece.name
         ))),
         None => Ok(()),
     }
 }
 
-/// An Intel object is current and strictly before its nextUpdate; an NVIDIA
-/// object is current, its validity ending inclusively.
+/// Current, through its nextUpdate inclusive (QVL's `expirationDate >
+/// nextUpdate` is expired), and not below its version floor.
 fn within_validity(piece: &CollateralUsed, prepared_at: i64) -> bool {
-    let before_intel_end = || piece.next_update.is_some_and(|end| prepared_at < end);
-    piece.current && (gpu::is_site_collateral(piece) || before_intel_end())
+    let through_end = piece.next_update.is_some_and(|end| prepared_at <= end);
+    piece.current && through_end && piece.acceptable()
 }
 
-#[cfg(all(test, feature = "nvidia-gpu"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::collateral::Source;
 
-    fn piece(name: &str, next_update: Option<i64>, current: bool) -> CollateralUsed {
+    fn piece(next_update: Option<i64>, current: bool) -> CollateralUsed {
         CollateralUsed {
-            name: name.into(),
+            name: "tcb-info 00a06d080000".into(),
             from: Source::Held,
-            version: None,
+            version: Some(20),
             next_update,
             current,
             stale: false,
-            floor: None,
+            floor: Some(20),
         }
     }
 
     #[test]
-    fn intel_validity_ends_before_next_update_and_nvidia_validity_at_it() {
-        let (intel, end) = ("tcb-info 00a06d080000", 1_000);
-        let status = format!("https://ocsp.ndis.nvidia.com#cert-id={}", "0".repeat(64));
-        assert!(within_validity(&piece(intel, Some(end), true), end - 1));
-        assert!(!within_validity(&piece(intel, Some(end), true), end));
-        assert!(!within_validity(&piece(intel, None, true), end));
-        assert!(within_validity(&piece(&status, Some(end), true), end));
-        assert!(!within_validity(&piece(&status, Some(end), false), end + 1));
+    fn validity_ends_at_next_update_inclusive() {
+        let end = 1_000;
+        assert!(within_validity(&piece(Some(end), true), end - 1));
+        assert!(within_validity(&piece(Some(end), true), end));
+        assert!(!within_validity(&piece(Some(end), true), end + 1));
+        assert!(!within_validity(&piece(Some(end), false), end));
+        assert!(!within_validity(&piece(None, true), end));
+    }
+
+    #[test]
+    fn a_piece_below_its_version_floor_is_outside() {
+        let below = CollateralUsed {
+            floor: Some(21),
+            ..piece(Some(1_000), true)
+        };
+        assert!(!within_validity(&below, 1_000));
     }
 }
