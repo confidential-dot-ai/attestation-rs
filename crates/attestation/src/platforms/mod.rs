@@ -2,6 +2,7 @@
 pub mod az_snp;
 #[cfg(feature = "az-tdx")]
 pub mod az_tdx;
+mod dispatch;
 #[cfg(feature = "dstack")]
 pub mod dstack;
 #[cfg(any(feature = "gcp-tdx", feature = "gcp-snp"))]
