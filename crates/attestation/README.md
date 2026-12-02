@@ -81,7 +81,9 @@ Default CPU checks disallow debug; SNP requires VMPL 0 and applies no caller
 minimum TCB unless set. TDX defaults accept `UpToDate`, `SWHardeningNeeded`,
 `ConfigurationNeeded`, `ConfigurationAndSWHardeningNeeded`, `OutOfDate` and
 `OutOfDateConfigurationNeeded`, **not just UpToDate**. They refuse `Revoked`
-and `NoMatchingLevel`. Choose a narrower nonempty set when required.
+and `NoMatchingLevel`. Choose a narrower nonempty set when required. The set
+applies to the TD's launch TCB status and, for TDX 1.5 quotes, to the current
+platform's TCB status.
 
 `report_data` is at most 64 bytes and zero-padded for CPU reports; Azure binds
 it to the vTPM quote nonce instead. `host_data` is at most 32 bytes; TDX
