@@ -55,7 +55,7 @@ policy. Default builds verify NVIDIA bundles; GPU collection requires
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Process health and store statistics |
+| GET | `/health` | Process health, mode and store statistics |
 | GET | `/platform` | Guest platform detection |
 | POST | `/attest` | Generate evidence, attempt collateral attachment |
 | POST | `/verify` | Evaluate evidence and policy; optionally issue a JWT |
@@ -94,6 +94,24 @@ This policy checks a challenge and defaults only; add trusted measurement pins
 for workload identity. A non-SNP envelope is refused by this SNP-only policy.
 The result is `{ "result": ..., "passed": bool, "token": ... }`, with token
 omitted when not issued. **HTTP 200 does not mean passed.**
+
+With `[verify.site]` (site mode), the service loads one generation of
+vendor objects from the file `generation` names, once at startup, refuses to
+start if it is missing or invalid, and never fetches collateral. Every
+verdict is judged at the generation's preparation time. `/attest` on a TDX
+guest produces bare TDX evidence, with GPU evidence when asked, and attaches
+no collateral. `/verify` checks bare-metal TDX evidence against the
+generation, and takes GPU evidence or a GPU policy only with
+`local_gpu_verification = true`. That setting needs a build with
+`nvidia-gpu-attest`; a build without it refuses to start. Site mode answers
+422 `platform_not_allowed` (`verification_failed` in the `params` shape) to
+another platform, or to GPU evidence or a GPU policy without local GPU
+verification, and 400 to `issue_token: true` or any `collateral` field. A
+`params` request asks for GPU verification only when it sets an
+`nvidia_gpu_*` field. `/platform` reports local TDX availability. `/health`
+reports `"mode": "stock"` or `"mode": "site"` and, in site mode, the
+generation file's SHA-256 in `generation`. See the
+[generation file](../../docs/collateral.md#site-mode).
 
 The server additionally refuses these policies with 400:
 

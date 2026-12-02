@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use attestation_api::config::{Config, ServerConfig};
+use attestation_api::mode::Mode;
 use attestation_api::server::{bind, build_router};
 use attestation_api::AppState;
 
@@ -42,7 +43,9 @@ async fn unix_socket_lifecycle() {
         admission: Arc::new(attestation_api::admission::Admission::new(&config.verify)),
         config: Arc::new(config),
         token_issuer: None,
-        verifier: Arc::new(attestation::Verifier::new(attestation::Context::new())),
+        mode: Mode::Stock(Arc::new(attestation::Verifier::new(
+            attestation::Context::new(),
+        ))),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(listener.serve(

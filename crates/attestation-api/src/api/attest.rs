@@ -10,6 +10,8 @@ use serde_json::Value;
 #[cfg(target_os = "linux")]
 use crate::config::normalize_platform;
 use crate::error::ApiError;
+#[cfg(target_os = "linux")]
+use crate::mode::Mode;
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -58,8 +60,9 @@ pub async fn handler(
             None => Vec::new(),
         };
 
-        let platform = resolve_platform(&req.platform)?;
+        let platform = resolve_platform(&state.mode, &req.platform)?;
         ensure_platform_allowed(&state.config.attestation.platforms, platform)?;
+        state.mode.admit_attest(platform)?;
         let options = state.config.attestation.attest_options();
 
         let evidence_bytes = if req.nvidia_gpu {
@@ -79,17 +82,10 @@ pub async fn handler(
             attestation::attest(platform, &report_data, &options).await?
         };
 
-        let evidence_bytes = match state
-            .verifier
-            .attach_collateral(&evidence_bytes, &report_data)
-            .await
-        {
-            Ok(with_collateral) => with_collateral,
-            Err(e) => {
-                tracing::warn!(%e, "collateral not attached");
-                evidence_bytes
-            }
-        };
+        let evidence_bytes = state
+            .mode
+            .attach_collateral(evidence_bytes, &report_data)
+            .await;
 
         let mut envelope: Value = serde_json::from_slice(&evidence_bytes)
             .map_err(|e| ApiError::Internal(format!("failed to parse evidence: {e}")))?;
@@ -119,10 +115,27 @@ pub async fn handler(
     }
 }
 
+/// `evidence` with the collateral a verifier needs attached, or as it is
+/// when that fails.
 #[cfg(target_os = "linux")]
-fn resolve_platform(name: &str) -> Result<attestation::PlatformType, ApiError> {
+pub(crate) async fn with_collateral(
+    verifier: &attestation::Verifier,
+    evidence: Vec<u8>,
+    report_data: &[u8],
+) -> Vec<u8> {
+    match verifier.attach_collateral(&evidence, report_data).await {
+        Ok(with_collateral) => with_collateral,
+        Err(e) => {
+            tracing::warn!(%e, "collateral not attached");
+            evidence
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_platform(mode: &Mode, name: &str) -> Result<attestation::PlatformType, ApiError> {
     match name {
-        "auto" => super::detect_platform(),
+        "auto" => mode.detect_platform(),
         "snp" => Ok(attestation::PlatformType::Snp),
         "tdx" => Ok(attestation::PlatformType::Tdx),
         "az-snp" => Ok(attestation::PlatformType::AzSnp),

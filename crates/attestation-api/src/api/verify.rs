@@ -125,6 +125,16 @@ pub struct VerifyResponse {
     pub token: Option<String>,
 }
 
+impl VerifyResponse {
+    pub(crate) fn without_token(result: attestation::Verified) -> Self {
+        Self {
+            passed: result.passed(),
+            result,
+            token: None,
+        }
+    }
+}
+
 pub async fn handler(
     State(state): State<AppState>,
     payload: Result<Json<VerifyRequest>, JsonRejection>,
@@ -167,38 +177,85 @@ async fn answer(state: AppState, req: VerifyRequest) -> Result<Json<VerifyAnswer
             "issue_token requires a non-empty policies.{platform}.report_data"
         )));
     }
-    let evidence_json = build_evidence_envelope(
-        &platform.to_string(),
-        req.evidence,
-        req.nvidia_gpu,
-        req.collateral,
-    )?;
+    let request = Verification {
+        platform,
+        policies,
+        in_params,
+        issue_token: req.issue_token,
+        gpu_evidence: req.nvidia_gpu.is_some(),
+        attached_collateral: req.collateral.is_some(),
+        evidence: build_evidence_envelope(
+            &platform.to_string(),
+            req.evidence,
+            req.nvidia_gpu,
+            req.collateral,
+        )?,
+    };
+    state.mode.admit_verify(&request)?;
+    let verified = state.mode.verify(&state, request).await?;
+    Ok(Json(if in_params {
+        VerifyAnswer::Params(legacy::Response::of(verified.result)?)
+    } else {
+        VerifyAnswer::Policies(verified)
+    }))
+}
 
-    // Verify offline on a worker. If collateral (or an NRAS answer) is
-    // missing, fetch all of it once, then verify again offline.
-    let nonce = Vec::from(policies.report_data(platform).unwrap_or_default());
-    let (policies, token) = (Arc::new(policies), req.issue_token);
-    let shaped = |verified: Result<VerifyResponse, ApiError>| {
-        let verified = verified?;
-        Ok(Json(if in_params {
-            VerifyAnswer::Params(legacy::Response::of(verified.result)?)
-        } else {
-            VerifyAnswer::Policies(verified)
-        }))
-    };
+/// A `/verify` request with its policies resolved and its evidence enveloped.
+pub(crate) struct Verification {
+    pub platform: attestation::PlatformType,
+    pub policies: attestation::Policies,
+    /// Made in the v0.6.0 `params` shape.
+    pub in_params: bool,
+    pub issue_token: bool,
+    pub gpu_evidence: bool,
+    pub attached_collateral: bool,
+    pub evidence: Vec<u8>,
+}
+
+impl Verification {
+    pub(crate) fn asks_for_gpu(&self) -> bool {
+        self.gpu_evidence || self.policy_asks_for_gpu()
+    }
+
+    /// A `params` request always carries a GPU policy, which counts only when it names a check.
+    fn policy_asks_for_gpu(&self) -> bool {
+        match &self.policies.gpu {
+            Some(gpu) if self.in_params => names_a_gpu_check(gpu),
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+fn names_a_gpu_check(gpu: &attestation::NvidiaGpuParams) -> bool {
+    gpu.required || gpu.user_nonce.is_some() || gpu.expected_archs.is_some()
+}
+
+/// Verify offline on a worker; if collateral or an NRAS answer is missing, fetch it all once.
+pub(crate) async fn with_vendor_collateral(
+    state: &AppState,
+    verifier: &Arc<attestation::Verifier>,
+    request: Verification,
+) -> Result<VerifyResponse, ApiError> {
+    let nonce = request.policies.report_data(request.platform);
+    let nonce = Vec::from(nonce.unwrap_or_default());
+    let (policies, token) = (Arc::new(request.policies), request.issue_token);
     let job = |evidence: Arc<Vec<u8>>, fetched: bool| {
-        let (state, policies) = (state.clone(), policies.clone());
+        let (state, verifier, policies) = (state.clone(), verifier.clone(), policies.clone());
         let runtime = tokio::runtime::Handle::current();
-        move || runtime.block_on(verify(&state, &evidence, &policies, token, fetched))
+        move || {
+            let verified = verify(&state, &verifier, &evidence, &policies, token, fetched);
+            runtime.block_on(verified)
+        }
     };
-    let evidence = Arc::new(evidence_json);
+    let evidence = Arc::new(request.evidence);
     match state.admission.run(job(evidence.clone(), false)).await? {
         Err(ApiError::Verification(e)) if e.is_retryable() => {}
-        verified => return shaped(verified),
+        verified => return verified,
     }
-    let fetch = state.admission.fetch(&state.verifier, &evidence, nonce);
+    let fetch = state.admission.fetch(verifier, &evidence, nonce);
     let attached = Arc::new(fetch.await?);
-    shaped(state.admission.run(job(attached, true)).await?)
+    state.admission.run(job(attached, true)).await?
 }
 
 /// A request in the v0.6.0 shape is served unless the server config turns
@@ -221,12 +278,13 @@ fn legacy_allowed(config: &AttestationConfig, issue_token: bool) -> Result<(), A
 /// Verify, and sign a token for a passing result when asked.
 async fn verify(
     state: &AppState,
+    verifier: &attestation::Verifier,
     evidence: &[u8],
     policies: &attestation::Policies,
     issue_token: bool,
     fetched: bool,
 ) -> Result<VerifyResponse, ApiError> {
-    let result = state.verifier.verify_offline(evidence, policies, fetched);
+    let result = verifier.verify_offline(evidence, policies, fetched);
     let result = result.await?;
     let passed = PassedVerification::new(&result);
 
