@@ -10,14 +10,13 @@
 //! See `README.md` for the C++ SDK build prereq this feature pulls in.
 
 use std::fmt::Display;
-use std::sync::OnceLock;
 
 use nv_attestation_sdk::{GpuEvidenceSource, Nonce, SwitchEvidenceSource};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AttestationError, Result};
-use crate::platforms::nvidia_gpu::{gpu_nonce, switch_nonce};
+use crate::platforms::nvidia_gpu::{gpu_nonce, init_sdk, switch_nonce};
 use crate::types::{
     NvidiaGpuArch, NvidiaGpuBinding, NvidiaGpuDeviceEvidence, NvidiaGpuEvidenceBundle,
 };
@@ -32,17 +31,6 @@ impl<T, E: Display> GpuCollectionCtx<T> for std::result::Result<T, E> {
     fn gpu_ctx(self, ctx: &'static str) -> Result<T> {
         self.map_err(|e| AttestationError::NvidiaGpuEvidenceCollection(format!("{ctx}: {e}")))
     }
-}
-
-/// The outcome of the process's one NVAT SDK initialization, failure
-/// included: the SDK is initialized at most once and never after a failure.
-static SDK_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-
-pub(crate) fn ensure_sdk_init() -> Result<()> {
-    SDK_INIT
-        .get_or_init(super::sdk::ffi::init)
-        .clone()
-        .map_err(|e| AttestationError::Other(anyhow::anyhow!(e)))
 }
 
 /// Wire shape of one entry as the NVIDIA SDK serializes it via `to_json()`.
@@ -78,7 +66,7 @@ fn collect_bundle_sync(
     user_nonce: &[u8],
     binding: NvidiaGpuBinding,
 ) -> Result<NvidiaGpuEvidenceBundle> {
-    ensure_sdk_init()?;
+    init_sdk()?;
 
     // SDK only exposes `Nonce::from_hex`, so round-trip the raw 32-byte
     // nonces through hex. Both are domain-separated (see `mod.rs`).

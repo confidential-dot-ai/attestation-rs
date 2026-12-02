@@ -13,6 +13,8 @@ mod rim;
 mod selection;
 pub(crate) mod status;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::error::{AttestationError, Result};
@@ -40,6 +42,12 @@ pub(crate) fn refuse_proxy_variables(is_set: impl Fn(&str) -> bool) -> Result<()
     }
 }
 
+/// A B200's evidence is 4,140 bytes.
+const MAX_EVIDENCE_BYTES: usize = 48 * 1024;
+/// INVARIANT: canonical base64 this long or shorter decodes to at most
+/// [`MAX_EVIDENCE_BYTES`], a multiple of 3.
+const MAX_EVIDENCE_BASE64_BYTES: usize = MAX_EVIDENCE_BYTES / 3 * 4;
+
 /// What the SDK is given: each GPU's evidence and certificate chain, and the
 /// one nonce the verifier derived, both in the evidence and as the nonce the
 /// SDK must find in it.
@@ -49,10 +57,14 @@ pub(crate) struct SdkInput {
 }
 
 impl SdkInput {
-    /// `bundle`'s GPUs under `nonce`, each with a certificate chain NVIDIA's
-    /// device root issued and that began by `now` (Unix seconds). NVSwitch
-    /// evidence is refused.
+    /// `bundle`'s GPUs under `nonce`, each with evidence in standard base64
+    /// of at most [`MAX_EVIDENCE_BYTES`] and a certificate chain NVIDIA's
+    /// device root issued and that began by `now` (Unix seconds). An empty
+    /// bundle and NVSwitch evidence are refused.
     pub(crate) fn new(bundle: &NvidiaGpuEvidenceBundle, nonce: [u8; 32], now: i64) -> Result<Self> {
+        if bundle.devices.is_empty() {
+            return Err(AttestationError::NvidiaGpuBundleEmpty);
+        }
         Ok(Self {
             evidence_json: evidence_json(bundle, &nonce, now)?,
             nonce,
@@ -67,6 +79,7 @@ fn evidence_json(bundle: &NvidiaGpuEvidenceBundle, nonce: &[u8; 32], now: i64) -
         ));
     }
     let entries = bundle.devices.iter().map(|device| {
+        check_evidence(&device.evidence_b64)?;
         Ok(json!({
             "arch": device.arch.to_string(),
             "certificate": device_chain::checked(&device.cert_chain_b64, now)?,
@@ -77,10 +90,24 @@ fn evidence_json(bundle: &NvidiaGpuEvidenceBundle, nonce: &[u8; 32], now: i64) -
     Ok(Value::Array(entries.collect::<Result<_>>()?).to_string())
 }
 
+/// Refuse `evidence_b64` unless it is canonical standard base64 of at most
+/// [`MAX_EVIDENCE_BYTES`].
+fn check_evidence(evidence_b64: &str) -> Result<()> {
+    let refuse = |why| AttestationError::EvidenceDeserialize(format!("GPU evidence: {why}"));
+    if evidence_b64.len() > MAX_EVIDENCE_BASE64_BYTES {
+        return Err(refuse(format!("over {MAX_EVIDENCE_BYTES} bytes")));
+    }
+    STANDARD
+        .decode(evidence_b64)
+        .map_err(|e| refuse(format!("not base64: {e}")))?;
+    Ok(())
+}
+
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
 pub(crate) mod local {
     use serde_json::Value;
 
+    pub use super::ffi::init_sdk;
     use super::findings::{earliest_rim_signer_expiry, judge};
     use super::listener::{answer_during, Claims, Record};
     use super::rim::NvidiaSignedRim;
@@ -175,9 +202,6 @@ pub(crate) mod local {
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine;
-
     use super::b200::{bundle, read, CAPTURED};
     use super::*;
 
@@ -214,6 +238,50 @@ mod tests {
             SdkInput::new(&with_switch, captured_nonce(), CAPTURED),
             Err(AttestationError::PlatformNotEnabled(_))
         ));
+    }
+
+    #[test]
+    fn an_empty_bundle_never_reaches_the_sdk() {
+        let mut empty = bundle();
+        empty.devices.clear();
+        assert!(matches!(
+            SdkInput::new(&empty, captured_nonce(), CAPTURED),
+            Err(AttestationError::NvidiaGpuBundleEmpty)
+        ));
+    }
+
+    #[test]
+    fn evidence_not_in_strict_base64_or_too_large_never_reaches_the_sdk() {
+        let captured = bundle().devices[0].evidence_b64.clone();
+        let oversized = STANDARD.encode(vec![0; MAX_EVIDENCE_BYTES + 1]);
+        for (case, evidence_b64) in [
+            ("not base64", "not base64!".to_string()),
+            (
+                "URL-safe",
+                captured.replacen('+', "-", 1).replacen('/', "_", 1),
+            ),
+            (
+                "a line break",
+                format!("{}\n{}", &captured[..76], &captured[76..]),
+            ),
+            (
+                "unpadded",
+                STANDARD.encode([1, 2]).trim_end_matches('=').into(),
+            ),
+            ("trailing bits", "AB==".into()),
+            ("oversized", oversized),
+        ] {
+            let mut refused = bundle();
+            refused.devices[0].evidence_b64 = evidence_b64;
+            let result = SdkInput::new(&refused, captured_nonce(), CAPTURED).map(|_| ());
+            assert!(
+                matches!(&result, Err(AttestationError::EvidenceDeserialize(_))),
+                "{case}: {result:?}"
+            );
+        }
+        let mut at_limit = bundle();
+        at_limit.devices[0].evidence_b64 = STANDARD.encode(vec![0; MAX_EVIDENCE_BYTES]);
+        SdkInput::new(&at_limit, captured_nonce(), CAPTURED).unwrap();
     }
 
     /// The SDK reads nothing but an [`SdkInput`].
