@@ -2,6 +2,11 @@
 
 mod attach;
 mod envelope;
+#[cfg(feature = "nvidia-gpu")]
+mod gpu;
+#[cfg(not(feature = "nvidia-gpu"))]
+#[path = "no_gpu.rs"]
+mod gpu;
 #[cfg(all(test, feature = "tdx"))]
 mod tests;
 

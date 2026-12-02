@@ -3,9 +3,13 @@
 // bare-metal TDX implementation. GCP exposes the same ConfigFS TSM interface
 // (or /dev/tdx_guest) and produces standard Intel DCAP quotes.
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::Result;
 use crate::platforms::tdx::attest::TdxQuoteMethod;
 use crate::platforms::tdx::evidence::TdxEvidence;
+use crate::{Platform, PlatformType};
+
+use super::GcpTdx;
 
 const DMI_BOARD_VENDOR_PATH: &str = "/sys/class/dmi/id/board_vendor";
 
@@ -60,4 +64,25 @@ pub async fn generate_evidence_with(
         explicit => explicit,
     };
     crate::platforms::tdx::attest::generate_evidence_with(report_data, method).await
+}
+
+impl Attester for GcpTdx {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence_with(
+            report_data,
+            options.tdx_quote_method,
+        ))
+    }
 }

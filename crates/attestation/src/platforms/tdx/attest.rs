@@ -5,10 +5,13 @@ use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
 use crate::utils::pad_report_data;
+use crate::{Platform, PlatformType};
 
 use super::evidence::TdxEvidence;
+use super::Tdx;
 
 const TSM_REPORT_PATH: &str = "/sys/kernel/config/tsm/report";
 const TDX_GUEST_DEV: &str = "/dev/tdx_guest";
@@ -485,4 +488,25 @@ fn read_eventlog() -> Result<Option<String>> {
     }
 
     Ok(Some(BASE64.encode(&data)))
+}
+
+impl Attester for Tdx {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence_with(
+            report_data,
+            options.tdx_quote_method,
+        ))
+    }
 }

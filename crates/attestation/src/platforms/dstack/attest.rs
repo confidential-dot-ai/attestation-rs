@@ -5,10 +5,13 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
 use crate::utils::pad_report_data;
+use crate::{Platform, PlatformType};
 
 use super::evidence::DstackEvidence;
+use super::Dstack;
 
 const DEFAULT_DSTACK_SOCKET: &str = "/var/run/dstack.sock";
 
@@ -174,4 +177,22 @@ async fn get_quote_via_socket(socket_path: &str, report_data: &[u8]) -> Result<G
     let _ = parsed.decode_quote()?;
 
     Ok(parsed)
+}
+
+impl Attester for Dstack {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        _options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence(report_data))
+    }
 }

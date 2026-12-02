@@ -1,11 +1,9 @@
 //! Attaching to evidence made here the collateral its verifier needs.
 
-use super::parse_envelope;
+use super::{gpu, parse_envelope};
 use crate::{
     collateral, context, AttestationError, AttestationEvidence, Policies, Result, Verifier,
 };
-#[cfg(feature = "nvidia-gpu")]
-use crate::{platforms, NvidiaGpuParams};
 
 impl Verifier {
     /// Evidence made here, with the collateral its verifier needs attached:
@@ -56,13 +54,7 @@ impl Verifier {
             Ok(used) => used,
             Err(e) if partial && e.is_retryable() => {
                 log::warn!("attaching the collateral it got: {e}");
-                #[allow(unused_mut)]
-                let mut used = store.used();
-                #[cfg(feature = "nvidia-gpu")]
-                if let Ok(url) = store.nras_jwks_url() {
-                    used.retain(|(u, ..)| *u != url);
-                }
-                used
+                gpu::gathered_so_far(&store)
             }
             Err(e) => return Err(e),
         };
@@ -73,7 +65,6 @@ impl Verifier {
 
     /// The collateral a verifier of `envelope` uses, gathered through the
     /// recording `store`.
-    #[cfg_attr(not(feature = "nvidia-gpu"), allow(unused_variables))]
     async fn gather(
         &self,
         envelope: &AttestationEvidence,
@@ -91,24 +82,6 @@ impl Verifier {
                 now,
             )
             .await?;
-        #[allow(unused_mut)]
-        let mut used = store.used();
-        #[cfg(feature = "nvidia-gpu")]
-        if let Some(bundle) = &envelope.nvidia_gpu {
-            let params = NvidiaGpuParams {
-                user_nonce: Some(report_data.to_vec()),
-                ..Default::default()
-            };
-            let (set, _) =
-                platforms::nvidia_gpu::gather_bundle(bundle, &params, store, now).await?;
-            let jwks_url = store.nras_jwks_url()?;
-            used = store.used();
-            for (url, body, _) in &mut used {
-                if *url == jwks_url {
-                    *body = platforms::nvidia_gpu::verify::keys_used(body, &set);
-                }
-            }
-        }
-        Ok(used)
+        gpu::gather(envelope, report_data, store, now).await
     }
 }
