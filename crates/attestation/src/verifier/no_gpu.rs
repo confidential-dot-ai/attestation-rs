@@ -1,7 +1,7 @@
 //! Without the `nvidia-gpu` feature an envelope carrying a GPU bundle is refused.
 
 use crate::{
-    collateral, AttestationError, AttestationEvidence, CollateralUsed, HeldResponse,
+    collateral, AttestationError, AttestationEvidence, CollateralUsed, Context, HeldResponse,
     PlatformResult, Policies, Result, Verified,
 };
 
@@ -13,6 +13,7 @@ pub(super) fn check_request(envelope: &AttestationEvidence, _policies: &Policies
 }
 
 pub(super) async fn verified(
+    _ctx: &Context,
     platform: PlatformResult,
     used: Vec<CollateralUsed>,
     _bundle: Option<serde_json::Value>,

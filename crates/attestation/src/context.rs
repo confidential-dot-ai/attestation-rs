@@ -1,19 +1,24 @@
-//! Everything a platform verifier gets from outside: the collateral store
-//! and the evaluation time.
+//! Everything a verifier gets from outside: the collateral store, the
+//! evaluation time and the way NVIDIA GPU evidence is verified.
 
 use crate::collateral::Store;
 use crate::error::{AttestationError, Result};
+#[cfg(feature = "nvidia-gpu")]
+use crate::platforms::nvidia_gpu::GpuVerification;
 
 /// A vendor response the caller already has: the URL it came from, the body,
 /// and the issuer chain Intel PCS sent in a header (PEM), if any.
 pub type HeldResponse = (String, Vec<u8>, Option<String>);
 
-/// The collateral store and evaluation time shared by every platform
-/// verifier. Construct once and reuse: the store keeps what it fetched.
+/// The collateral store, evaluation time and way of verifying NVIDIA GPU
+/// evidence shared by every verification. Construct once and reuse: the
+/// store keeps what it fetched.
 pub struct Context {
     store: Store,
     /// Fixed evaluation time in Unix seconds; `None` = the current time.
     time: Option<i64>,
+    #[cfg(feature = "nvidia-gpu")]
+    gpu_verification: GpuVerification,
 }
 
 impl Context {
@@ -25,7 +30,7 @@ impl Context {
         let store = Store::new(false);
         #[cfg(target_arch = "wasm32")]
         let store = Store::held_only();
-        Self { store, time: None }
+        Self::from_store(store)
     }
 
     /// No network: collateral only from what is held, in memory or on disk. A
@@ -37,18 +42,14 @@ impl Context {
         let store = Store::new(true);
         #[cfg(target_arch = "wasm32")]
         let store = Store::held_only();
-        Self { store, time: None }
+        Self::from_store(store)
     }
 
     /// Only `responses`: no memory, disk or network. The store records the
     /// URLs it was asked for and did not hold ([`Store::missing`]).
     #[must_use]
     pub fn held(responses: impl IntoIterator<Item = HeldResponse>) -> Self {
-        Self {
-            store: Store::held_only(),
-            time: None,
-        }
-        .with_held(responses)
+        Self::from_store(Store::held_only()).with_held(responses)
     }
 
     /// Keep collateral in `dir` across processes, and read it from there.
@@ -183,6 +184,29 @@ impl Context {
         &self.store
     }
 }
+
+#[cfg(feature = "nvidia-gpu")]
+impl Context {
+    fn from_store(store: Store) -> Self {
+        Self {
+            store,
+            time: None,
+            gpu_verification: GpuVerification::Nras,
+        }
+    }
+
+    pub(crate) fn gpu_verification(&self) -> GpuVerification {
+        self.gpu_verification
+    }
+}
+
+#[cfg(not(feature = "nvidia-gpu"))]
+impl Context {
+    fn from_store(store: Store) -> Self {
+        Self { store, time: None }
+    }
+}
+
 impl Default for Context {
     fn default() -> Self {
         Self::new()
