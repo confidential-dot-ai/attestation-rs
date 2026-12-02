@@ -3,8 +3,12 @@
 // bare-metal SNP implementation. GCP exposes the same /dev/sev-guest device
 // and produces standard AMD SNP attestation reports.
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::Result;
 use crate::platforms::snp::evidence::SnpEvidence;
+use crate::{Platform, PlatformType};
+
+use super::GcpSnp;
 
 const DMI_BOARD_VENDOR_PATH: &str = "/sys/class/dmi/id/board_vendor";
 
@@ -40,4 +44,22 @@ pub fn is_available() -> bool {
 /// /dev/sev-guest device and standard AMD SNP attestation reports.
 pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
     crate::platforms::snp::attest::generate_evidence(report_data).await
+}
+
+impl Attester for GcpSnp {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        _options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence(report_data))
+    }
 }

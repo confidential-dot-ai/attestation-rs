@@ -5,11 +5,14 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
 use az_cvm_vtpm::{hcl, tdx, vtpm};
 use zerocopy::IntoBytes;
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
 use crate::platforms::tpm_common::{azure_vtpm_available, TpmQuote};
 use crate::utils::pad_report_data;
+use crate::{Platform, PlatformType};
 
 use super::evidence::AzTdxEvidence;
+use super::AzTdx;
 
 const IMDS_QUOTE_URL: &str = "http://169.254.169.254/acc/tdquote";
 
@@ -141,4 +144,25 @@ pub async fn generate_evidence(report_data: &[u8]) -> Result<AzTdxEvidence> {
         hcl_report: hcl_report_b64,
         td_quote: BASE64URL.encode(&td_quote_bytes),
     })
+}
+
+impl Attester for AzTdx {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence_with(
+            report_data,
+            options.tdx_quote_method,
+        ))
+    }
 }

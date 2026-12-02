@@ -5,11 +5,14 @@ use serde::Deserialize;
 
 use az_cvm_vtpm::{hcl, vtpm};
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
 use crate::platforms::tpm_common::{azure_vtpm_available, TpmQuote};
 use crate::utils::pad_report_data;
+use crate::{Platform, PlatformType};
 
 use super::evidence::AzSnpEvidence;
+use super::AzSnp;
 
 const IMDS_CERT_URL: &str = "http://169.254.169.254/metadata/THIM/amd/certification";
 
@@ -195,6 +198,24 @@ pub async fn generate_evidence(report_data: &[u8]) -> Result<AzSnpEvidence> {
         hcl_report: BASE64URL.encode(&hcl_report_bytes),
         vcek: BASE64URL.encode(&vcek_der),
     })
+}
+
+impl Attester for AzSnp {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        _options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence(report_data))
+    }
 }
 
 #[cfg(test)]

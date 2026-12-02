@@ -1,12 +1,52 @@
 //! Evidence generation inside a TEE: detecting the platform and attesting.
 
+use std::future::Future;
 use std::sync::OnceLock;
+
+use futures_util::future::BoxFuture;
+use serde::Serialize;
 
 #[cfg(feature = "nvidia-gpu-attest")]
 use crate::types;
 #[cfg(doc)]
 use crate::Verifier;
 use crate::{platforms, AttestationError, AttestationEvidence, PlatformType, Result};
+
+pub(crate) type EvidenceFuture<'a> = BoxFuture<'a, Result<serde_json::Value>>;
+
+pub(crate) trait Attester: Sync {
+    fn platform(&self) -> PlatformType;
+    fn is_available(&self) -> bool;
+    fn evidence<'a>(&self, report_data: &'a [u8], options: &'a AttestOptions)
+        -> EvidenceFuture<'a>;
+}
+
+// INVARIANT: in detection order; a cloud overlay or dstack precedes the bare metal under it.
+const ATTESTERS: &[&dyn Attester] = &[
+    #[cfg(feature = "az-tdx")]
+    &platforms::az_tdx::AzTdx,
+    #[cfg(feature = "az-snp")]
+    &platforms::az_snp::AzSnp,
+    #[cfg(feature = "gcp-tdx")]
+    &platforms::gcp_tdx::GcpTdx,
+    #[cfg(feature = "gcp-snp")]
+    &platforms::gcp_snp::GcpSnp,
+    #[cfg(feature = "dstack")]
+    &platforms::dstack::Dstack,
+    #[cfg(feature = "tdx")]
+    &platforms::tdx::Tdx,
+    #[cfg(feature = "snp")]
+    &platforms::snp::Snp,
+];
+
+pub(crate) fn json_value<'a, E: Serialize>(
+    evidence: impl Future<Output = Result<E>> + Send + 'a,
+) -> EvidenceFuture<'a> {
+    Box::pin(async move {
+        serde_json::to_value(&evidence.await?)
+            .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))
+    })
+}
 
 /// Detect the current TEE platform.
 /// Checks Azure variants first (they also have bare-metal device paths),
@@ -25,7 +65,6 @@ use crate::{platforms, AttestationError, AttestationEvidence, PlatformType, Resu
 /// context on vTPM-backed platforms) run once for the process, so callers on
 /// hot paths — `/health` probes, `/attest`, `/platform` — do not re-probe the
 /// device on every request.
-#[cfg(all(feature = "attest", target_os = "linux"))]
 pub fn detect() -> Result<PlatformType> {
     // OnceLock holds Option: Some(platform) on detection, None when no platform
     // is present. Both outcomes are static for the process — hardware does not
@@ -40,58 +79,30 @@ pub fn detect() -> Result<PlatformType> {
 
 /// Probe the hardware for the current TEE platform. Uncached; [`detect`] wraps
 /// this with process-lifetime memoization.
-#[cfg(all(feature = "attest", target_os = "linux"))]
 fn detect_uncached() -> Result<PlatformType> {
-    #[cfg(feature = "az-tdx")]
-    if platforms::az_tdx::attest::is_available() {
-        return Ok(PlatformType::AzTdx);
-    }
+    ATTESTERS
+        .iter()
+        .find(|attester| attester.is_available())
+        .map(|attester| attester.platform())
+        .ok_or(AttestationError::NoPlatformDetected)
+}
 
-    #[cfg(feature = "az-snp")]
-    if platforms::az_snp::attest::is_available() {
-        return Ok(PlatformType::AzSnp);
-    }
-
-    #[cfg(feature = "gcp-tdx")]
-    if platforms::gcp_tdx::attest::is_available() {
-        return Ok(PlatformType::GcpTdx);
-    }
-
-    #[cfg(feature = "gcp-snp")]
-    if platforms::gcp_snp::attest::is_available() {
-        return Ok(PlatformType::GcpSnp);
-    }
-
-    // Check dstack before bare-metal TDX — on Phala CVM both may exist
-    // but dstack is the correct interface for quote generation.
-    #[cfg(feature = "dstack")]
-    if platforms::dstack::attest::is_available() {
-        return Ok(PlatformType::Dstack);
-    }
-
-    #[cfg(feature = "tdx")]
-    if platforms::tdx::attest::is_available() {
-        return Ok(PlatformType::Tdx);
-    }
-
-    #[cfg(feature = "snp")]
-    if platforms::snp::attest::is_available() {
-        return Ok(PlatformType::Snp);
-    }
-
-    Err(AttestationError::NoPlatformDetected)
+fn attester(platform: PlatformType) -> Result<&'static dyn Attester> {
+    ATTESTERS
+        .iter()
+        .copied()
+        .find(|attester| attester.platform() == platform)
+        .ok_or_else(|| AttestationError::PlatformNotEnabled(platform.to_string()))
 }
 
 /// Platform-specific attestation options.
 ///
 /// Pass to [`attest`] to control quote generation behavior.
 /// Non-TDX platforms ignore TDX-specific fields.
-#[cfg(all(feature = "attest", target_os = "linux"))]
 #[derive(Debug, Clone, Default)]
 pub struct AttestOptions {
     /// TDX quote generation method. Only used for TDX-based platforms
     /// (Tdx, AzTdx, GcpTdx). Ignored for SNP platforms.
-    #[cfg(feature = "tdx")]
     pub tdx_quote_method: platforms::tdx::attest::TdxQuoteMethod,
 }
 
@@ -104,82 +115,16 @@ pub struct AttestOptions {
 ///
 /// Pass `AttestOptions::default()` for standard behavior (auto-detects the
 /// fastest available quote method for TDX platforms).
-#[cfg(all(feature = "attest", target_os = "linux"))]
 pub async fn attest(
     platform: PlatformType,
     report_data: &[u8],
     options: &AttestOptions,
 ) -> Result<Vec<u8>> {
-    let evidence_value = match platform {
-        #[cfg(feature = "snp")]
-        PlatformType::Snp => {
-            let evidence = platforms::snp::attest::generate_evidence(report_data).await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "tdx")]
-        PlatformType::Tdx => {
-            let evidence = platforms::tdx::attest::generate_evidence_with(
-                report_data,
-                options.tdx_quote_method,
-            )
-            .await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "az-snp")]
-        PlatformType::AzSnp => {
-            let evidence = platforms::az_snp::attest::generate_evidence(report_data).await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "az-tdx")]
-        PlatformType::AzTdx => {
-            let evidence = platforms::az_tdx::attest::generate_evidence_with(
-                report_data,
-                options.tdx_quote_method,
-            )
-            .await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "gcp-snp")]
-        PlatformType::GcpSnp => {
-            let evidence = platforms::gcp_snp::attest::generate_evidence(report_data).await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "gcp-tdx")]
-        PlatformType::GcpTdx => {
-            let evidence = platforms::gcp_tdx::attest::generate_evidence_with(
-                report_data,
-                options.tdx_quote_method,
-            )
-            .await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(feature = "dstack")]
-        PlatformType::Dstack => {
-            let evidence = platforms::dstack::attest::generate_evidence(report_data).await?;
-            serde_json::to_value(&evidence)
-                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?
-        }
-        #[cfg(not(all(
-            feature = "snp",
-            feature = "tdx",
-            feature = "az-snp",
-            feature = "az-tdx",
-            feature = "gcp-snp",
-            feature = "gcp-tdx",
-            feature = "dstack"
-        )))]
-        other => return Err(AttestationError::PlatformNotEnabled(other.to_string())),
-    };
+    let evidence = attester(platform)?.evidence(report_data, options).await?;
 
     let envelope = AttestationEvidence {
         platform,
-        evidence: evidence_value,
+        evidence,
         nvidia_gpu: None,
         collateral: Vec::new(),
     };
@@ -192,7 +137,7 @@ pub async fn attest(
 /// Returns a self-describing envelope where the CPU TEE `report_data` carries
 /// `user_nonce` directly and the `nvidia_gpu` field carries SPDM evidence for
 /// every CC GPU on the host.
-#[cfg(all(feature = "nvidia-gpu-attest", feature = "attest", target_os = "linux"))]
+#[cfg(feature = "nvidia-gpu-attest")]
 pub async fn attest_with_nvidia_gpu(
     platform: PlatformType,
     user_nonce: &[u8],

@@ -5,11 +5,14 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use sev::firmware::guest::Firmware;
 use sev::firmware::host::{CertTableEntry, CertType};
 
+use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
 use crate::platforms::tsm;
 use crate::utils::pad_report_data;
+use crate::{Platform, PlatformType};
 
 use super::evidence::{SnpCertChain, SnpEvidence};
+use super::Snp;
 
 /// SNP guest attestation character device.
 const SEV_GUEST_DEVICE_PATH: &str = "/dev/sev-guest";
@@ -239,6 +242,24 @@ pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
         cert_chain,
         event_log,
     })
+}
+
+impl Attester for Snp {
+    fn platform(&self) -> PlatformType {
+        Self::KIND
+    }
+
+    fn is_available(&self) -> bool {
+        is_available()
+    }
+
+    fn evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        _options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_evidence(report_data))
+    }
 }
 
 #[cfg(test)]
