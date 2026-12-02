@@ -4,17 +4,19 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use scroll::Pread;
 
 use serde::{Deserialize, Serialize};
+use x509_parser::prelude::CertificateRevocationList;
 
 use crate::utils::b64;
 
 use crate::collateral::{
-    Collateral, CollateralUsed, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo,
+    CollateralUsed, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, Store, TcbInfo,
 };
 use crate::error::{AttestationError, Result};
 use crate::platform::Platform;
 use crate::types::{Claims, DcapVerificationStatus, PlatformType, TdxTcbStatus};
 
 use super::claims::extract_claims;
+use super::dcap::QuoteAuthData;
 use super::evidence::TdxEvidence;
 
 /// TDX Quote header (48 bytes).
@@ -496,7 +498,7 @@ impl TdxCollateralSet {
         store: &Store,
         now: i64,
     ) -> Result<(Self, Vec<CollateralUsed>)> {
-        let pck = PckChain::of(quote_bytes, quote)?;
+        let pck = PckChain::of(&auth_data(quote_bytes, quote)?)?;
         Self::gather_for(pck.extension.fmspc, pck.ca, store, now).await
     }
 
@@ -538,23 +540,6 @@ pub async fn check_selected_tdx_collateral(
             "expected the generation's four Intel objects".into(),
         ));
     }
-    // INVARIANT: each issuer chain is valid at `prepared_at` as well as at its object's issue date.
-    let crl_url = PckCrl::url(&ca);
-    let root_url = RootCrl::url(&());
-    for (url, _, chain) in &responses {
-        if *url == root_url {
-            continue;
-        }
-        let signer = if *url == crl_url {
-            ca.signer()
-        } else {
-            super::dcap::TCB_SIGNING
-        };
-        let chain = chain
-            .as_ref()
-            .ok_or_else(|| AttestationError::CertChainError("missing Intel issuer chain".into()))?;
-        super::dcap::verify_signing_cert_chain(chain.as_bytes(), prepared_at, signer)?;
-    }
     let context = crate::Context::held(responses).at(prepared_at)?;
     let (set, used) = TdxCollateralSet::gather_for(fmspc, ca, context.store(), prepared_at)
         .await
@@ -567,43 +552,46 @@ pub async fn check_selected_tdx_collateral(
                 e
             }
         })?;
+    // INVARIANT: an Intel object counts through its nextUpdate, as in Intel's QVL.
     for piece in used {
-        if !piece.current
-            || !piece.acceptable()
-            || piece.next_update.is_none_or(|end| prepared_at >= end)
-        {
+        if !piece.current || !piece.acceptable() || piece.next_update.is_none() {
             return Err(AttestationError::CertChainError(format!(
                 "{} is outside its validity or below the shipped version floor",
                 piece.name
             )));
         }
     }
-    set.check_site_signers(prepared_at)
+    // INVARIANT: each signer is valid at `prepared_at` as well as at its object's issue date.
+    set.check_site(prepared_at)
 }
 
 impl TdxCollateralSet {
-    fn check_site_signers(&self, now: i64) -> Result<()> {
+    /// The TCB Info in full, Intel's root and every signer valid at `now`,
+    /// and no signer revoked.
+    fn check_site(&self, now: i64) -> Result<()> {
+        super::dcap::TcbInfoJson::parse(&self.tcb_info.json)?;
         super::dcap::verify_cert_validity_period(
             super::dcap::INTEL_SGX_ROOT_CA,
             "Intel SGX Root CA",
             now,
         )?;
-        self.check_tcb_signers(now)?;
+        let root_crl = super::dcap::parse_crl(&self.root_crl.der)?;
+        self.check_tcb_signers(now, &root_crl)?;
         let pck_ca = self.pck_crl.ca.signer();
         super::dcap::verify_cert_validity_period(&self.pck_crl.signer, pck_ca, now)?;
-        refuse_revoked(&self.pck_crl.signer, pck_ca, &self.root_crl.der)
+        refuse_revoked(&self.pck_crl.signer, pck_ca, &root_crl)
     }
 
-    fn check_tcb_signers(&self, now: i64) -> Result<()> {
+    fn check_tcb_signers(&self, now: i64, root_crl: &CertificateRevocationList) -> Result<()> {
         for signer in [&self.tcb_info.signer, &self.qe_identity.signer] {
             super::dcap::verify_cert_validity_period(signer, super::dcap::TCB_SIGNING, now)?;
-            refuse_revoked(signer, "TCB Signing", &self.root_crl.der)?;
+            refuse_revoked(signer, "TCB Signing", root_crl)?;
         }
         Ok(())
     }
 }
 
-fn refuse_revoked(signer: &[u8], name: &str, root_crl: &[u8]) -> Result<()> {
+fn refuse_revoked(signer: &[u8], name: &str, root_crl: &CertificateRevocationList) -> Result<()> {
     if super::dcap::cert_revoked(signer, root_crl)? {
         return Err(AttestationError::CertChainError(format!(
             "Intel revoked the {name} certificate"
@@ -619,10 +607,13 @@ struct PckChain {
     ca: PckCa,
 }
 
+fn auth_data<'a>(quote_bytes: &'a [u8], quote: &TdxQuote) -> Result<QuoteAuthData<'a>> {
+    let body_end = super::dcap::compute_body_end(quote_bytes, quote.quote_version)?;
+    super::dcap::parse_auth_data(quote_bytes, body_end)
+}
+
 impl PckChain {
-    fn of(quote_bytes: &[u8], quote: &TdxQuote) -> Result<Self> {
-        let body_end = super::dcap::compute_body_end(quote_bytes, quote.quote_version)?;
-        let auth = super::dcap::parse_auth_data(quote_bytes, body_end)?;
+    fn of(auth: &QuoteAuthData) -> Result<Self> {
         let der = super::dcap::parse_pem_to_der(auth.pck_cert_chain_pem)?;
         Ok(Self {
             extension: super::dcap::PckExtension::of(&der)?,
@@ -807,24 +798,28 @@ pub(crate) fn check_collateral(
     collateral: &TdxCollateralSet,
     now: i64,
 ) -> Result<()> {
-    let pck = PckChain::of(quote_bytes, quote)?;
+    let auth = auth_data(quote_bytes, quote)?;
+    let pck = PckChain::of(&auth)?;
     if collateral.tcb_info.fmspc != pck.extension.fmspc || collateral.pck_crl.ca != pck.ca {
         return Err(AttestationError::CertChainError(
             "the collateral is not for this quote's platform".into(),
         ));
     }
-    collateral.check_tcb_signers(now)?;
+    let root_crl = super::dcap::parse_crl(&collateral.root_crl.der)?;
+    collateral.check_tcb_signers(now, &root_crl)?;
     // A CA name alone cannot bind a CRL to the issuing key in this quote's PCK chain.
-    if collateral.pck_crl.signer != pck.der[1] {
-        return Err(AttestationError::CertChainError(
-            "PCK CRL signer differs from quote's PCK issuer".into(),
-        ));
-    }
+    let pck_issuer = pck
+        .der
+        .get(1)
+        .filter(|issuer| **issuer == collateral.pck_crl.signer)
+        .ok_or_else(|| {
+            AttestationError::CertChainError(
+                "PCK CRL signer differs from quote's PCK issuer".into(),
+            )
+        })?;
     let pck_revoked = super::dcap::cert_revoked_from_der(&pck.der, &collateral.pck_crl.der)?
-        || super::dcap::intermediate_ca_revoked_from_der(&pck.der, &collateral.root_crl.der)?;
+        || super::dcap::cert_revoked(pck_issuer, &root_crl)?;
 
-    let body_end = super::dcap::compute_body_end(quote_bytes, quote.quote_version)?;
-    let auth = super::dcap::parse_auth_data(quote_bytes, body_end)?;
     let info = super::dcap::TcbInfoJson::parse(&collateral.tcb_info.json)?;
     info.check_module_identity(&quote.body)?;
     let launch = info.status(&quote.body.tee_tcb_svn, &pck.extension, now)?;
@@ -1034,6 +1029,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pck_chain_without_an_issuer_is_refused() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        // Renaming every PEM marker after the leaf's leaves the leaf alone.
+        let mut leaf_alone = bytes.to_vec();
+        let marker = b"CERTIFICATE-----";
+        let at: Vec<usize> = (0..bytes.len())
+            .filter(|&i| bytes[i..].starts_with(marker))
+            .collect();
+        assert_eq!(at.len(), 6);
+        for i in &at[2..] {
+            leaf_alone[i + 10] = b'X';
+        }
+        let params = TdxParams::default();
+        let mut result = quote_rules(&quote, &params);
+        let checked = check_collateral(&mut result, &leaf_alone, &quote, &params, &set, now);
+        assert!(matches!(
+            checked,
+            Err(AttestationError::CertChainError(why)) if why.contains("PCK CRL signer differs")
+        ));
+    }
+
+    #[tokio::test]
     async fn collateral_signed_by_a_revoked_tcb_signing_certificate_is_refused() {
         let quote_bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
         let quote = parse_tdx_quote(quote_bytes).unwrap();
@@ -1093,7 +1116,7 @@ mod tests {
 
         // A CRL listing the PCK leaf and its Platform CA, as the PCK CRL, then
         // as the Root CRL: crl_ok is false. An unaccepted TCB status fails.
-        let pck = PckChain::of(quote_bytes, &quote).unwrap();
+        let pck = PckChain::of(&auth_data(quote_bytes, &quote).unwrap()).unwrap();
         let serial = |der: &[u8]| {
             let (_, cert) = <x509_parser::prelude::X509Certificate as x509_parser::prelude::FromDer<_>>::from_der(der).unwrap();
             rcgen::RevokedCertParams {
@@ -1129,7 +1152,7 @@ mod tests {
         (set.root_crl.der, set.pck_crl.der) = (listing.der().to_vec(), fresh.pck_crl.der.clone());
         assert_eq!(result(&set, &params).crl_ok, Some(false));
         assert!(set
-            .check_site_signers(now)
+            .check_site(now)
             .unwrap_err()
             .to_string()
             .contains("revoked the Intel SGX PCK Platform CA"));
@@ -1141,8 +1164,8 @@ mod tests {
         set.root_crl.der = fresh.root_crl.der.clone();
         set.tcb_info.signer = cert.self_signed(&key).unwrap().der().to_vec();
         assert!(now < set.tcb_info.next_update);
-        assert!(set.check_site_signers(set.tcb_info.issue_date).is_ok());
-        let expired = set.check_site_signers(now).unwrap_err();
+        assert!(set.check_site(set.tcb_info.issue_date).is_ok());
+        let expired = set.check_site(now).unwrap_err();
         assert!(expired.to_string().contains("certificate has expired"));
         assert!(!expired.is_retryable());
         let status = result(&fresh, &params).tcb_status.unwrap().tcb_status;
@@ -1178,6 +1201,42 @@ mod tests {
             }
             assert!(check(pieces).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_site_counts_intel_objects_through_their_next_update() {
+        const FMSPC: Fmspc = [0x00, 0xa0, 0x6d, 0x08, 0x00, 0x00];
+        let check = |at| {
+            check_selected_tdx_collateral(FMSPC, PckCa::Platform, crate::testing::selected(), at)
+        };
+        let ctx = crate::testing::context(crate::testing::selected());
+        let now = crate::testing::NOW;
+        let (_, used) = TdxCollateralSet::gather_for(FMSPC, PckCa::Platform, ctx.store(), now)
+            .await
+            .unwrap();
+        let end = used.iter().filter_map(|piece| piece.next_update).min();
+        let end = end.unwrap();
+        assert!(check(end).await.is_ok());
+        assert!(check(end + 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_site_refuses_a_tcb_info_that_would_refuse_every_quote() {
+        let bytes = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let quote = parse_tdx_quote(bytes).unwrap();
+        let ctx = crate::testing::context(crate::testing::intel());
+        let now = crate::testing::NOW;
+        let (mut set, _) = TdxCollateralSet::gather(bytes, &quote, ctx.store(), now)
+            .await
+            .unwrap();
+        assert!(set.check_site(now).is_ok());
+        let mut info: serde_json::Value = serde_json::from_slice(&set.tcb_info.json).unwrap();
+        info["tcbInfo"]["tcbLevels"][1]["tcbStatus"] = "Unknown".into();
+        set.tcb_info.json = serde_json::to_vec(&info).unwrap();
+        assert!(matches!(
+            set.check_site(now),
+            Err(AttestationError::CertChainError(_))
+        ));
     }
 
     // Load real test fixtures at compile time

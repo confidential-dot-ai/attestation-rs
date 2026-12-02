@@ -2052,9 +2052,9 @@ async fn the_service_refuses_to_start_on_intel_objects_that_fail_their_checks() 
     let dir = tempfile::tempdir().unwrap();
     let mut corrupt = generation();
     corrupt["objects"][2]["body"] = BASE64.encode(b"not a CRL").into();
-    // The Platform PCK CRL's nextUpdate.
+    // A second past the Platform PCK CRL's nextUpdate.
     let mut late = generation();
-    late["prepared_at"] = "2026-11-13T22:31:40Z".into();
+    late["prepared_at"] = "2026-11-13T22:31:41Z".into();
     for refused in [corrupt, late] {
         let site = site_config(dir.path(), &refused, false);
         let service = start_service(&service_config(dir.path(), &site));
