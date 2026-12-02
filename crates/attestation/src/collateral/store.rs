@@ -193,6 +193,30 @@ fn piece<C: Collateral>(entry: &Entry, id: &C::Id) -> std::result::Result<C, Fai
 /// Vendor responses by URL: body and issuer chain.
 type Responses = HashMap<String, (Vec<u8>, Option<String>)>;
 
+/// The vendor responses a caller supplied, by URL.
+#[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+#[derive(Clone)]
+pub(crate) struct HeldBodies(Arc<Responses>);
+
+#[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+impl HeldBodies {
+    pub(crate) fn get(&self, url: &str) -> Option<&[u8]> {
+        self.0.get(url).map(|(body, _)| body.as_slice())
+    }
+
+    /// The bodies held under URLs that start with `prefix`.
+    pub(crate) fn under<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        let held = self
+            .0
+            .iter()
+            .filter(move |(url, _)| url.starts_with(prefix));
+        held.map(|(url, (body, _))| (url.as_str(), body.as_slice()))
+    }
+}
+
 /// Collateral for verifiers, from held copies, memory, disk and the vendors.
 pub struct Store {
     /// Vendor responses supplied by the caller, by URL.
@@ -264,11 +288,17 @@ impl Store {
 
     /// The held or attached body for `url`, if any.
     #[cfg(feature = "nvidia-gpu")]
-    pub(crate) fn held_body(&self, url: &str) -> Option<&[u8]> {
+    pub(crate) fn held_or_attached_body(&self, url: &str) -> Option<&[u8]> {
         self.held
             .get(url)
             .or_else(|| self.attached.get(url))
             .map(|(body, _)| body.as_slice())
+    }
+
+    /// The bodies the caller supplied, without attached or cached copies.
+    #[cfg(all(test, feature = "nvidia-gpu", target_os = "linux"))]
+    pub(crate) fn held_bodies(&self) -> HeldBodies {
+        HeldBodies(self.held.clone())
     }
 
     /// The responses a recording view used, in the order first used.

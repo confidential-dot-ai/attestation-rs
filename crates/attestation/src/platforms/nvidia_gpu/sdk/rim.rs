@@ -75,7 +75,7 @@ struct RimServiceAnswer {
 
 /// A RIM whose signature only its signer chain, which NVIDIA's RIM root
 /// issued, can check.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct NvidiaSignedRim {
     signer_chain_began: i64,
 }

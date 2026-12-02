@@ -106,7 +106,10 @@ pub async fn gather_bundle(
 /// could always relay another GPU's evidence under the same nonce).
 async fn nras_attest(store: &Store, request: &NrasRequest, now: i64) -> Result<serde_json::Value> {
     let key = nras_answer_url(request);
-    let body = match store.held_body(&key).filter(|b| !expired(b, now)) {
+    let body = match store
+        .held_or_attached_body(&key)
+        .filter(|b| !expired(b, now))
+    {
         Some(body) => body.to_vec(),
         None => ask_nras(store, request).await?,
     };
