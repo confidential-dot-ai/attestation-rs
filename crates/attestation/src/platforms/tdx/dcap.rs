@@ -679,10 +679,18 @@ impl TdxModuleIdentity {
 }
 
 impl TcbInfoJson {
+    /// TDX TCB Info version 3 of TCB type 0, each level graded as Intel grades it.
     pub(super) fn parse(raw: &[u8]) -> Result<Self> {
-        serde_json::from_slice::<TcbInfoWrapper>(raw)
+        let info = serde_json::from_slice::<TcbInfoWrapper>(raw)
             .map(|w| w.tcb_info)
-            .map_err(|e| AttestationError::CertChainError(format!("TCB Info JSON parse: {e}")))
+            .map_err(|e| AttestationError::CertChainError(format!("TCB Info JSON parse: {e}")))?;
+        if info.version != 3 || info.tcb_type != 0 {
+            return Err(AttestationError::CertChainError(format!(
+                "TCB Info version {} of tcbType {} is not version 3 of tcbType 0",
+                info.version, info.tcb_type
+            )));
+        }
+        Ok(info)
     }
 
     fn module_identity(&self, version: u8) -> Result<Option<&TdxModuleIdentity>> {
@@ -724,9 +732,17 @@ impl TcbInfoJson {
 #[serde(rename_all = "camelCase")]
 struct TcbLevelJson {
     tcb: TcbComponentsJson,
-    tcb_status: String,
+    #[serde(deserialize_with = "intel_tcb_status")]
+    tcb_status: TdxTcbStatus,
     #[serde(rename = "advisoryIDs", default)]
     advisory_ids: Vec<String>,
+}
+
+fn intel_tcb_status<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<TdxTcbStatus, D::Error> {
+    let status = <String as serde::Deserialize>::deserialize(deserializer)?;
+    parse_tcb_status(&status).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -888,16 +904,13 @@ impl TcbInfoJson {
         }
 
         let fmspc = hex::encode(pck.fmspc);
-        if self.version != 3
-            || self.tcb_type != 0
-            || !self.pce_id.eq_ignore_ascii_case(&hex::encode(pck.pce_id))
-        {
+        if !self.pce_id.eq_ignore_ascii_case(&hex::encode(pck.pce_id)) {
             return Err(AttestationError::CertChainError(
-                "TCB Info format or PCE ID does not match the quote".into(),
+                "TCB Info PCE ID does not match the quote".into(),
             ));
         }
 
-        let (platform_status, mut advisory_ids) = self.platform_grade(tee_tcb_svn, pck)?;
+        let (platform_status, mut advisory_ids) = self.platform_grade(tee_tcb_svn, pck);
         let module_tcb_status = match self.module_identity(tee_tcb_svn[1])? {
             Some(identity) => {
                 let (status, module_advisory_ids) = identity.status(tee_tcb_svn[0])?;
@@ -925,20 +938,17 @@ impl TcbInfoJson {
         &self,
         tee_tcb_svn: &[u8; 16],
         pck: &PckExtension,
-    ) -> Result<(TdxTcbStatus, Vec<String>)> {
+    ) -> (TdxTcbStatus, Vec<String>) {
         let level = self.tcb_levels.iter().find(|level| {
             level
                 .tcb
                 .matches_platform(&pck.sgx_tcb_svns, pck.pce_svn, tee_tcb_svn)
         });
         match level {
-            Some(level) => Ok((
-                parse_tcb_status(&level.tcb_status)?,
-                level.advisory_ids.clone(),
-            )),
+            Some(level) => (level.tcb_status, level.advisory_ids.clone()),
             None => {
                 log::warn!("TDX TCB is below every level in the TCB Info");
-                Ok((TdxTcbStatus::NoMatchingLevel, Vec::new()))
+                (TdxTcbStatus::NoMatchingLevel, Vec::new())
             }
         }
     }
@@ -1024,15 +1034,24 @@ struct EnclaveIdentityFields {
 #[serde(rename_all = "camelCase")]
 struct QeIdentityTcbLevel {
     tcb: QeIdentityTcb,
-    tcb_status: String,
+    #[serde(deserialize_with = "intel_tcb_status")]
+    tcb_status: TdxTcbStatus,
     #[serde(rename = "advisoryIDs", default)]
     advisory_ids: Vec<String>,
 }
 
-/// The status and advisory IDs of the first level whose ISVSVN `svn` meets.
+/// The status and advisory IDs of the first level whose ISVSVN `svn` meets,
+/// which must carry one of the grades Intel gives a QE or TDX module identity.
 fn grade(levels: &[QeIdentityTcbLevel], svn: u16) -> Result<(TdxTcbStatus, &[String])> {
     match levels.iter().find(|level| svn >= level.tcb.isvsvn) {
-        Some(level) => Ok((parse_tcb_status(&level.tcb_status)?, &level.advisory_ids)),
+        Some(level) => match level.tcb_status {
+            TdxTcbStatus::UpToDate | TdxTcbStatus::OutOfDate | TdxTcbStatus::Revoked => {
+                Ok((level.tcb_status, &level.advisory_ids))
+            }
+            other => Err(AttestationError::CertChainError(format!(
+                "identity level graded {other}, not UpToDate, OutOfDate or Revoked"
+            ))),
+        },
         None => Ok((TdxTcbStatus::NoMatchingLevel, &[])),
     }
 }
@@ -1053,7 +1072,7 @@ const QE_ISVSVN_OFFSET: usize = 258;
 /// Intel's published QE Identity, signature-checked and decoded.
 #[derive(Debug, Clone)]
 pub struct QeIdentity {
-    mrsigner: Vec<u8>,
+    mrsigner: [u8; 32],
     isvprodid: u16,
     miscselect: [u8; 4],
     miscselect_mask: [u8; 4],
@@ -1115,9 +1134,7 @@ pub fn parse_qe_identity(qe_identity_json: &[u8]) -> Result<QeIdentity> {
             })
     }
     Ok(QeIdentity {
-        mrsigner: hex::decode(&identity.mrsigner).map_err(|e| {
-            AttestationError::CertChainError(format!("QE Identity MRSIGNER hex decode: {e}"))
-        })?,
+        mrsigner: bytes(&identity.mrsigner, "MRSIGNER")?,
         isvprodid: identity.isvprodid,
         miscselect: bytes(&identity.miscselect, "MISCSELECT")?,
         miscselect_mask: bytes(&identity.miscselect_mask, "MISCSELECT_MASK")?,
@@ -1250,26 +1267,13 @@ pub fn intermediate_ca_revoked_from_der(
     der_certs: &[Vec<u8>],
     root_ca_crl_der: &[u8],
 ) -> Result<bool> {
-    if der_certs.len() < 2 {
-        return Err(AttestationError::CertChainError(
+    let intermediate = der_certs.get(1).ok_or_else(|| {
+        AttestationError::CertChainError(
             "need at least 2 certs to check intermediate CA revocation".into(),
-        ));
-    }
-
-    // The intermediate CA is the 2nd cert in the chain
-    let (_, intermediate_cert) = X509Certificate::from_der(&der_certs[1])
-        .map_err(|e| AttestationError::CertChainError(format!("Intermediate CA parse: {e}")))?;
-    let intermediate_serial = intermediate_cert.raw_serial();
-
-    // Parse the Root CA CRL (handle both PEM and DER formats)
-    let root_crl_der_bytes = normalize_crl_to_der(root_ca_crl_der)?;
-    let (_, crl) = CertificateRevocationList::from_der(&root_crl_der_bytes)
-        .map_err(|e| AttestationError::CertChainError(format!("Root CA CRL parse: {e}")))?;
-
-    let revoked = crl
-        .iter_revoked_certificates()
-        .any(|revoked| revoked.raw_serial() == intermediate_serial);
-    Ok(revoked)
+        )
+    })?;
+    let crl = normalize_crl_to_der(root_ca_crl_der)?;
+    cert_revoked(intermediate, &parse_crl(&crl)?)
 }
 
 /// True when the PCK leaf certificate is listed in the PCK CRL.
@@ -1277,23 +1281,24 @@ pub fn cert_revoked_from_der(der_certs: &[Vec<u8>], crl_der: &[u8]) -> Result<bo
     let cert = der_certs
         .first()
         .ok_or_else(|| AttestationError::CertChainError("no certificates found".into()))?;
-    cert_revoked(cert, crl_der)
+    let crl = normalize_crl_to_der(crl_der)?;
+    cert_revoked(cert, &parse_crl(&crl)?)
 }
 
-pub(super) fn cert_revoked(cert: &[u8], crl_der: &[u8]) -> Result<bool> {
-    let (_, leaf_cert) = X509Certificate::from_der(cert)
+/// A DER CRL, parsed for any number of [`cert_revoked`] lookups.
+pub(super) fn parse_crl(der: &[u8]) -> Result<CertificateRevocationList<'_>> {
+    CertificateRevocationList::from_der(der)
+        .map(|(_, crl)| crl)
+        .map_err(|e| AttestationError::CertChainError(format!("CRL DER parse: {e}")))
+}
+
+pub(super) fn cert_revoked(cert: &[u8], crl: &CertificateRevocationList) -> Result<bool> {
+    let (_, cert) = X509Certificate::from_der(cert)
         .map_err(|e| AttestationError::CertChainError(format!("certificate parse: {e}")))?;
-    let leaf_serial = leaf_cert.raw_serial();
-
-    // Parse the CRL (handle both PEM and DER formats)
-    let crl_der_bytes = normalize_crl_to_der(crl_der)?;
-    let (_, crl) = CertificateRevocationList::from_der(&crl_der_bytes)
-        .map_err(|e| AttestationError::CertChainError(format!("CRL DER parse: {e}")))?;
-
-    let revoked = crl
+    let serial = cert.raw_serial();
+    Ok(crl
         .iter_revoked_certificates()
-        .any(|revoked| revoked.raw_serial() == leaf_serial);
-    Ok(revoked)
+        .any(|revoked| revoked.raw_serial() == serial))
 }
 
 /// ecdsa-with-SHA256, the only algorithm Intel signs SGX/TDX CRLs with.
@@ -1687,8 +1692,147 @@ mod tests {
             parse_auth_data(QUOTE, compute_body_end(QUOTE, quote.quote_version).unwrap()).unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(IDENTITY).unwrap();
         json["enclaveIdentity"]["tcbLevels"] = levels;
-        let identity = parse_qe_identity(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let identity = parse_qe_identity(&serde_json::to_vec(&json).unwrap())?;
         grade_qe_report(auth.qe_report_body, &identity).map(|(status, _)| status)
+    }
+
+    const TCB_INFO_00A06D080000: &[u8] =
+        include_bytes!("../../../test_data/collateral/2026-10-14/tcb_info_00a06d080000.json");
+
+    /// Intel's TCB Info for the 00a06d080000 quote, changed by `edit` (unsigned).
+    fn tcb_info_with(edit: impl Fn(&mut serde_json::Value)) -> Result<TcbInfoJson> {
+        let mut json: serde_json::Value = serde_json::from_slice(TCB_INFO_00A06D080000).unwrap();
+        edit(&mut json["tcbInfo"]);
+        TcbInfoJson::parse(&serde_json::to_vec(&json).unwrap())
+    }
+
+    /// The 00a06d080000 quote's TDX module graded by Intel's TCB Info with the
+    /// module's identity levels replaced (unsigned).
+    fn module_status_with_levels(levels: serde_json::Value) -> Result<TdxTcbStatus> {
+        let quote = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let svn = super::super::verify::parse_tdx_quote(quote)
+            .unwrap()
+            .body
+            .tee_tcb_svn;
+        let info =
+            tcb_info_with(|info| info["tdxModuleIdentities"][0]["tcbLevels"] = levels.clone())?;
+        let module = info.module_identity(svn[1])?.unwrap();
+        module.status(svn[0]).map(|(status, _)| status)
+    }
+
+    #[test]
+    fn only_the_matched_qe_or_module_level_must_carry_an_identity_grade() {
+        let level = |isvsvn: u16, status: &str| serde_json::json!({ "tcb": { "isvsvn": isvsvn }, "tcbStatus": status });
+        // Level 999 is above the quote's QE and module; level 0 matches both.
+        let unmatched =
+            |status: &str| serde_json::json!([level(999, status), level(0, "UpToDate")]);
+        let matched = |status: &str| serde_json::json!([level(0, status)]);
+        for status in [
+            TdxTcbStatus::UpToDate,
+            TdxTcbStatus::OutOfDate,
+            TdxTcbStatus::Revoked,
+        ] {
+            let name = status.to_string();
+            assert_eq!(qe_status_with_levels(matched(&name)).unwrap(), status);
+            assert_eq!(module_status_with_levels(matched(&name)).unwrap(), status);
+        }
+        for name in [
+            "SWHardeningNeeded",
+            "ConfigurationNeeded",
+            "ConfigurationAndSWHardeningNeeded",
+            "OutOfDateConfigurationNeeded",
+        ] {
+            assert_eq!(
+                qe_status_with_levels(unmatched(name)).unwrap(),
+                TdxTcbStatus::UpToDate,
+                "{name}"
+            );
+            assert_eq!(
+                module_status_with_levels(unmatched(name)).unwrap(),
+                TdxTcbStatus::UpToDate,
+                "{name}"
+            );
+            let qe = qe_status_with_levels(matched(name));
+            assert!(
+                matches!(qe, Err(AttestationError::CertChainError(_))),
+                "{name}"
+            );
+            let module = module_status_with_levels(matched(name));
+            assert!(
+                matches!(module, Err(AttestationError::CertChainError(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_levels_keep_every_grade_intel_gives_them() {
+        use TdxTcbStatus::*;
+        let quote = include_bytes!("../../../test_data/tdx_quote_00a06d080000.dat");
+        let parsed = super::super::verify::parse_tdx_quote(quote).unwrap();
+        let body_end = compute_body_end(quote, parsed.quote_version).unwrap();
+        let chain = parse_auth_data(quote, body_end).unwrap().pck_cert_chain_pem;
+        let pck = PckExtension::of(&parse_pem_to_der(chain).unwrap()).unwrap();
+        for (name, status) in [
+            ("SWHardeningNeeded", SWHardeningNeeded),
+            ("ConfigurationNeeded", ConfigurationNeeded),
+            (
+                "ConfigurationAndSWHardeningNeeded",
+                ConfigurationAndSWHardeningNeeded,
+            ),
+            ("OutOfDateConfigurationNeeded", OutOfDateConfigurationNeeded),
+        ] {
+            let info = tcb_info_with(|info| {
+                for level in info["tcbLevels"].as_array_mut().unwrap() {
+                    level["tcbStatus"] = name.into();
+                }
+            });
+            let tee_tcb_svn = &parsed.body.tee_tcb_svn;
+            let graded = info.unwrap().platform_grade(tee_tcb_svn, &pck);
+            assert_eq!(graded.0, status);
+        }
+    }
+
+    #[test]
+    fn tcb_info_is_refused_unless_every_part_reads_as_intel_publishes_it() {
+        assert!(tcb_info_with(|_| {}).is_ok());
+        let edits: [fn(&mut serde_json::Value); 6] = [
+            |info| info["version"] = 2.into(),
+            |info| info["tcbType"] = 1.into(),
+            |info| info["tcbLevels"][1]["tcbStatus"] = "NoMatchingLevel".into(),
+            |info| info["tcbLevels"][1]["tcbStatus"] = "Unknown".into(),
+            |info| info["tdxModuleIdentities"][1]["tcbLevels"][0]["tcbStatus"] = "Unknown".into(),
+            |info| drop(info.as_object_mut().unwrap().remove("tdxModule")),
+        ];
+        for (case, edit) in edits.into_iter().enumerate() {
+            let refused = tcb_info_with(edit);
+            assert!(
+                matches!(refused, Err(AttestationError::CertChainError(_))),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_qe_identity_mrsigner_is_32_bytes() {
+        let identity: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../test_data/collateral/2026-10-14/td_qe_identity.json"
+        ))
+        .unwrap();
+        let mrsigner = identity["enclaveIdentity"]["mrsigner"].as_str().unwrap();
+        assert_eq!(mrsigner.len(), 64);
+        for (case, other) in [&mrsigner[2..], &format!("{mrsigner}00")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut json = identity.clone();
+            json["enclaveIdentity"]["mrsigner"] = other.into();
+            let refused = parse_qe_identity(&serde_json::to_vec(&json).unwrap());
+            assert!(
+                matches!(refused, Err(AttestationError::CertChainError(_))),
+                "case {case}"
+            );
+        }
     }
 
     #[test]
