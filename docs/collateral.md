@@ -214,9 +214,10 @@ NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
 certificates that sign NVIDIA's statuses against the guest's clock, not the
 preparation time: once they expire, a few months after NVIDIA issues them,
 GPU evidence no longer verifies against the generation. A service so
-configured refuses to start in a build without `nvidia-gpu-attest` or with a
-libcurl proxy variable set. `/verify` answers 422 to evidence other than
-bare-metal TDX, and to GPU evidence or a GPU policy without local GPU
+configured refuses to start in a build without `nvidia-gpu-attest`, with a
+libcurl proxy variable set, or if NVIDIA's SDK fails to initialize.
+`/verify` answers 422 to evidence other than bare-metal TDX, and to GPU
+evidence or a GPU policy without local GPU
 verification. It answers 400 to `issue_token: true` and to any `collateral`
 field. `/health` reports `"mode": "site"` and, in `generation`, the
 lowercase hex SHA-256 of the generation file's bytes.

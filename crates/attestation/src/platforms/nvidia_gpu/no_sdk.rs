@@ -9,6 +9,10 @@ pub(crate) fn check_ready(_store: &Store) -> Result<()> {
     Err(not_enabled())
 }
 
+pub fn init_sdk() -> Result<()> {
+    Err(not_enabled())
+}
+
 pub(crate) async fn verify(
     _bundle: &NvidiaGpuEvidenceBundle,
     _params: &NvidiaGpuParams,

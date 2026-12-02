@@ -83,10 +83,13 @@ impl Site {
     /// Load the generation file named in `config`, refusing a missing or
     /// invalid one, one whose Intel objects, or with local GPU verification
     /// NVIDIA objects, fail their own checks at its preparation time, or
-    /// local GPU verification this build cannot do.
+    /// local GPU verification this build cannot do or whose SDK fails to
+    /// initialize.
     pub async fn load(config: &SiteConfig) -> anyhow::Result<Self> {
         if config.local_gpu_verification {
             attestation::Context::held([]).with_local_gpu_verification()?;
+            attestation::platforms::nvidia_gpu::init_sdk()
+                .context("initializing NVIDIA's attestation SDK")?;
         }
         let path = &config.generation;
         let bytes = read_generation(path)
