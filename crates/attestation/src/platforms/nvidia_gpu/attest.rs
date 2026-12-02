@@ -10,9 +10,9 @@
 //! See `README.md` for the C++ SDK build prereq this feature pulls in.
 
 use std::fmt::Display;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 
-use nv_attestation_sdk::{GpuEvidenceSource, Nonce, NvatSdk, SdkOptions, SwitchEvidenceSource};
+use nv_attestation_sdk::{GpuEvidenceSource, Nonce, SwitchEvidenceSource};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -34,27 +34,15 @@ impl<T, E: Display> GpuCollectionCtx<T> for std::result::Result<T, E> {
     }
 }
 
-/// Tracks whether the NVAT SDK has been successfully initialized. The SDK must
-/// be initialized exactly once and its handle kept alive for the lifetime of
-/// all subsequent calls, so we leak the handle and latch this flag to `true` on
-/// success. Crucially we only cache *success*: a transient init failure (driver
-/// not ready, NSCQ race) leaves the flag `false` so a later call can retry,
-/// rather than poisoning the whole process.
-static SDK_INITIALIZED: Mutex<bool> = Mutex::new(false);
+/// The outcome of the process's one NVAT SDK initialization, failure
+/// included: the SDK is initialized at most once and never after a failure.
+static SDK_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
 pub(crate) fn ensure_sdk_init() -> Result<()> {
-    let mut initialized = SDK_INITIALIZED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *initialized {
-        return Ok(());
-    }
-    let opts = SdkOptions::new().gpu_ctx("NVAT SDK init: SdkOptions::new")?;
-    let sdk = NvatSdk::init(opts).gpu_ctx("NVAT SDK init: NvatSdk::init")?;
-    // SDK handle must outlive every call — leak it on purpose.
-    std::mem::forget(sdk);
-    *initialized = true;
-    Ok(())
+    SDK_INIT
+        .get_or_init(super::sdk::ffi::init)
+        .clone()
+        .map_err(|e| AttestationError::Other(anyhow::anyhow!(e)))
 }
 
 /// Wire shape of one entry as the NVIDIA SDK serializes it via `to_json()`.

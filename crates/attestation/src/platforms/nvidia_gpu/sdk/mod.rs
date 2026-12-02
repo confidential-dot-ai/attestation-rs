@@ -5,7 +5,7 @@
 mod b200;
 mod device_chain;
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
-mod ffi;
+pub(crate) mod ffi;
 pub(crate) mod findings;
 #[cfg(target_os = "linux")]
 pub(crate) mod listener;
@@ -96,18 +96,23 @@ pub(crate) mod local {
                 "local GPU verification needs a context that fetches nothing from vendors".into(),
             ));
         }
-        refuse_proxy_variables(|name| std::env::var_os(name).is_some())
+        refuse_proxy_variables(is_set)
+    }
+
+    fn is_set(variable: &str) -> bool {
+        std::env::var_os(variable).is_some()
     }
 
     /// Verify GPU evidence in this process with NVIDIA's SDK, which gets RIMs
     /// and certificate status only from a loopback listener answering from
-    /// what the caller supplied.
+    /// what the caller supplied. Refused while a proxy variable is set.
     pub(crate) async fn verify(
         bundle: &NvidiaGpuEvidenceBundle,
         params: &NvidiaGpuParams,
         store: &Store,
         now: i64,
     ) -> Result<(NvidiaGpuResult, Vec<CollateralUsed>)> {
+        refuse_proxy_variables(is_set)?;
         let nonce = gpu_nonce(user_nonce(params)?, &bundle.binding);
         let input = SdkInput::new(bundle, nonce, now)?;
         let (findings, record) = answer_during(store, now, move |listener_url| {
@@ -134,8 +139,9 @@ pub(crate) mod local {
 
     /// One entry per object the listener served, each recorded in `store`
     /// as a fetched piece would be: a status until its validity end, a RIM
-    /// until the first RIM signer in `findings` expires.
-    fn collateral_used(
+    /// from when its signer chain began until the first RIM signer in
+    /// `findings` expires.
+    pub(super) fn collateral_used(
         store: &Store,
         record: Record,
         findings: &[Value],
@@ -146,9 +152,9 @@ pub(crate) mod local {
             .served
             .into_iter()
             .map(|served| {
-                let end = match served.claims {
-                    Claims::Rim(_) => rims_end,
-                    Claims::Status(status) => Some(status.validity_end()),
+                let (began, end) = match served.claims {
+                    Claims::Rim(rim) => (rim.signer_chain_began() <= now, rims_end),
+                    Claims::Status(status) => (true, Some(status.validity_end())),
                 };
                 store.record(served.url.clone(), served.body.to_vec(), None);
                 CollateralUsed {
@@ -156,7 +162,7 @@ pub(crate) mod local {
                     from: Source::Held,
                     version: None,
                     next_update: end,
-                    current: end.is_some_and(|end| now <= end),
+                    current: began && end.is_some_and(|end| now <= end),
                     stale: false,
                     floor: None,
                 }
