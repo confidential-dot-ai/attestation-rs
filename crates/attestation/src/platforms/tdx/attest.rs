@@ -293,7 +293,7 @@ fn build_qgs_get_quote_request(tdreport: &[u8; 1024]) -> Result<Vec<u8>> {
 fn vsock_send_receive(request: &[u8]) -> Result<Vec<u8>> {
     // SAFETY: Creating a vsock socket — standard socket syscall, no
     // memory-safety concerns beyond the returned fd.
-    let raw_fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+    let raw_fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if raw_fd < 0 {
         return Err(AttestationError::HardwareAccessFailed(format!(
             "vsock socket creation failed: {}",
