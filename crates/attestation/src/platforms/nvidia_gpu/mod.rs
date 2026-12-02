@@ -62,6 +62,8 @@ use sha2::{Digest, Sha256};
 
 pub mod provider;
 pub(crate) mod rules;
+#[cfg(test)]
+pub(crate) mod sdk;
 pub mod verify;
 
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
