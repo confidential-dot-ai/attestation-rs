@@ -59,9 +59,9 @@ pub(crate) fn gpu_result(
         .as_ref()
         .map(|allowed| archs_match(&claims, allowed));
     NvidiaGpuResult {
+        device_count_match: device_count_match && distinct_devices(&claims.devices),
         claims,
         archs_allowed,
-        device_count_match,
         device_policy_met,
     }
 }
@@ -71,6 +71,20 @@ fn archs_match(claims: &NvidiaGpuClaims, allowed: &[NvidiaGpuArch]) -> bool {
         .devices
         .iter()
         .all(|d| d.arch.is_some_and(|arch| allowed.contains(&arch)))
+}
+
+/// Every device claim names a device identity (UEID), and none twice, so one
+/// device's evidence named twice in a bundle does not count as two devices.
+fn distinct_devices(devices: &[NvidiaGpuDeviceClaims]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let distinct = devices.iter().all(|device| {
+        let ueid = device.ueid.as_deref();
+        ueid.is_some_and(|ueid| seen.insert(ueid))
+    });
+    if !distinct {
+        log::warn!("NVIDIA GPU attestation: a device identity is missing or appears twice");
+    }
+    distinct
 }
 
 pub(crate) const MAX_GPU_DEVICES: usize = 32;
@@ -240,6 +254,23 @@ pub(crate) fn arch_from_hwmodel(s: &str) -> Option<NvidiaGpuArch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_device_names_its_identity_once() {
+        let device = |ueid: Option<&str>| NvidiaGpuDeviceClaims {
+            ueid: ueid.map(String::from),
+            ..Default::default()
+        };
+        assert!(distinct_devices(&[device(Some("1")), device(Some("2"))]));
+        assert!(!distinct_devices(&[device(Some("1")), device(Some("1"))]));
+        assert!(!distinct_devices(&[
+            device(Some("1")),
+            device(None),
+            device(Some("2"))
+        ]));
+        assert!(!distinct_devices(&[device(None), device(None)]));
+        assert!(!distinct_devices(&[device(None)]));
+    }
 
     #[test]
     fn architecture_policy_uses_signed_device_claims() {
