@@ -8,9 +8,7 @@ use x509_ocsp::{BasicOcspResponse, CertId, CertStatus, OcspRequest, OcspResponse
 
 use crate::collateral::refused;
 use crate::error::Result;
-
-/// The status responder NVIDIA's SDK asks by default.
-const NVIDIA_STATUS_RESPONDER: &str = "https://ocsp.ndis.nvidia.com";
+use crate::platforms::nvidia_gpu::site::STATUS_URL_PREFIX;
 
 const BASIC_RESPONSE: der::oid::ObjectIdentifier =
     der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
@@ -42,7 +40,7 @@ impl CertIdDigest {
 
     /// Where a site stores NVIDIA's status for this certificate.
     pub(crate) fn status_url(&self) -> String {
-        format!("{NVIDIA_STATUS_RESPONDER}#cert-id={}", hex::encode(self.0))
+        format!("{STATUS_URL_PREFIX}{}", hex::encode(self.0))
     }
 }
 

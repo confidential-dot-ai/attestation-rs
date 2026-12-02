@@ -14,7 +14,13 @@ pub(crate) mod status;
 use serde_json::{json, Value};
 
 use crate::error::{AttestationError, Result};
+use crate::platforms::nvidia_gpu::site::{NVIDIA_RIM_SERVICE, RIM_PATH};
 use crate::types::{NvidiaGpuArch, NvidiaGpuEvidenceBundle};
+
+/// Where a site stores the RIM NVIDIA publishes as `id`.
+pub(crate) fn rim_url(id: &str) -> String {
+    format!("{NVIDIA_RIM_SERVICE}{RIM_PATH}{id}")
+}
 
 /// libcurl's proxy variables for an `http://` address (it reads only the
 /// lower-case `http_proxy`), any of which would send the SDK's requests

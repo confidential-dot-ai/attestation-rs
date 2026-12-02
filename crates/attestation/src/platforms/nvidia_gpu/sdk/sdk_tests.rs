@@ -3,11 +3,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "tdx")]
+use base64::Engine;
+
 use super::b200::{
     bundle, cert_ids, params_with, read, selection, status_url, CAPTURED, DAY,
     DEVICE_CHAIN_STATUS_TIME, RIMS,
 };
-use super::listener::rim_url;
+use super::rim_url;
 use crate::collateral::{CollateralUsed, Store, VersionFloors};
 use crate::context::{Context, HeldResponse};
 use crate::error::{AttestationError, Result};
@@ -166,4 +169,93 @@ fn local_verification_is_chosen_only_on_a_context_that_fetches_nothing() {
         Context::new().with_local_gpu_verification(),
         Err(AttestationError::InvalidParams(_))
     ));
+}
+
+/// 2026-12-01T10:00:00Z: after Intel issued the B200 host's collateral and
+/// before every NVIDIA status's nextUpdate.
+#[cfg(feature = "tdx")]
+const PREPARED_AT: i64 = 1_796_119_200;
+
+/// The B200 guest's TDX evidence with its GPU bundle, both under one nonce.
+#[cfg(feature = "tdx")]
+fn site_evidence() -> Vec<u8> {
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&read("tdx-evidence.json")).unwrap();
+    envelope["nvidia_gpu"] = serde_json::from_slice(&read("bundle.json")).unwrap();
+    serde_json::to_vec(&envelope).unwrap()
+}
+
+/// The four Intel objects for the B200 host, fetched on 1 December 2026, and
+/// the NVIDIA objects: what a site's generation would hold for this worker.
+#[cfg(feature = "tdx")]
+fn site_generation() -> Vec<HeldResponse> {
+    let intel: Vec<serde_json::Value> =
+        serde_json::from_slice(&read("site-intel-collateral.json")).unwrap();
+    let intel = intel.into_iter().map(|object| {
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(object["body"].as_str().unwrap())
+            .unwrap();
+        let chain = object["issuer_chain"].as_str().map(String::from);
+        (object["url"].as_str().unwrap().to_string(), body, chain)
+    });
+    intel.chain(selection()).collect()
+}
+
+#[cfg(feature = "tdx")]
+fn site_policies() -> crate::Policies {
+    let gpu = crate::NvidiaGpuParams {
+        required: true,
+        ..super::b200::params()
+    };
+    crate::Policies {
+        tdx: Some(crate::TdxParams {
+            report_data: gpu.user_nonce.clone(),
+            ..Default::default()
+        }),
+        gpu: Some(gpu),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "tdx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tdx_worker_and_its_gpu_verify_from_the_generation_alone() {
+    require_capture_clock();
+    let verified = crate::verify_with_site_selection(
+        &site_evidence(),
+        &site_policies(),
+        site_generation(),
+        PREPARED_AT,
+    )
+    .await
+    .unwrap();
+    assert!(verified.passed(), "{verified:?}");
+    assert!(verified.gpu.as_ref().is_some_and(NvidiaGpuResult::passed));
+    assert_eq!(verified.collateral.len(), 4 + RIMS.len() + cert_ids().len());
+
+    let missing_status = &cert_ids()[0];
+    let without_status: Vec<_> = site_generation()
+        .into_iter()
+        .filter(|(url, ..)| *url != status_url(missing_status))
+        .collect();
+    let err = crate::verify_with_site_selection(
+        &site_evidence(),
+        &site_policies(),
+        without_status,
+        PREPARED_AT,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains(missing_status.as_str()));
+
+    let too_late = DEVICE_CHAIN_STATUS_TIME + DAY + 1;
+    let err = crate::verify_with_site_selection(
+        &site_evidence(),
+        &site_policies(),
+        site_generation(),
+        too_late,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("past its nextUpdate"));
 }

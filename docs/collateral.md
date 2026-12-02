@@ -54,6 +54,23 @@ caller-supplied responses; see [WASM](../crates/attestation-wasm/README.md).
 `Context::at(unix_seconds)?` fixes evaluation time for reproducible checks.
 It is not a substitute for a trusted current clock in a live verifier.
 
+At a site, `verify_with_site_selection` verifies bare-metal TDX evidence,
+and the NVIDIA GPU evidence it carries, against the site's generation: the
+vendor objects prepared for it, judged at the time they were prepared.
+Supply bare evidence, the preparation time and the objects: the FMSPC's TCB
+Info, TD QE Identity, the quote issuer's PCK CRL and the Intel Root CA CRL,
+plus, for GPU evidence, NVIDIA's RIMs at
+`https://rim.attestation.nvidia.com/v1/rim/<id>` and its certificate status
+at `https://ocsp.ndis.nvidia.com#cert-id=<hex>`, where `<hex>` is the
+lowercase SHA-256 of the DER `CertID` the status answers for. GPU evidence
+is verified locally with NVIDIA's SDK, so it needs a build with
+`nvidia-gpu-attest`; the SDK checks NVIDIA's status signers against the
+system clock. Every Intel object must be current and strictly before its
+`nextUpdate`; every NVIDIA status between its `thisUpdate` and `nextUpdate`
+and within its responder certificate's validity; and every RIM's signers
+unexpired. A passing verdict requires the caller's pins and UpToDate
+platform, QE, module and, for a TDX 1.5 quote, current-platform grades.
+
 ## Freshness and version floors
 
 Each result lists used collateral with `name`, `from`, `version`,

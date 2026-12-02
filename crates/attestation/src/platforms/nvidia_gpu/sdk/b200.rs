@@ -75,7 +75,7 @@ pub(super) fn status_url(cert_id: &str) -> String {
 pub(super) fn selection() -> Vec<crate::context::HeldResponse> {
     let rims = RIMS.iter().map(|id| {
         let body = read(&format!("rims/{id}.json"));
-        (super::listener::rim_url(id), body, None)
+        (super::rim_url(id), body, None)
     });
     let statuses = cert_ids().into_iter().map(|id| {
         let body = read(&format!("ocsp-responses/{id}.der"));

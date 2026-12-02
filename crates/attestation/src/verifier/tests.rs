@@ -1,5 +1,6 @@
 //! The verifier's unit tests, against a TDX quote with held collateral.
 
+use crate::testing::selected;
 use crate::*;
 use base64::Engine;
 use std::sync::Arc;
@@ -27,6 +28,127 @@ fn tdx_policies(params: TdxParams) -> Policies {
 
 fn verifier() -> Verifier {
     Verifier::new(crate::testing::context(crate::testing::intel()))
+}
+
+#[tokio::test]
+async fn site_mode_checks_the_signed_quote_and_the_four_intel_objects_at_the_preparation_time() {
+    let now = crate::testing::NOW;
+    let policy = tdx_policies(TdxParams::default());
+    let proof = tdx_envelope();
+    let result = verify_with_site_selection(&proof, &policy, selected(), now)
+        .await
+        .unwrap();
+    #[allow(irrefutable_let_patterns)] // This build can enable only TDX.
+    let PlatformResult::Tdx(tdx) = &result.platform
+    else {
+        panic!("wrong platform")
+    };
+    let grade = tdx.tcb_status.as_ref().unwrap();
+    assert_eq!(grade.module_tcb_status, Some(TdxTcbStatus::UpToDate));
+    assert_eq!(grade.qe_tcb_status, Some(TdxTcbStatus::UpToDate));
+    assert_eq!(grade.tcb_status, TdxTcbStatus::UpToDate);
+    assert!(result.passed());
+    assert_eq!(result.collateral.len(), 4);
+    assert!(result
+        .collateral
+        .iter()
+        .all(|c| c.from == collateral::Source::Held));
+    let next = result
+        .collateral
+        .iter()
+        .filter_map(|c| c.next_update)
+        .min()
+        .unwrap();
+    for time in [next, next + 1, 1_700_000_000] {
+        assert!(
+            verify_with_site_selection(&proof, &policy, selected(), time)
+                .await
+                .is_err()
+        );
+    }
+    let mut changed = selected();
+    let signature = br#""signature":""#;
+    let tcb = &mut changed[0].1;
+    let start = tcb
+        .windows(signature.len())
+        .position(|part| part == signature)
+        .unwrap()
+        + signature.len();
+    tcb[start] = if tcb[start] == b'0' { b'1' } else { b'0' };
+    assert!(verify_with_site_selection(&proof, &policy, changed, now)
+        .await
+        .is_err());
+    let mut missing = selected();
+    missing.pop();
+    assert!(verify_with_site_selection(&proof, &policy, missing, now)
+        .await
+        .is_err());
+    let mut wrong = selected();
+    wrong[0].0 += "00";
+    let err = verify_with_site_selection(&proof, &policy, wrong, now)
+        .await
+        .unwrap_err();
+    assert!(!err.is_retryable(), "{err}");
+    let mismatched = policy.with_report_data(b"wrong nonce");
+    assert!(
+        !verify_with_site_selection(&proof, &mismatched, selected(), now)
+            .await
+            .unwrap()
+            .passed()
+    );
+}
+
+#[tokio::test]
+async fn site_mode_requires_both_the_request_and_the_site_to_accept_the_grade() {
+    let proof = tdx_envelope();
+    let only = |statuses| {
+        tdx_policies(TdxParams {
+            accepted_tcb_statuses: statuses,
+            ..Default::default()
+        })
+    };
+    let result = verify_with_site_selection(
+        &proof,
+        &only(vec![TdxTcbStatus::OutOfDate]),
+        selected(),
+        crate::testing::NOW,
+    )
+    .await
+    .unwrap();
+    assert!(!result.passed());
+    let empty = verify_with_site_selection(&proof, &only(vec![]), selected(), crate::testing::NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(empty, AttestationError::InvalidParams(_)));
+}
+
+#[tokio::test]
+async fn site_mode_refuses_attached_collateral() {
+    let policies = tdx_policies(TdxParams::default());
+    let mut envelope: serde_json::Value = serde_json::from_slice(&tdx_envelope()).unwrap();
+    envelope["collateral"] = serde_json::json!([{"url":"https://example.test", "body":""}]);
+    let proof = serde_json::to_vec(&envelope).unwrap();
+    let err = verify_with_site_selection(&proof, &policies, selected(), crate::testing::NOW)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AttestationError::InvalidParams(_)), "{err}");
+}
+
+#[cfg(not(feature = "nvidia-gpu-attest"))]
+#[tokio::test]
+async fn site_mode_refuses_gpu_evidence_in_a_build_without_the_sdk() {
+    let policies = tdx_policies(TdxParams::default());
+    let mut envelope: serde_json::Value = serde_json::from_slice(&tdx_envelope()).unwrap();
+    envelope["nvidia_gpu"] =
+        serde_json::json!({"devices": [], "binding": {"kind": "concat", "algo": "sha256"}});
+    let proof = serde_json::to_vec(&envelope).unwrap();
+    let err = verify_with_site_selection(&proof, &policies, selected(), crate::testing::NOW)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::PlatformNotEnabled(_)),
+        "{err}"
+    );
 }
 
 /// Warm, 8 threads: a byte changed in the body, quote signature, key, QE report

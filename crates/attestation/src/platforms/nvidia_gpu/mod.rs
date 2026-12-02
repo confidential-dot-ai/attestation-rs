@@ -66,6 +66,7 @@ pub mod provider;
 pub(crate) mod rules;
 #[cfg(any(test, feature = "nvidia-gpu-attest"))]
 pub(crate) mod sdk;
+pub(crate) mod site;
 pub mod verify;
 
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
@@ -77,6 +78,7 @@ pub(crate) use sdk::local;
 pub(crate) mod local;
 
 pub use provider::{jwks_url_for_endpoint, Jwks, JwksKey, NrasRequest};
+pub use site::is_site_gpu_collateral;
 pub(crate) use verify::gather_bundle;
 pub use verify::GpuCollateralSet;
 

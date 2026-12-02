@@ -7,11 +7,15 @@ mod gpu;
 #[cfg(not(feature = "nvidia-gpu"))]
 #[path = "no_gpu.rs"]
 mod gpu;
+#[cfg(feature = "tdx")]
+mod site;
 #[cfg(all(test, feature = "tdx"))]
 mod tests;
 
 use envelope::parse_envelope;
 pub use envelope::MAX_EVIDENCE_SIZE;
+#[cfg(feature = "tdx")]
+pub use site::verify_with_site_selection;
 
 #[cfg(doc)]
 use crate::{AttestationError, AttestationEvidence, Platform};

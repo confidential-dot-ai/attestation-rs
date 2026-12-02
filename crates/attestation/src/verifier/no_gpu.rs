@@ -31,6 +31,16 @@ pub(super) async fn verified(
     })
 }
 
+#[cfg(feature = "tdx")]
+pub(super) fn for_site(ctx: Context, _envelope: &AttestationEvidence) -> Result<Context> {
+    Ok(ctx)
+}
+
+#[cfg(feature = "tdx")]
+pub(super) fn is_site_collateral(_piece: &CollateralUsed) -> bool {
+    false
+}
+
 pub(super) async fn gather(
     _envelope: &AttestationEvidence,
     _report_data: &[u8],
