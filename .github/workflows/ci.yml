@@ -112,7 +112,7 @@ jobs:
       LIBFAKETIME: /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-      - run: sudo apt-get update && sudo apt-get install -y libtss2-dev libxml2 libicu74 faketime
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev libxml2 libicu74 faketime
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: clippy
@@ -126,14 +126,15 @@ jobs:
           NVAT_H_SHA256: c6c9f32538611c5dfca2a103bfba5a258156a5e7b035ef9f0b7e21f20151314b
         run: |
           set -euo pipefail
-          mkdir -p vendor/libnvat
-          oras pull "$LIBNVAT_REF" -o vendor/libnvat
-          echo "$LIBNVAT_SO_SHA256  vendor/libnvat/libnvat.so.1.2.0" | sha256sum -c -
-          echo "$NVAT_H_SHA256  vendor/libnvat/nvat.h" | sha256sum -c -
-          sudo install -m0755 vendor/libnvat/libnvat.so.1.2.0 /usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0
+          vendor="$RUNNER_TEMP/libnvat"
+          mkdir -p "$vendor"
+          oras pull "$LIBNVAT_REF" -o "$vendor"
+          echo "$LIBNVAT_SO_SHA256  $vendor/libnvat.so.1.2.0" | sha256sum -c -
+          echo "$NVAT_H_SHA256  $vendor/nvat.h" | sha256sum -c -
+          sudo install -m0755 "$vendor/libnvat.so.1.2.0" /usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0
           sudo ln -sf libnvat.so.1.2.0 /usr/lib/x86_64-linux-gnu/libnvat.so.1
           sudo ln -sf libnvat.so.1 /usr/lib/x86_64-linux-gnu/libnvat.so
-          sudo install -m0644 vendor/libnvat/nvat.h /usr/include/nvat.h
+          sudo install -m0644 "$vendor/nvat.h" /usr/include/nvat.h
           sudo ldconfig
       # The library as the tests build it, then the SDK builds that ship.
       - run: cargo clippy --locked -p attestation --features nvidia-gpu-attest --all-targets -- -D warnings
@@ -144,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           bin=$(cargo test --locked -p attestation --features nvidia-gpu-attest --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test and (.target.kind | index("lib"))) | .executable')
+            | jq -r 'select(.profile.test and .target.name == "attestation" and (.target.kind | index("lib"))) | .executable')
           test -x "$bin"
           echo "SDK_TESTS=$bin" >> "$GITHUB_ENV"
       - name: The SDK tests' namespace reaches nothing beyond loopback
@@ -164,18 +165,18 @@ jobs:
         run: |
           set -euo pipefail
           ci/loopback-only.sh env LD_PRELOAD="$LIBFAKETIME" FAKETIME_DONT_FAKE_MONOTONIC=1 \
-            FAKETIME='@2026-12-01 05:00:00' "$SDK_TESTS" platforms::nvidia_gpu::sdk:: | tee sdk-tests.txt
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed' sdk-tests.txt
-          grep -q 'sdk_tests::the_saved_b200_evidence_passes_from_held_rims_and_status ... ok' sdk-tests.txt
-          grep -q 'sdk_tests::a_tdx_worker_and_its_gpu_verify_from_the_generation_alone ... ok' sdk-tests.txt
+            FAKETIME='@2026-12-01 05:00:00' "$SDK_TESTS" platforms::nvidia_gpu::sdk:: | tee "$RUNNER_TEMP/sdk-tests.txt"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sdk-tests.txt"
+          grep -q 'sdk_tests::the_saved_b200_evidence_passes_from_held_rims_and_status ... ok' "$RUNNER_TEMP/sdk-tests.txt"
+          grep -q 'sdk_tests::a_tdx_worker_and_its_gpu_verify_from_the_generation_alone ... ok' "$RUNNER_TEMP/sdk-tests.txt"
       - name: Past its signers' expiry, the SDK refuses the saved device chain status
         run: |
           set -euo pipefail
           ci/loopback-only.sh env LD_PRELOAD="$LIBFAKETIME" FAKETIME_DONT_FAKE_MONOTONIC=1 \
             FAKETIME='@2027-03-20 00:00:00' "$SDK_TESTS" --ignored --exact \
             platforms::nvidia_gpu::sdk::sdk_tests::the_sdk_refuses_the_device_chains_status_once_its_signers_expire \
-            | tee sdk-clock-limit.txt
-          grep -Eq '^test result: ok\. 1 passed' sdk-clock-limit.txt
+            | tee "$RUNNER_TEMP/sdk-clock-limit.txt"
+          grep -Eq '^test result: ok\. 1 passed' "$RUNNER_TEMP/sdk-clock-limit.txt"
 
   # Cross-platform release binaries for attestation-cli and attestation-api.
   # macOS targets compile to verify-only binaries automatically.
