@@ -239,6 +239,11 @@ async fn a_gpu_bundle_without_the_gpu_feature_is_refused() {
         .await
         .expect_err("a bundle that cannot be verified");
     assert!(matches!(err, AttestationError::PlatformNotEnabled(_)));
+    let err = verifier()
+        .attach_collateral(&serde_json::to_vec(&envelope).unwrap(), &[0; 64])
+        .await
+        .expect_err("a bundle that cannot be gathered for");
+    assert!(matches!(err, AttestationError::PlatformNotEnabled(_)));
 }
 
 #[tokio::test]
