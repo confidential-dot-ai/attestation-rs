@@ -82,15 +82,16 @@ struct IntelObjects {
     objects: Vec<HeldResponse>,
 }
 
-/// Whether this guest can attest as `platform`, probed once per process.
+/// Whether this guest can attest as `platform`, probed once per process and platform.
 #[cfg(target_os = "linux")]
 fn can_attest_as(platform: PlatformType) -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| match platform {
-        PlatformType::Tdx => attestation::platforms::tdx::attest::is_available(),
-        PlatformType::Snp => attestation::platforms::snp::attest::is_available(),
+    static TDX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SNP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match platform {
+        PlatformType::Tdx => *TDX.get_or_init(attestation::platforms::tdx::attest::is_available),
+        PlatformType::Snp => *SNP.get_or_init(attestation::platforms::snp::attest::is_available),
         _ => false,
-    })
+    }
 }
 
 impl Site {
