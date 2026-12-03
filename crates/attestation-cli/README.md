@@ -8,7 +8,9 @@ cargo build --locked -p attestation-cli --release --features attest,nvidia-gpu
 
 `attest` and `detect` are Linux-only. This build verifies NVIDIA bundles but
 does not collect them; collection requires `nvidia-gpu-attest` and NVIDIA's
-SDK/runtime. See [capabilities](../../README.md#capabilities).
+SDK/runtime. That build adds `attest --nvidia-gpu`, which uses the report data
+as the GPU user nonce (at least 16 bytes). See
+[capabilities](../../README.md#capabilities).
 
 ## Generate and verify
 
@@ -27,7 +29,7 @@ Verification works without TEE hardware. `NONCE_HEX` is the challenge's hex
 encoding, chosen independently of the evidence:
 
 ```sh
-attestation-cli verify --evidence evidence.json --platform snp   --expected-report-data "$NONCE_HEX"
+attestation-cli verify --evidence evidence.json --platform snp --expected-report-data "$NONCE_HEX"
 ```
 
 For a bare-metal SNP guest kernel with
@@ -46,10 +48,11 @@ Use measurement pins to identify an approved workload. For TDX, where `MRTD`
 and `RTMR1` are trusted 96-character hex values:
 
 ```sh
-attestation-cli verify --platform tdx --expected-report-data "$NONCE_HEX"   --expected-mrtd "$MRTD" --expected-rtmr1 "$RTMR1" < evidence.json
+attestation-cli verify --platform tdx --expected-report-data "$NONCE_HEX" --expected-mrtd "$MRTD" --expected-rtmr1 "$RTMR1" < evidence.json
 ```
 
-`--platform` is repeatable. Without it, platform-specific pins determine the
+`--platform` takes `snp`, `tdx`, `az-snp`, `az-tdx`, `gcp-snp` or `gcp-tdx`
+and is repeatable. Without it, platform-specific pins determine the
 accepted intersection: MRTD/RTMR pins accept TDX variants, launch-digest pins
 accept SNP variants, PCR pins accept Azure variants, and `--expected-mr`
 accepts bare-metal SNP. No platform and no
@@ -67,8 +70,9 @@ GPU verification uses `--nvidia-gpu-user-nonce HEX`; if CPU report data is not
 pinned explicitly it is set to that nonce. Add `--nvidia-gpu-required` to
 reject a missing bundle, and optionally
 `--nvidia-gpu-expected-archs HOPPER,BLACKWELL,LS10`. The nonce must be at least
-16 bytes. [NRAS remains necessary](../../docs/collateral.md#nvidia-gpu) when no
-usable attached answer is available.
+16 bytes. The CLI verifies GPU evidence through NRAS only;
+[NRAS remains necessary](../../docs/collateral.md#nvidia-gpu) when no usable
+attached answer is available.
 
 ## Output and exit codes
 

@@ -1,8 +1,8 @@
-# Migrating from 0.5.0 to the current interface
+# Migrating from v0.6.0 and earlier
 
-This guide describes current main, not an announcement of a released version.
-Upgrade binaries and their clients together after selecting a released version;
-old request/result types are not wire-compatible. The exception is the API
+v0.7.0 replaced the interface of v0.6.0 and 0.5.0. This guide describes the
+current interface on main. Upgrade binaries and their clients together; old
+request/result types are not wire-compatible. The exception is the API
 service's `/verify`, which still answers the old request shape within the
 limits under [HTTP clients and operators](#http-clients-and-operators). See the
 interface guides for complete examples rather than copying obsolete parameter
@@ -68,11 +68,13 @@ or grace flags. [CLI guide](../crates/attestation-cli/README.md).
   evidence and `collateral`; do not nest the full envelope under `evidence`.
 - Read top-level `passed`; GPU results are under `result.gpu`, collateral under
   `result.collateral`. HTTP 200 alone is not acceptance.
-- Retry 502 `collateral_unavailable` with bounded backoff and `Retry-After`;
-  400/422 are not transient collateral failures.
+- Retry 502 `collateral_unavailable` and 503 `overloaded` with bounded
+  backoff and `Retry-After`; 400/422 are not transient collateral failures.
 - Delete `[certs]` configuration. Move NRAS URL overrides to `[nras]` as
   `gpu_url` / `switch_url`. Removed `/certs/status` and `/certs/refresh` routes
   are no longer available. Unknown settings fail startup.
+- `server.tls.enabled = true` now fails startup: the service does not
+  terminate TLS. Terminate TLS in front of it.
 - SNP now requires its AMD CRL. Plan vendor access or host-cache discovery;
   do not treat temporary CRL unavailability as a valid verdict.
 - dstack remains outside the API contract; do not add its policy key.
@@ -105,6 +107,15 @@ Dstack is enabled in this harness, NVIDIA is not.
   consumers must gate on `passed()`, never on `report_data_match` alone.
 - Upgrade verifiers (library, API, WASM, CLI) before deploying provider images:
   older verifiers reject evidence that carries `event_log`.
+
+## TDX behavior changes
+
+- The quote's TDX module must match a module identity in Intel's TCB Info.
+  The module's and the QE's grades are folded into the TCB status that
+  `accepted_tcb_statuses` checks.
+- A TDX 1.5 quote's current platform is graded too and must also have an
+  accepted status.
+- Verification requires TCB Info version 3 and QE Identity version 2.
 
 ## Evidence transport and cache rollout
 

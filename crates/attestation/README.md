@@ -1,8 +1,9 @@
 # attestation: Rust library and shared policy contract
 
 Generate and verify TEE evidence with one policy-driven Rust interface across
-AMD SEV-SNP, Intel TDX, Azure, GCP and dstack. Verification runs natively or in
-WebAssembly, with pure-Rust cryptography and shared vendor collateral handling.
+AMD SEV-SNP, Intel TDX, Azure, GCP and dstack, and NVIDIA GPU evidence that
+travels with the CPU evidence. Verification runs natively or in WebAssembly,
+with pure-Rust signature checks and shared vendor collateral handling.
 
 See the [supported platform matrix](../../README.md#capabilities) and
 [generate/verify walkthrough](../../README.md#verify-evidence-in-rust) to get
@@ -35,9 +36,20 @@ async fn check(
 For explicit storage and time control, reuse `Verifier::new(context)` and call
 `verifier.verify(evidence, &policies).await`. `Context::new()` uses native
 network access; `Context::offline()` does not. Both accept attached collateral.
+`Context::held(responses)` uses only attached collateral and the vendor
+responses you pass.
 Native `.with_cache_dir(dir)` persists copies; `.with_upstream(url)?` chooses a
-cache; `.at(unix_seconds)?` fixes evaluation time. See the
+cache; `.at(unix_seconds)?` fixes evaluation time. With `nvidia-gpu-attest` on
+Linux, `.with_local_gpu_verification()?` verifies GPU evidence (not NVSwitch) with
+NVIDIA's SDK instead of NRAS, from held RIMs and certificate statuses; it needs a
+context that fetches nothing from vendors. See the
 [collateral lifecycle](../../docs/collateral.md) for their limits.
+
+To verify against a site's generation of vendor objects, build a
+`SiteSelection` (`SiteSelection::new` for TDX, `SiteSelection::snp` for
+SEV-SNP) and call `verify_with_site_selection`. It fetches nothing and judges
+everything at the generation's preparation time; generate the evidence with
+`attest_for_site`. See [site mode](../../docs/collateral.md#site-mode).
 
 ## Policies
 
@@ -83,7 +95,8 @@ minimum TCB unless set. TDX defaults accept `UpToDate`, `SWHardeningNeeded`,
 `OutOfDateConfigurationNeeded`, **not just UpToDate**. They refuse `Revoked`
 and `NoMatchingLevel`. Choose a narrower nonempty set when required. The set
 applies to the TD's launch TCB status and, for TDX 1.5 quotes, to the current
-platform's TCB status.
+platform's TCB status. Both include the grades of the TDX module and the QE
+from Intel's TCB Info and QE Identity.
 
 `report_data` is at most 64 bytes and zero-padded for CPU reports; Azure binds
 it to the vTPM quote nonce instead. `host_data` is at most 32 bytes; TDX
@@ -165,6 +178,8 @@ let envelope = verifier.attach_collateral(&raw, &nonce).await?;
 
 This integration fragment requires a Linux TEE, `attest`, and an application
 nonce. Attachment may be incomplete; see [lifecycle](../../docs/collateral.md).
+Without a device node, as in a container, SEV-SNP and TDX reports come
+through ConfigFS TSM when configfs is mounted at `/sys/kernel/config`.
 Platform examples are hardware-only, for example:
 
 ```sh
@@ -174,12 +189,15 @@ cargo run --locked -p attestation --example az_snp --features az-snp,attest
 cargo run --locked -p attestation --example az_tdx --features az-tdx,attest
 cargo run --locked -p attestation --example gcp_snp --features gcp-snp,attest
 cargo run --locked -p attestation --example gcp_tdx --features gcp-tdx,attest
+cargo run --locked -p attestation --example gpu_nras --features attest,nvidia-gpu-attest
 ```
 
-`nvidia-gpu` adds portable bundle verification. `nvidia-gpu-attest` adds the
-NVIDIA SDK dependency for collection; it also needs `attest` for combined CPU
-and GPU generation, compatible NVIDIA drivers/CC hardware, SDK build prerequisites
-and `libnvat` at runtime. See [NVIDIA's SDK](https://github.com/NVIDIA/attestation-sdk)
+`nvidia-gpu` adds portable bundle verification through NRAS.
+`nvidia-gpu-attest` adds the NVIDIA SDK dependency for collection and local
+GPU verification. With `attest` it provides `attest_with_nvidia_gpu`, which
+generates CPU and GPU evidence under one nonce of at least 16 bytes. It needs
+compatible NVIDIA drivers/CC hardware, SDK build prerequisites and `libnvat`
+at runtime. See [NVIDIA's SDK](https://github.com/NVIDIA/attestation-sdk)
 for installation and service terms, and [NRAS limits](../../docs/collateral.md#nvidia-gpu).
 
 ## Development
@@ -188,9 +206,13 @@ for installation and service terms, and [NRAS limits](../../docs/collateral.md#n
 cargo test --locked -p attestation
 cargo test --locked -p attestation --doc
 cargo doc --locked -p attestation --no-deps
-cargo check --locked -p attestation --target wasm32-unknown-unknown   --no-default-features --features snp,tdx,az-snp,az-tdx,gcp-snp,gcp-tdx,dstack
+cargo check --locked -p attestation --target wasm32-unknown-unknown --no-default-features --features snp,tdx,az-snp,az-tdx,gcp-snp,gcp-tdx,dstack
 ```
 
-The WASM target must be installed first. Verification uses pure-Rust crypto;
-Linux generation paths are not compiled on WASM. The library license is
+The WASM target must be installed first. Evidence signature checks use
+pure-Rust crypto, except that local GPU verification calls NVIDIA's C SDK.
+Linux generation paths are not compiled on WASM. Native
+HTTPS clients use rustls with the aws-lc-rs provider, which needs a C
+compiler to build; they prefer the X25519MLKEM768 key exchange and trust only
+the bundled Mozilla roots, not the OS store. The library license is
 Apache-2.0, as specified in `Cargo.toml`.
