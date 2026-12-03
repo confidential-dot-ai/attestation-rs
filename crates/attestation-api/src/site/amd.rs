@@ -39,6 +39,7 @@ pub(super) fn classify(url: &str) -> Option<AmdKind> {
 }
 
 pub(super) struct AmdObjects {
+    pub(super) floors: SnpSiteFloors,
     pub(super) objects: Vec<HeldResponse>,
 }
 
@@ -47,7 +48,7 @@ impl AmdObjects {
     /// floor in `floors`, or none of them.
     pub(super) fn new(
         objects: Vec<(AmdKind, HeldResponse)>,
-        floors: &SnpSiteFloors,
+        floors: SnpSiteFloors,
     ) -> anyhow::Result<Self> {
         let mut urls = HashSet::new();
         for (_, (url, ..)) in &objects {
@@ -72,6 +73,12 @@ impl AmdObjects {
             }
         }
         let objects = objects.into_iter().map(|(_, response)| response).collect();
-        Ok(Self { objects })
+        Ok(Self { floors, objects })
+    }
+
+    /// Every VCEK and CRL, their signers, and the VCEKs' floors, at the
+    /// preparation time.
+    pub(super) fn check(&self, prepared_at: i64) -> attestation::Result<()> {
+        attestation::check_selected_snp_collateral(&self.objects, &self.floors, prepared_at)
     }
 }

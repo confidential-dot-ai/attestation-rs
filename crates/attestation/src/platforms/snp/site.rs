@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Deserializer};
 
-use crate::collateral::{AmdCrl, AmdKey, Collateral, Vcek};
+use super::verify::{min_tcb_met, vek_revoked};
+use crate::collateral::{AmdCrl, AmdKey, Collateral, Vcek, VersionFloors};
+use crate::context::HeldResponse;
+use crate::error::{AttestationError, Result};
 use crate::types::{ProcessorGeneration, SnpTcb};
 
 /// The processor families a site may enroll.
@@ -61,6 +64,115 @@ fn reported_tcb(query: &str) -> Option<SnpTcb> {
     })
 }
 
+/// Check a site generation's AMD objects at its preparation time
+/// `prepared_at`, without a report. Each VCEK is AMD's for the family, chip
+/// and reported TCB its URL names, valid at `prepared_at`, and at or above
+/// its family's minimum in `floors`. Each VCEK CRL is signed by its family's
+/// bundled ARK, current at `prepared_at` without grace, at or above its
+/// shipped version floor, and does not revoke the ASK of an enrolled VCEK.
+/// There is at least one VCEK and at most one CRL per family.
+pub fn check_selected_snp_collateral(
+    objects: &[HeldResponse],
+    floors: &SnpSiteFloors,
+    prepared_at: i64,
+) -> Result<()> {
+    let (mut vceks, mut crls) = (Vec::new(), Vec::new());
+    for (url, body, _) in objects {
+        if let Some(id) = vcek_identity(url) {
+            vceks.push((id.0, enrolled_vcek(body, &id, floors, prepared_at)?));
+        } else if let Some(family) = vcek_crl_family(url) {
+            if crls.iter().any(|crl: &AmdCrl| crl.generation == family) {
+                return Err(refused(format!("a second {family:?} VCEK CRL")));
+            }
+            crls.push(family_crl(body, family, prepared_at)?);
+        } else {
+            return Err(refused(format!("{url} is not a site's AMD object")));
+        }
+    }
+    if vceks.is_empty() {
+        return Err(refused("no enrolled VCEK".into()));
+    }
+    for (family, vcek) in &vceks {
+        let crl = crls
+            .iter()
+            .find(|crl| crl.generation == *family)
+            .ok_or_else(|| refused(format!("no {family:?} VCEK CRL")))?;
+        refuse_revoked_issuer(vcek, crl)?;
+    }
+    Ok(())
+}
+
+/// The VCEK `der`, verified as AMD's for `id`, valid at `prepared_at`, and
+/// for a reported TCB at or above its family's minimum.
+fn enrolled_vcek(
+    der: &[u8],
+    id: &VcekId,
+    floors: &SnpSiteFloors,
+    prepared_at: i64,
+) -> Result<Vcek> {
+    let name = Vcek::name(id);
+    let vcek = Vcek::verify(der, None, id).map_err(|e| refused(format!("{name}: {e}")))?;
+    if prepared_at < vcek.not_before || vcek.not_after < prepared_at {
+        return Err(refused(format!(
+            "{name} is outside its validity at the preparation time"
+        )));
+    }
+    let (family, _, reported_tcb) = id;
+    let minimum = floors
+        .for_family(*family)
+        .ok_or_else(|| refused(format!("snp_min_tcb has no {family:?} minimum")))?;
+    if !min_tcb_met(reported_tcb, &minimum) {
+        return Err(refused(format!("{name} is below its family's snp_min_tcb")));
+    }
+    Ok(vcek)
+}
+
+/// The VCEK CRL `der` of `family`, verified as signed by its ARK, and
+/// current and at or above its version floor at `prepared_at`.
+fn family_crl(der: &[u8], family: ProcessorGeneration, prepared_at: i64) -> Result<AmdCrl> {
+    let id = (family, AmdKey::Vcek);
+    let crl = AmdCrl::verify(der, None, &id)
+        .map_err(|e| refused(format!("{}: {e}", AmdCrl::name(&id))))?;
+    check_crl_current(&crl, prepared_at)?;
+    Ok(crl)
+}
+
+/// From thisUpdate through nextUpdate inclusive, and with a CRL Number at
+/// or above the shipped floor.
+fn check_crl_current(crl: &AmdCrl, prepared_at: i64) -> Result<()> {
+    let id = (crl.generation, crl.key);
+    let name = AmdCrl::name(&id);
+    if prepared_at < crl.this_update || crl.next_update < prepared_at {
+        return Err(refused(format!(
+            "{name} is outside its validity at the preparation time"
+        )));
+    }
+    let floor = AmdCrl::floor(&id, &VersionFloors::default());
+    let meets_floor = match (crl.number, floor) {
+        (Some(number), Some(floor)) => number >= floor,
+        (None, Some(_)) => false,
+        (_, None) => true,
+    };
+    if !meets_floor {
+        return Err(refused(format!("{name} is below its version floor")));
+    }
+    Ok(())
+}
+
+fn refuse_revoked_issuer(vcek: &Vcek, crl: &AmdCrl) -> Result<()> {
+    if vek_revoked(&vcek.der, crl, crl.generation)? {
+        return Err(refused(format!(
+            "the {:?} VCEK CRL revokes the ASK of an enrolled VCEK",
+            crl.generation
+        )));
+    }
+    Ok(())
+}
+
+fn refused(reason: String) -> AttestationError {
+    AttestationError::CertChainError(reason)
+}
+
 /// The operator's minimum TCB for each enrolled family (`snp_min_tcb` in a
 /// site generation): each of the four components of every reported,
 /// committed and launch TCB must be at least its family's minimum.
@@ -92,7 +204,9 @@ struct FloorsFile {
 }
 
 /// A family's key is either absent or holds a minimum, never `null`.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<FamilyMinimum>, D::Error> {
+fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<FamilyMinimum>, D::Error> {
     FamilyMinimum::deserialize(deserializer).map(Some)
 }
 
@@ -124,7 +238,7 @@ impl FamilyMinimum {
 impl TryFrom<FloorsFile> for SnpSiteFloors {
     type Error = String;
 
-    fn try_from(file: FloorsFile) -> Result<Self, String> {
+    fn try_from(file: FloorsFile) -> std::result::Result<Self, String> {
         if file.milan.is_none() && file.genoa.is_none() {
             return Err("snp_min_tcb names no family".into());
         }
@@ -245,7 +359,7 @@ mod tests {
         assert_eq!(vcek_crl_family(&format!("{}/", crl("Genoa", "vcek"))), None);
     }
 
-    fn floors(text: &str) -> Result<SnpSiteFloors, String> {
+    fn floors(text: &str) -> std::result::Result<SnpSiteFloors, String> {
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
 
@@ -326,6 +440,251 @@ mod tests {
         for (case, (text, reason)) in refused.iter().enumerate() {
             let error = floors(text).unwrap_err();
             assert!(error.contains(reason), "case {case}: {error}");
+        }
+    }
+
+    mod startup {
+        use super::*;
+        use crate::testing;
+
+        const VCEK: &str = "2026-10-14/amd_vcek_genoa.der";
+        /// The Genoa VCEK's notBefore, 2026-10-13T23:11:15Z.
+        const VCEK_NOT_BEFORE: i64 = 1_791_933_075;
+        /// The AMD CRLs' nextUpdate, 2026-11-09T01:00:00Z.
+        const CRL_NEXT_UPDATE: i64 = 1_794_186_000;
+
+        fn genoa_chip() -> [u8; 64] {
+            hex::decode(GENOA_CHIP).unwrap().try_into().unwrap()
+        }
+
+        fn vcek_at(family: ProcessorGeneration, chip_id: [u8; 64], tcb: SnpTcb) -> HeldResponse {
+            let (body, _) = testing::raw(VCEK, None);
+            (Vcek::url(&(family, chip_id, tcb)), body, None)
+        }
+
+        fn genoa_objects() -> Vec<HeldResponse> {
+            vec![
+                vcek_at(ProcessorGeneration::Genoa, genoa_chip(), TCB),
+                testing::amd_crl(ProcessorGeneration::Genoa),
+            ]
+        }
+
+        fn genoa_floor(tcb: SnpTcb) -> SnpSiteFloors {
+            let SnpTcb {
+                bootloader,
+                tee,
+                snp,
+                microcode,
+                ..
+            } = tcb;
+            let minimum =
+                json!({"bootloader": bootloader, "tee": tee, "snp": snp, "microcode": microcode});
+            serde_json::from_value(json!({ "Genoa": minimum })).unwrap()
+        }
+
+        fn check(objects: &[HeldResponse], floors: &SnpSiteFloors, at: i64) -> Result<()> {
+            check_selected_snp_collateral(objects, floors, at)
+        }
+
+        fn refusal(objects: &[HeldResponse], floors: &SnpSiteFloors, at: i64) -> String {
+            check(objects, floors, at).unwrap_err().to_string()
+        }
+
+        #[test]
+        fn a_genuine_generation_passes_at_its_floor() {
+            check(&genoa_objects(), &genoa_floor(TCB), testing::NOW).unwrap();
+        }
+
+        #[test]
+        fn a_vcek_below_its_family_minimum_is_refused() {
+            let raised: [fn(&mut SnpTcb); 4] = [
+                |t| t.bootloader += 1,
+                |t| t.tee += 1,
+                |t| t.snp += 1,
+                |t| t.microcode += 1,
+            ];
+            for (case, raise) in raised.iter().enumerate() {
+                let mut floor = TCB;
+                raise(&mut floor);
+                let refused = refusal(&genoa_objects(), &genoa_floor(floor), testing::NOW);
+                assert!(
+                    refused.contains("below its family's snp_min_tcb"),
+                    "case {case}: {refused}"
+                );
+            }
+            let milan: SnpSiteFloors = serde_json::from_value(
+                json!({"Milan": {"bootloader": 1, "tee": 0, "snp": 1, "microcode": 1}}),
+            )
+            .unwrap();
+            let refused = refusal(&genoa_objects(), &milan, testing::NOW);
+            assert!(refused.contains("no Genoa minimum"), "{refused}");
+        }
+
+        #[test]
+        fn a_vcek_under_another_identity_is_refused() {
+            let floors = genoa_floor(SnpTcb { snp: 26, ..TCB });
+            let crl = testing::amd_crl(ProcessorGeneration::Genoa);
+            let elsewhere = [
+                vcek_at(ProcessorGeneration::Genoa, [0xab; 64], TCB),
+                vcek_at(
+                    ProcessorGeneration::Genoa,
+                    genoa_chip(),
+                    SnpTcb { snp: 26, ..TCB },
+                ),
+            ];
+            for (case, vcek) in elsewhere.into_iter().enumerate() {
+                assert!(
+                    check(&[vcek, crl.clone()], &floors, testing::NOW).is_err(),
+                    "case {case}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_body_that_is_not_its_urls_object_is_refused() {
+            let floors = genoa_floor(TCB);
+            let [vcek, crl] = <[HeldResponse; 2]>::try_from(genoa_objects()).unwrap();
+            let swapped = [
+                (vcek.0.clone(), crl.1.clone(), None),
+                (crl.0.clone(), vcek.1.clone(), None),
+            ];
+            assert!(check(&swapped, &floors, testing::NOW).is_err());
+            let milan_crl = testing::amd_crl(ProcessorGeneration::Milan).1;
+            let other_family = [vcek.clone(), (crl.0.clone(), milan_crl, None)];
+            assert!(check(&other_family, &floors, testing::NOW).is_err());
+            for flipped in [0, 1] {
+                let mut objects = genoa_objects();
+                *objects[flipped].1.last_mut().unwrap() ^= 1;
+                assert!(
+                    check(&objects, &floors, testing::NOW).is_err(),
+                    "object {flipped}"
+                );
+            }
+            let unexpected = [
+                vcek,
+                crl,
+                (
+                    "https://kdsintf.amd.com/vlek/v1/Genoa/crl".into(),
+                    vec![1],
+                    None,
+                ),
+            ];
+            let refused = refusal(&unexpected, &floors, testing::NOW);
+            assert!(refused.contains("is not a site's AMD object"), "{refused}");
+        }
+
+        #[test]
+        fn each_vcek_needs_one_crl_of_its_family() {
+            let refused = refusal(&genoa_objects()[..1], &genoa_floor(TCB), testing::NOW);
+            assert!(refused.contains("no Genoa VCEK CRL"), "{refused}");
+            let crl = genoa_objects()[1].clone();
+            let refused = refusal(std::slice::from_ref(&crl), &genoa_floor(TCB), testing::NOW);
+            assert!(refused.contains("no enrolled VCEK"), "{refused}");
+            let twice = [genoa_objects(), vec![crl]].concat();
+            let refused = refusal(&twice, &genoa_floor(TCB), testing::NOW);
+            assert!(refused.contains("a second Genoa VCEK CRL"), "{refused}");
+        }
+
+        #[test]
+        fn the_generation_is_judged_at_its_preparation_time_without_grace() {
+            let (objects, floors) = (genoa_objects(), genoa_floor(TCB));
+            check(&objects, &floors, VCEK_NOT_BEFORE).unwrap();
+            check(&objects, &floors, CRL_NEXT_UPDATE).unwrap();
+            let refused = refusal(&objects, &floors, VCEK_NOT_BEFORE - 1);
+            assert!(refused.contains("vcek genoa"), "{refused}");
+            for late in [
+                CRL_NEXT_UPDATE + 1,
+                CRL_NEXT_UPDATE + crate::collateral::GRACE - 1,
+            ] {
+                let refused = refusal(&objects, &floors, late);
+                assert!(
+                    refused.contains("amd-crl genoa is outside its validity"),
+                    "{refused}"
+                );
+            }
+        }
+
+        fn genoa_crl(this_update: i64, next_update: i64, number: Option<u64>) -> AmdCrl {
+            AmdCrl {
+                der: Vec::new(),
+                generation: ProcessorGeneration::Genoa,
+                key: AmdKey::Vcek,
+                this_update,
+                next_update,
+                number,
+            }
+        }
+
+        #[test]
+        fn a_crl_counts_from_this_update_through_next_update() {
+            let crl = genoa_crl(100, 200, Some(11));
+            check_crl_current(&crl, 100).unwrap();
+            check_crl_current(&crl, 200).unwrap();
+            assert!(check_crl_current(&crl, 99).is_err());
+            assert!(check_crl_current(&crl, 201).is_err());
+        }
+
+        #[test]
+        fn a_crl_below_its_version_floor_is_refused() {
+            let genoa_floor = VersionFloors::default().amd_crl_genoa;
+            check_crl_current(&genoa_crl(100, 200, Some(genoa_floor)), 150).unwrap();
+            for number in [Some(genoa_floor - 1), None] {
+                let refused = check_crl_current(&genoa_crl(100, 200, number), 150).unwrap_err();
+                assert!(
+                    refused.to_string().contains("below its version floor"),
+                    "{number:?}"
+                );
+            }
+        }
+
+        /// The issuer is a throwaway key, not AMD's: the decision under test
+        /// is only whether the CRL lists the VCEK's ASK.
+        #[test]
+        fn a_crl_listing_the_asks_serial_refuses_its_vceks() {
+            use x509_parser::prelude::{FromDer, X509Certificate};
+            let ask = crate::platforms::snp::certs::get_ask(ProcessorGeneration::Genoa);
+            let (_, ask) = X509Certificate::from_der(ask).unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let issuer = params.self_signed(&key).unwrap();
+            let listing = |serial: &[u8]| {
+                let now = time::OffsetDateTime::now_utc();
+                rcgen::CertificateRevocationListParams {
+                    this_update: now,
+                    next_update: now + time::Duration::days(1),
+                    crl_number: rcgen::SerialNumber::from(1u64),
+                    issuing_distribution_point: None,
+                    revoked_certs: vec![rcgen::RevokedCertParams {
+                        serial_number: rcgen::SerialNumber::from_slice(serial),
+                        revocation_time: now,
+                        reason_code: None,
+                        invalidity_date: None,
+                    }],
+                    key_identifier_method: rcgen::KeyIdMethod::Sha256,
+                }
+                .signed_by(&issuer, &key)
+                .unwrap()
+                .der()
+                .to_vec()
+            };
+            let (der, _) = testing::raw(VCEK, None);
+            let vcek = Vcek {
+                der,
+                not_before: 0,
+                not_after: 0,
+            };
+            let revoking = AmdCrl {
+                der: listing(ask.raw_serial()),
+                ..genoa_crl(0, 0, None)
+            };
+            let refused = refuse_revoked_issuer(&vcek, &revoking).unwrap_err();
+            assert!(refused.to_string().contains("revokes the ASK"), "{refused}");
+            let other = AmdCrl {
+                der: listing(&[0x7f; 8]),
+                ..genoa_crl(0, 0, None)
+            };
+            refuse_revoked_issuer(&vcek, &other).unwrap();
         }
     }
 }

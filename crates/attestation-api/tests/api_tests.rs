@@ -2066,3 +2066,58 @@ async fn the_service_refuses_to_start_on_intel_objects_that_fail_their_checks() 
         assert!(stderr.contains("pck-crl platform"), "{stderr}");
     }
 }
+
+/// A generation of AMD's Genoa VCEK for the live report's chip and CRL, with
+/// Genoa's minimum at that VCEK's reported TCB.
+fn amd_generation() -> serde_json::Value {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../attestation/test_data/collateral/2026-10-14/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        BASE64.encode(std::fs::read(path).unwrap())
+    };
+    let vcek_url = concat!(
+        "https://kdsintf.amd.com/vcek/v1/Genoa/",
+        "b5f9a4c8280e63c97d288db6648577dc2b848884aa682d7a227ba40e50deb2b0",
+        "d112b599d87aaccda78d06f4254b1e81c4d953ef3c699db39d4e06013e9fa4ce",
+        "?blSPL=10&teeSPL=00&snpSPL=27&ucodeSPL=28"
+    );
+    json!({
+        "prepared_at": "2026-10-16T00:00:00Z",
+        "snp_min_tcb": {"Genoa": {"bootloader": 10, "tee": 0, "snp": 27, "microcode": 28}},
+        "objects": [
+            {"url": vcek_url, "body": fixture("amd_vcek_genoa.der")},
+            {"url": "https://kdsintf.amd.com/vcek/v1/Genoa/crl", "body": fixture("amd_crl_genoa.der")},
+        ],
+    })
+}
+
+/// A generation whose AMD objects fail their own checks at its preparation
+/// time stops the service before it listens.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_service_refuses_to_start_on_amd_objects_that_fail_their_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut corrupt = amd_generation();
+    corrupt["objects"][0]["body"] = BASE64.encode(b"not a VCEK").into();
+    // A second past the Genoa CRL's nextUpdate.
+    let mut late = amd_generation();
+    late["prepared_at"] = "2026-11-09T01:00:01Z".into();
+    let mut raised = amd_generation();
+    raised["snp_min_tcb"]["Genoa"]["microcode"] = 29.into();
+    for (refused, reason) in [
+        (corrupt, "vcek genoa"),
+        (late, "amd-crl genoa"),
+        (raised, "snp_min_tcb"),
+    ] {
+        let site = site_config(dir.path(), &refused, false);
+        let service = start_service(&service_config(dir.path(), &site));
+        let stderr = refused_start(dir.path(), service).await;
+        assert!(
+            stderr.contains("the AMD objects of the generation"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
