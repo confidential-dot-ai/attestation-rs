@@ -10,7 +10,8 @@
    it does **not** attach collateral itself.
 3. `Verifier::attach_collateral(&evidence, report_data)` gathers collateral
    through its store and returns the augmented envelope. CLI `attest` and API
-   `/attest` attempt this automatically. Preserve the whole envelope in transit.
+   `/attest` (outside site mode) attempt this automatically. Preserve the whole
+   envelope in transit.
 4. A verifier authenticates evidence and collateral, evaluates the policy and
    checks freshness. The caller must check the complete `Verified::passed()`:
    `verified.platform.passed()` alone omits collateral and GPU checks.
@@ -151,7 +152,8 @@ and quote-generation services provision material needed to make a TDX quote;
 ## Platform checks and limits
 
 SNP checks the VEK issuing ASK/ASVK against AMD's CRL. TDX checks the PCK chain
-against Intel CRLs and evaluates TCB Info and QE Identity. Azure additionally
+against Intel CRLs, and grades the platform, the TDX module, the QE and, for a
+TDX 1.5 quote, the current platform against TCB Info and QE Identity. Azure additionally
 checks its vTPM evidence; PCR pins count only in the signed SHA-256 selection
 of a TPM2_Quote. GCP checks the measured firmware against Google's launch
 endorsement; this identifies endorsed firmware, not a Google-hosted machine.
@@ -174,14 +176,22 @@ NRAS attestation requests are nonce-bound and go directly to NRAS, never through
 `attestation-cache`. Cached NRAS keys alone cannot replace that request. An
 attached NRAS answer can be reused only while all its tokens are valid; once
 expired it needs a fresh NRAS answer. This is a live external dependency when
-no usable answer is attached, unless the context uses local verification
-(`Context::with_local_gpu_verification`). The shipped WASM harness does not enable NVIDIA
+no usable answer is attached.
+
+Local verification (`Context::with_local_gpu_verification`) replaces NRAS: it
+runs NVIDIA's SDK in-process against the RIMs and certificate statuses the
+context holds. It needs a Linux build with `nvidia-gpu-attest`, a context that
+fetches nothing from vendors (`Context::held` or `Context::offline`), and no
+libcurl proxy variable (`http_proxy`, `all_proxy`, `ALL_PROXY`) set. Site mode
+uses it. The shipped WASM harness does not enable NVIDIA
 verification, even though the library's portable feature can compile for WASM.
 When an attached NRAS answer is used, the verifier authenticates its signed
 claims and nonce, but does not bind that answer to the supplied bundle's
 device-evidence bytes.
 Nonce binding proves participation under the same challenge, not physical
-CPU/GPU co-location: an attester can relay another GPU's evidence. The verifier
+CPU/GPU co-location: an attester can relay another GPU's evidence. To accept
+only known devices, set `expected_ueids` to their UEIDs; the verified devices
+must then match that list exactly. The verifier
 checks each NRAS submodule's signed nonce rather than re-deriving NVIDIA's
 detached submodule digest. No live GPU end-to-end validation is implied by
 these interfaces.
@@ -305,10 +315,11 @@ existing generation still describes revocation status at its preparation time.
 
 In the SDK-linked Linux build (`cargo build -p attestation-api --features
 nvidia-gpu-attest --bin attestation-site-collateral`), the
-`attestation-site-collateral` tool handles the NVIDIA half of a generation
-using enrolled evidence: a bare (no `collateral` field), non-debug
-bare-metal TDX `/attest` response with `nvidia_gpu: true` and a 32-byte
-random `report_data` challenge (zero-padded to 64 bytes in the quote). Both
+`attestation-site-collateral` tool handles the NVIDIA half of a TDX generation
+using enrolled evidence: a bare (no `collateral` field, as a site-mode service
+returns it), non-debug bare-metal TDX `/attest` response requested with
+`nvidia_gpu: true` and a 32-byte random `report_data` challenge (zero-padded
+to 64 bytes in the quote). Both
 commands refuse to run with a libcurl proxy variable (`http_proxy`,
 `all_proxy`, `ALL_PROXY`) set.
 
@@ -321,13 +332,13 @@ commands refuse to run with a libcurl proxy variable (`http_proxy`,
 - `attestation-site-collateral check <GENERATION> <EVIDENCE>`: loads
   `<GENERATION>` with the service's exact site-mode startup checks
   (`local_gpu_verification = true`), verifies `<EVIDENCE>` against it with
-  no network at `prepared_at` (enforcing the generation's platform, bare
-  evidence, shipped version floors, and default GPU policy via
-  `Site::verify_evidence`), prints `{"ueids": [...]}` on pass, and exits
-  non-zero on any refusal.
+  no network at `prepared_at`, as site mode's `/verify` would (the
+  generation's platform, bare evidence, shipped version floors and the
+  default GPU policy), prints `{"ueids": [...]}` on pass, and exits non-zero
+  on any refusal.
 
 When assembling a generation file, merge Intel's four objects with the
-objects `record` printed, stamp `prepared_at` at a whole second at or after
-`record` completes (a `prepared_at` earlier than a recorded status's
-`thisUpdate` fails `Site::load`), and run `check` on the encoded file before
-shipping it.
+objects `record` printed, set `prepared_at` to a time after `record` finished
+(a `prepared_at` before a recorded status's `thisUpdate` fails the startup
+checks), and run `check` on the file before shipping it. The printed `ueids`
+can serve as a relying party's `expected_ueids`.
