@@ -100,17 +100,18 @@ vendor objects from the file `generation` names, once at startup, refuses to
 start if it is missing or invalid or its Intel objects, or with local GPU
 verification its NVIDIA objects, fail their own checks, and never fetches
 collateral. Every verdict is judged at the
-generation's preparation time. `/attest` on a TDX
-guest produces bare TDX evidence, with GPU evidence when asked, and attaches
-no collateral. `/verify` checks bare-metal TDX evidence against the
-generation, and takes GPU evidence or a GPU policy only with
+generation's preparation time. The generation is for bare-metal TDX or
+SEV-SNP. `/attest` on a guest of that platform produces bare evidence, with
+GPU evidence when asked, and attaches no collateral. `/verify` checks
+evidence of that platform against the generation, and takes GPU evidence or a GPU policy only with
 `local_gpu_verification = true`. That setting needs a build with
 `nvidia-gpu-attest`; a build without it refuses to start. Site mode answers
 422 `platform_not_allowed` (`verification_failed` in the `params` shape) to
 another platform, or to GPU evidence or a GPU policy without local GPU
 verification, and 400 to `issue_token: true` or any `collateral` field. A
 `params` request asks for GPU verification only when it sets an
-`nvidia_gpu_*` field. `/platform` reports local TDX availability. `/health`
+`nvidia_gpu_*` field. `/platform` reports whether this guest can attest as
+the generation's platform. `/health`
 reports `"mode": "stock"` or `"mode": "site"` and, in site mode, the
 generation file's SHA-256 in `generation`. See the
 [generation file](../../docs/collateral.md#site-mode).

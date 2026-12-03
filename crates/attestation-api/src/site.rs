@@ -1,4 +1,4 @@
-//! Site mode: bare-metal TDX verified against one generation of vendor
+//! Site mode: bare-metal TDX or SEV-SNP verified against one generation of vendor
 //! objects, loaded once at startup and judged at its preparation time.
 
 mod amd;
@@ -82,27 +82,20 @@ struct IntelObjects {
     objects: Vec<HeldResponse>,
 }
 
-pub(crate) fn only_tdx(platform: PlatformType) -> attestation::Result<()> {
-    if platform == PlatformType::Tdx {
-        Ok(())
-    } else {
-        Err(AttestationError::PlatformNotAllowed(format!(
-            "{platform} (site mode takes bare-metal TDX only)"
-        )))
-    }
-}
-
+/// Whether this guest can attest as `platform`, probed once per process.
 #[cfg(target_os = "linux")]
-pub(crate) fn detect_tdx() -> Result<PlatformType, ApiError> {
-    static TDX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    TDX.get_or_init(attestation::platforms::tdx::attest::is_available)
-        .then_some(PlatformType::Tdx)
-        .ok_or(ApiError::NoPlatform)
+fn can_attest_as(platform: PlatformType) -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| match platform {
+        PlatformType::Tdx => attestation::platforms::tdx::attest::is_available(),
+        PlatformType::Snp => attestation::platforms::snp::attest::is_available(),
+        _ => false,
+    })
 }
 
 impl Site {
     /// Load the generation file named in `config`, refusing a missing or
-    /// invalid one, one whose Intel objects, or with local GPU verification
+    /// invalid one, one whose Intel or AMD objects, or with local GPU verification
     /// NVIDIA objects, fail their own checks at its preparation time, or
     /// local GPU verification this build cannot do or whose SDK fails to
     /// initialize.
@@ -147,8 +140,31 @@ impl Site {
         self.held_objects
     }
 
+    /// The generation's platform, when this guest can attest as it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn detect_platform(&self) -> Result<PlatformType, ApiError> {
+        let platform = self.selection.platform();
+        if can_attest_as(platform) {
+            Ok(platform)
+        } else {
+            Err(ApiError::NoPlatform)
+        }
+    }
+
+    /// Site mode takes evidence only from the generation's bare-metal platform.
+    pub(crate) fn admit_platform(&self, platform: PlatformType) -> attestation::Result<()> {
+        let own = self.selection.platform();
+        if platform == own {
+            Ok(())
+        } else {
+            Err(AttestationError::PlatformNotAllowed(format!(
+                "{platform} (site mode takes bare-metal {own} only)"
+            )))
+        }
+    }
+
     pub(crate) fn admit_verify(&self, request: &Verification) -> Result<(), ApiError> {
-        only_tdx(request.platform)?;
+        self.admit_platform(request.platform)?;
         if request.asks_for_gpu() && !self.local_gpu_verification {
             return Err(AttestationError::PlatformNotAllowed(
                 "nvidia-gpu (this verifier is not configured for local GPU verification)".into(),
@@ -235,8 +251,16 @@ impl Generation {
 
     /// Every object, held once for every verification.
     fn selection(self) -> attestation::Result<SiteSelection> {
-        let objects = self.cpu.into_objects().into_iter().chain(self.nvidia);
-        SiteSelection::new(objects, self.prepared_at.timestamp())
+        let prepared_at = self.prepared_at.timestamp();
+        match self.cpu {
+            CpuObjects::Intel(intel) => {
+                SiteSelection::new(intel.objects.into_iter().chain(self.nvidia), prepared_at)
+            }
+            CpuObjects::Amd(amd) => {
+                let objects = amd.objects.into_iter().chain(self.nvidia);
+                SiteSelection::snp(objects, prepared_at, amd.floors)
+            }
+        }
     }
 }
 
@@ -274,15 +298,9 @@ impl CpuObjects {
                 .check(prepared_at)
                 .await
                 .with_context(|| format!("the Intel objects of the generation {}", path.display())),
-            Self::Amd(amd) => {
-                amd.check(prepared_at).with_context(|| {
-                    format!("the AMD objects of the generation {}", path.display())
-                })?;
-                anyhow::bail!(
-                    "the generation {} holds AMD objects; site mode verifies only TDX workers",
-                    path.display()
-                )
-            }
+            Self::Amd(amd) => amd
+                .check(prepared_at)
+                .with_context(|| format!("the AMD objects of the generation {}", path.display())),
         }
     }
 
@@ -290,13 +308,6 @@ impl CpuObjects {
         match self {
             Self::Intel(intel) => &intel.objects,
             Self::Amd(amd) => &amd.objects,
-        }
-    }
-
-    fn into_objects(self) -> Vec<HeldResponse> {
-        match self {
-            Self::Intel(intel) => intel.objects,
-            Self::Amd(amd) => amd.objects,
         }
     }
 }

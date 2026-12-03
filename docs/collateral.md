@@ -222,8 +222,8 @@ signed validity and version floors at the preparation time, and, with
 chain begun by then, and every status, good then for the certificate its
 URL names. It exits if any check fails.
 
-`/attest` emits bare TDX evidence, with GPU evidence when asked, and
-attaches no collateral. `/verify` returns its verdict directly and verifies
+`/attest` emits bare evidence of the generation's platform, TDX or SEV-SNP,
+with GPU evidence when asked, and attaches no collateral. `/verify` returns its verdict directly and verifies
 NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
 NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
 certificates that sign NVIDIA's statuses against the guest's clock, not the
@@ -231,8 +231,32 @@ preparation time: once they expire, a few months after NVIDIA issues them,
 GPU evidence no longer verifies against the generation. A service so
 configured refuses to start in a build without `nvidia-gpu-attest`, with a
 libcurl proxy variable set, or if NVIDIA's SDK fails to initialize.
-`/verify` answers 422 to evidence other than bare-metal TDX, and to GPU
+`/verify` answers 422 to evidence from another platform than the
+generation's, to an SEV-SNP report the generation does not cover, and to GPU
 evidence or a GPU policy without local GPU
 verification. It answers 400 to `issue_token: true` and to any `collateral`
 field. `/health` reports `"mode": "site"` and, in `generation`, the
 lowercase hex SHA-256 of the generation file's bytes.
+
+An SEV-SNP site verifier needs no more configuration than a TDX one:
+
+```toml
+[verify.site]
+generation = "/etc/attestation/generation.json"
+local_gpu_verification = false
+```
+
+A relying party sends the worker's raw report, with or without its VCEK,
+and pins the challenge and the launch digest; the site's minimum TCB applies
+whether or not the request sets `min_tcb`:
+
+```json
+{
+  "platform": "snp",
+  "evidence": { "attestation_report": "<base64 report>" },
+  "policies": { "snp": { "report_data": "<base64 challenge>", "launch_digest": ["<base64 measurement>"] } }
+}
+```
+
+A replacement chip or a firmware update that changes a chip's reported TCB
+does not verify until a new generation enrolls it.
