@@ -68,3 +68,8 @@ tempfile = { workspace = true }
 [[bin]]
 name = "loadtest"
 path = "src/bin/loadtest.rs"
+
+[[bin]]
+name = "attestation-site-collateral"
+path = "src/bin/site_collateral.rs"
+required-features = ["nvidia-gpu-attest"]

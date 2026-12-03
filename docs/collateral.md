@@ -292,3 +292,34 @@ does not verify until a new generation enrolls it. When preparing a generation,
 use a family CRL whose validity window includes `prepared_at`. After its
 `nextUpdate`, fetch a current CRL before preparing another generation. An
 existing generation still describes revocation status at its preparation time.
+
+### Preparing and checking GPU objects (`attestation-site-collateral`)
+
+In the SDK-linked Linux build (`cargo build -p attestation-api --features
+nvidia-gpu-attest --bin attestation-site-collateral`), the
+`attestation-site-collateral` tool handles the NVIDIA half of a generation
+using enrolled evidence: a bare (no `collateral` field), non-debug
+bare-metal TDX `/attest` response with `nvidia_gpu: true` and a 32-byte
+random `report_data` challenge (zero-padded to 64 bytes in the quote). Both
+commands refuse to run with a libcurl proxy variable (`http_proxy`,
+`all_proxy`, `ALL_PROXY`) set.
+
+- `attestation-site-collateral record <EVIDENCE>`: authenticates the TDX
+  quote offline, runs NVIDIA's SDK while forwarding RIM and status requests
+  only to `https://rim.attestation.nvidia.com` and
+  `https://ocsp.ndis.nvidia.com` without redirects, verifies the evidence
+  again offline from the recorded objects alone, and prints
+  `{"objects": [...], "ueids": [...]}` to stdout.
+- `attestation-site-collateral check <GENERATION> <EVIDENCE>`: loads
+  `<GENERATION>` with the service's exact site-mode startup checks
+  (`local_gpu_verification = true`), verifies `<EVIDENCE>` against it with
+  no network at `prepared_at` (enforcing the generation's platform, bare
+  evidence, shipped version floors, and default GPU policy via
+  `Site::verify_evidence`), prints `{"ueids": [...]}` on pass, and exits
+  non-zero on any refusal.
+
+When assembling a generation file, merge Intel's four objects with the
+objects `record` printed, stamp `prepared_at` at a whole second at or after
+`record` completes (a `prepared_at` earlier than a recorded status's
+`thisUpdate` fails `Site::load`), and run `check` on the encoded file before
+shipping it.
