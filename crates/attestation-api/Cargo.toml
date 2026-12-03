@@ -38,11 +38,8 @@ toml = { workspace = true }
 p256 = { workspace = true, features = ["jwk", "ecdsa"] }
 subtle = { workspace = true }
 
-# HTTP client (loadtest). Pinned directly (not `workspace = true`) so
-# default-features=false takes effect — drops reqwest's default `default-tls`
-# (native-tls → openssl-sys), which breaks the static-musl build and is
-# redundant with rustls. Matches the `attestation` crate's reqwest line.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# HTTP client (loadtest).
+reqwest = { workspace = true, features = ["rustls", "json"] }
 
 # CLI & logging
 clap = { workspace = true }

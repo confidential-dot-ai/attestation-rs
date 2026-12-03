@@ -220,8 +220,9 @@ impl Upstream {
     }
 }
 
+/// Trusts only the bundled roots, like every client in this crate.
 fn build_client(https_only: bool) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::collateral::vendor::client_builder()
         .https_only(https_only)
         .no_proxy()
         .redirect(Policy::none())
@@ -551,6 +552,27 @@ mod tests {
             .unwrap();
         out[at] = tag;
         out
+    }
+
+    /// The client trusts only the bundled roots, so it refuses the test CA,
+    /// but only after sending its X25519MLKEM768 key share.
+    #[tokio::test]
+    async fn the_client_sends_an_x25519mlkem768_key_share_first() {
+        let (port, _, server) = crate::collateral::vendor::pq_only_server();
+        let err = build_client(true)
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(
+            server.join().unwrap(),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
     }
 
     #[test]

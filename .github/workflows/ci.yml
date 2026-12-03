@@ -32,6 +32,13 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - run: cargo fmt --all -- --check
+      # Checks the features rustls is built with. Cargo.lock still lists ring as
+      # an optional dependency of quinn-proto and rustls-webpki that no build enables.
+      - name: rustls uses aws-lc-rs and prefers X25519MLKEM768
+        run: |
+          features=$(cargo tree --locked --workspace --all-features --target all -e features -i rustls --prefix none)
+          if grep -E '^rustls feature "ring"' <<<"$features"; then exit 1; fi
+          grep -E '^rustls feature "prefer-post-quantum"' <<<"$features"
       - run: cargo check --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
 

@@ -166,6 +166,99 @@ pub(crate) fn allowed(url: &str) -> bool {
     }
 }
 
+/// A client builder that trusts only the bundled Mozilla roots, as reqwest
+/// 0.12 did. Every client in this crate starts here: reqwest 0.13's default
+/// reads the OS store and fails to build, even for plain HTTP, on hosts and
+/// guests without a CA bundle.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    static ROOTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|der| reqwest::Certificate::from_der(der).expect("bundled root"))
+            .collect()
+    });
+    reqwest::Client::builder().tls_certs_only(roots.iter().cloned())
+}
+
+/// The key-exchange group and handshake kind a test server saw.
+#[cfg(test)]
+pub(crate) type Handshake = (Option<rustls::NamedGroup>, Option<rustls::HandshakeKind>);
+
+/// A one-connection TLS 1.3 server on 127.0.0.1 that accepts only
+/// X25519MLKEM768, so a classical client fails the handshake and one that
+/// offers the group without a key share for it needs a HelloRetryRequest.
+/// Returns its port, the CA that signed its certificate, and the group and
+/// handshake kind it saw, known even when the client then rejects the CA.
+#[cfg(test)]
+pub(crate) fn pq_only_server() -> (
+    u16,
+    reqwest::Certificate,
+    std::thread::JoinHandle<Handshake>,
+) {
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    use rustls::pki_types::PrivateKeyDer;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .signed_by(&key, &ca, &ca_key)
+        .unwrap();
+
+    let provider = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    };
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        while tls.is_handshaking() {
+            if tls.complete_io(&mut tcp).is_err() {
+                break;
+            }
+        }
+        let seen = (
+            tls.negotiated_key_exchange_group().map(|g| g.name()),
+            tls.handshake_kind(),
+        );
+        if tls.is_handshaking() {
+            return seen;
+        }
+        let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return seen,
+                Ok(_) if request.len() > 8192 => return seen,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        // A failed write shows up as the client's error.
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        seen
+    });
+    let ca = reqwest::Certificate::from_der(ca.der()).unwrap();
+    (port, ca, server)
+}
+
 pub(crate) struct Vendor {
     /// HTTPS only.
     client: reqwest::Client,
@@ -183,7 +276,7 @@ pub(crate) struct Vendor {
 impl Vendor {
     pub(crate) fn new() -> Self {
         let client = |https_only| {
-            reqwest::Client::builder()
+            client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
@@ -546,6 +639,56 @@ mod tests {
         assert_eq!(
             percent_decode(encoded),
             "-----BEGIN CERTIFICATE-----\nMIIB+zCC\n-----END CERTIFICATE-----\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_refuses_a_ca_outside_the_bundled_roots() {
+        let (port, _, server) = pq_only_server();
+        let err = client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        // The handshake got past key exchange, so only the trust anchor differs
+        // from the passing request in the test below.
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(
+            server.join().unwrap(),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_sends_an_x25519mlkem768_key_share_first() {
+        let (port, ca, server) = pq_only_server();
+        let client = client_builder()
+            .tls_certs_merge([ca])
+            .no_proxy()
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            server.join().unwrap(),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+        assert_eq!(
+            rustls::crypto::aws_lc_rs::default_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
         );
     }
 
