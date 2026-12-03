@@ -18,7 +18,7 @@ use crate::platforms::nvidia_gpu::verify::verify_cert_signature;
 const DSIG: &str = "http://www.w3.org/2000/09/xmldsig#";
 
 /// A RIM service answer is about 28 KB.
-const MAX_RIM_BYTES: usize = 256 << 10;
+pub(super) const MAX_RIM_BYTES: usize = 256 << 10;
 
 /// A B200 RIM has about 170 nodes.
 const MAX_NODES: u32 = 4096;
@@ -83,6 +83,16 @@ pub(crate) struct NvidiaSignedRim {
 impl NvidiaSignedRim {
     /// `rim`, a RIM service answer exactly as served to NVIDIA's SDK.
     pub(crate) fn of(rim: &[u8]) -> Result<Self> {
+        Self::parse(rim, None)
+    }
+
+    /// `rim`, a RIM service answer whose `id` must equal `expected_id`.
+    #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+    pub(super) fn of_expected_id(expected_id: &str, rim: &[u8]) -> Result<Self> {
+        Self::parse(rim, Some(expected_id))
+    }
+
+    fn parse(rim: &[u8], expected_id: Option<&str>) -> Result<Self> {
         if rim.len() > MAX_RIM_BYTES {
             return Err(refused(format!("a RIM over {MAX_RIM_BYTES} bytes")));
         }
@@ -90,6 +100,12 @@ impl NvidiaSignedRim {
             serde_json::from_slice(rim).map_err(|e| refused(format!("unreadable RIM: {e}")))?;
         let id: String = answer.id.escape_default().take(MAX_ID_SHOWN).collect();
         let refuse = |why: String| refused(format!("RIM {id}: {why}"));
+        if let Some(expected) = expected_id {
+            if answer.id != expected {
+                let shown: String = expected.escape_default().take(MAX_ID_SHOWN).collect();
+                return Err(refuse(format!("expected id {shown}")));
+            }
+        }
         let xml = STANDARD
             .decode(&answer.rim)
             .map_err(|e| refuse(e.to_string()))?;

@@ -8,6 +8,9 @@ use crate::error::Result;
 pub(crate) const NVIDIA_RIM_SERVICE: &str = "https://rim.attestation.nvidia.com";
 /// The path NVIDIA's RIM service, and the loopback listener, serve RIMs under.
 pub(crate) const RIM_PATH: &str = "/v1/rim/";
+/// NVIDIA's certificate status responder, reached over HTTPS when recording.
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+pub(crate) const NVIDIA_OCSP_RESPONDER: &str = "https://ocsp.ndis.nvidia.com";
 /// Where a site stores NVIDIA's status for a certificate: the responder the
 /// SDK asks by default, then the certificate's id.
 pub(crate) const STATUS_URL_PREFIX: &str = "https://ocsp.ndis.nvidia.com#cert-id=";

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::io::Read;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -48,13 +49,34 @@ pub(crate) struct Record {
     pub first_refusal: Option<String>,
 }
 
-/// The SDK sends a request's headers as soon as it connects.
+/// The SDK sends a request's headers and body as soon as it connects.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Verifications whose work may run at once, each on a thread of its own
 /// until the work returns. A verification waits here for one to finish.
 const MAX_WORKERS: usize = 64;
 static WORKERS: Semaphore = Semaphore::const_new(MAX_WORKERS);
+
+/// Answers already-authorized, already-parsed RIM and certificate-status
+/// requests for [`serve_during`]. Methods may run concurrently and must
+/// enforce their own I/O timeouts; returning `Err` replies 404 and records the
+/// first refusal.
+pub(super) trait AnswerBackend: Send + Sync + 'static {
+    /// Validated RIM body and claims for `id` (already checked by [`is_rim_id`]).
+    fn rim(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = std::result::Result<(Bytes, NvidiaSignedRim), String>> + Send;
+
+    /// Validated status body and claims for `cert_id`, parsed from the raw OCSP
+    /// POST `request` (at most [`MAX_REQUEST_BYTES`]).
+    fn status(
+        &self,
+        cert_id: CertIdDigest,
+        request: Bytes,
+    ) -> impl Future<Output = std::result::Result<(Bytes, ClaimedStatus), String>> + Send;
+}
 
 /// Run `work` on a thread of its own, given the URL of a loopback listener that
 /// answers it from the bodies the caller supplied to `store`, judging each
@@ -69,7 +91,19 @@ where
     W: FnOnce(&str) -> T + Send + 'static,
 {
     // INVARIANT: only caller-held RIMs, all checked first: the SDK trusts any key a RIM names.
-    let answers = Arc::new(Answers::new(store, now, random_token()?)?);
+    serve_during(HeldAnswers::new(store, now)?, work).await
+}
+
+/// Run `work` on a worker thread (bounded by [`WORKERS`]), passing the base URL
+/// `http://127.0.0.1:<port>/<token>` of a loopback listener backed by `backend`.
+/// Serves until `work` returns, even if this future is dropped first.
+pub(super) async fn serve_during<B, T, W>(backend: B, work: W) -> Result<(T, Record)>
+where
+    B: AnswerBackend,
+    T: Send + 'static,
+    W: FnOnce(&str) -> T + Send + 'static,
+{
+    let answers = Arc::new(Answers::new(backend, random_token()?));
     let socket = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| refused(format!("loopback listener: {e}")))?;
@@ -102,10 +136,10 @@ where
     Ok((result, record))
 }
 
-async fn answer_until(
+async fn answer_until<B: AnswerBackend>(
     mut work_done: oneshot::Receiver<()>,
     socket: TcpListener,
-    answers: Arc<Answers>,
+    answers: Arc<Answers<B>>,
 ) -> Record {
     let mut connections = JoinSet::new();
     loop {
@@ -142,33 +176,20 @@ fn random_token() -> Result<String> {
     Ok(hex::encode(token))
 }
 
-struct Answers {
+struct Answers<B> {
     /// The path every request the SDK sends starts with: `/` and the token.
     under: String,
-    rims: HashMap<String, (Bytes, NvidiaSignedRim)>,
-    held: HeldBodies,
-    now: i64,
+    backend: B,
     record: Mutex<Record>,
 }
 
-impl Answers {
-    /// Answers from the bodies `store` holds, once each RIM among them passes,
-    /// to requests under `/{token}`.
-    fn new(store: &Store, now: i64, token: String) -> Result<Self> {
-        let held = store.held_bodies();
-        let prefix = rim_url("");
-        let rims = held.under(&prefix).map(|(url, body)| {
-            let rim = NvidiaSignedRim::of(body)?;
-            Ok((url.to_string(), (Bytes::copy_from_slice(body), rim)))
-        });
-        let rims = rims.collect::<Result<_>>()?;
-        Ok(Self {
+impl<B: AnswerBackend> Answers<B> {
+    fn new(backend: B, token: String) -> Self {
+        Self {
             under: format!("/{token}"),
-            rims,
-            held,
-            now,
+            backend,
             record: Mutex::default(),
-        })
+        }
     }
 
     async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -179,7 +200,9 @@ impl Answers {
         let path = path.to_string();
         let answer = match (&method, path.as_str()) {
             _ if request.uri().query().is_some() => Err(format!("unexpected query in {path}")),
-            (&Method::GET, rim) if rim.starts_with(RIM_PATH) => self.rim(&rim[RIM_PATH.len()..]),
+            (&Method::GET, rim) if rim.starts_with(RIM_PATH) => {
+                self.rim(&rim[RIM_PATH.len()..]).await
+            }
             (&Method::POST, "") => self.status(request.into_body()).await,
             _ => Err(format!("unexpected request {method} {path}")),
         };
@@ -196,43 +219,32 @@ impl Answers {
         }
     }
 
-    fn rim(&self, id: &str) -> std::result::Result<Served, String> {
+    async fn rim(&self, id: &str) -> std::result::Result<Served, String> {
         if !is_rim_id(id) {
             return Err(format!("unexpected RIM id {id:?}"));
         }
-        let url = rim_url(id);
-        let (body, rim) = self
-            .rims
-            .get(&url)
-            .ok_or_else(|| format!("the verifier holds no RIM {id}"))?;
+        let (body, rim) = self.backend.rim(id).await?;
         Ok(Served {
-            url,
-            body: body.clone(),
-            claims: Claims::Rim(*rim),
+            url: rim_url(id),
+            body,
+            claims: Claims::Rim(rim),
         })
     }
 
-    /// The held status for the one certificate `request` asks about, when it
-    /// is good for that certificate at the verification time.
     async fn status(&self, request: Incoming) -> std::result::Result<Served, String> {
-        let request = Limited::new(request, MAX_REQUEST_BYTES)
-            .collect()
-            .await
-            .map_err(|e| format!("unreadable status request: {e}"))?
-            .to_bytes();
-        let cert_id = CertIdDigest::of_request(&request).map_err(|e| e.to_string())?;
-        let url = cert_id.status_url();
-        let body = self
-            .held
-            .get(&url)
-            .ok_or_else(|| format!("the verifier holds no status for {url}"))?;
-        let status = ClaimedStatus::parse(body, cert_id).map_err(|e| format!("{url}: {e}"))?;
-        status
-            .check_at(self.now)
-            .map_err(|e| format!("{url}: {e}"))?;
+        let collected = tokio::time::timeout(
+            BODY_READ_TIMEOUT,
+            Limited::new(request, MAX_REQUEST_BYTES).collect(),
+        )
+        .await
+        .map_err(|_| "status request body timed out".to_string())?
+        .map_err(|e| format!("unreadable status request: {e}"))?
+        .to_bytes();
+        let cert_id = CertIdDigest::of_request(&collected).map_err(|e| e.to_string())?;
+        let (body, status) = self.backend.status(cert_id, collected).await?;
         Ok(Served {
-            url,
-            body: Bytes::copy_from_slice(body),
+            url: cert_id.status_url(),
+            body,
             claims: Claims::Status(status),
         })
     }
@@ -251,6 +263,53 @@ impl Answers {
 
     fn lock_record(&self) -> MutexGuard<'_, Record> {
         self.record.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct HeldAnswers {
+    rims: HashMap<String, (Bytes, NvidiaSignedRim)>,
+    held: HeldBodies,
+    now: i64,
+}
+
+impl HeldAnswers {
+    /// Answers from the bodies `store` holds, once each RIM among them passes.
+    fn new(store: &Store, now: i64) -> Result<Self> {
+        let held = store.held_bodies();
+        let prefix = rim_url("");
+        let rims = held.under(&prefix).map(|(url, body)| {
+            let rim = NvidiaSignedRim::of(body)?;
+            Ok((url.to_string(), (Bytes::copy_from_slice(body), rim)))
+        });
+        let rims = rims.collect::<Result<_>>()?;
+        Ok(Self { rims, held, now })
+    }
+}
+
+impl AnswerBackend for HeldAnswers {
+    async fn rim(&self, id: &str) -> std::result::Result<(Bytes, NvidiaSignedRim), String> {
+        let (body, rim) = self
+            .rims
+            .get(&rim_url(id))
+            .ok_or_else(|| format!("the verifier holds no RIM {id}"))?;
+        Ok((body.clone(), *rim))
+    }
+
+    async fn status(
+        &self,
+        cert_id: CertIdDigest,
+        _request: Bytes,
+    ) -> std::result::Result<(Bytes, ClaimedStatus), String> {
+        let url = cert_id.status_url();
+        let body = self
+            .held
+            .get(&url)
+            .ok_or_else(|| format!("the verifier holds no status for {url}"))?;
+        let status = ClaimedStatus::parse(body, cert_id).map_err(|e| format!("{url}: {e}"))?;
+        status
+            .check_at(self.now)
+            .map_err(|e| format!("{url}: {e}"))?;
+        Ok((Bytes::copy_from_slice(body), status))
     }
 }
 
