@@ -153,7 +153,7 @@ where
 async fn get_imds_certs() -> Result<ImdsCertificates> {
     // Same budget as the az_tdx IMDS call, which this one previously lacked
     // entirely: without a timeout a stalled connect blocks evidence generation.
-    let client = reqwest::Client::builder()
+    let client = crate::collateral::vendor::client_builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .build()

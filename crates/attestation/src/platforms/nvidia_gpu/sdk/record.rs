@@ -220,6 +220,7 @@ impl Upstream {
     }
 }
 
+/// Trusts only the bundled roots, like every client in this crate.
 fn build_client(https_only: bool) -> Result<reqwest::Client> {
     crate::collateral::vendor::client_builder()
         .https_only(https_only)

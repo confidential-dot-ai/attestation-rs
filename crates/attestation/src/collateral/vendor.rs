@@ -166,13 +166,19 @@ pub(crate) fn allowed(url: &str) -> bool {
     }
 }
 
-/// A client builder that trusts the bundled Mozilla roots rather than the
-/// OS store, so hosts and guests without a CA bundle still reach the vendors.
+/// A client builder that trusts only the bundled Mozilla roots, as reqwest
+/// 0.12 did. Every client in this crate starts here: reqwest 0.13's default
+/// reads the OS store and fails to build, even for plain HTTP, on hosts and
+/// guests without a CA bundle.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .map(|der| reqwest::Certificate::from_der(der).expect("bundled root"));
-    reqwest::Client::builder().tls_certs_only(roots)
+    static ROOTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|der| reqwest::Certificate::from_der(der).expect("bundled root"))
+            .collect()
+    });
+    reqwest::Client::builder().tls_certs_only(roots.iter().cloned())
 }
 
 /// The key-exchange group and handshake kind a test server saw.
@@ -241,6 +247,7 @@ pub(crate) fn pq_only_server() -> (
         while !request.ends_with(b"\r\n\r\n") {
             match stream.read(&mut buf) {
                 Ok(0) | Err(_) => return seen,
+                Ok(_) if request.len() > 8192 => return seen,
                 Ok(n) => request.extend_from_slice(&buf[..n]),
             }
         }
