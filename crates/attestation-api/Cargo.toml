@@ -38,10 +38,8 @@ toml = { workspace = true }
 p256 = { workspace = true, features = ["jwk", "ecdsa"] }
 subtle = { workspace = true }
 
-# HTTP client (loadtest). Pinned directly (not `workspace = true`) so
-# default-features=false takes effect. Matches the `attestation` crate's
-# reqwest line.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# HTTP client (loadtest).
+reqwest = { workspace = true, features = ["rustls", "json"] }
 
 # CLI & logging
 clap = { workspace = true }

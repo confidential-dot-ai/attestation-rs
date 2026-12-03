@@ -553,6 +553,27 @@ mod tests {
         out
     }
 
+    /// The client trusts only the bundled roots, so it refuses the test CA,
+    /// but only after sending its X25519MLKEM768 key share.
+    #[tokio::test]
+    async fn the_client_sends_an_x25519mlkem768_key_share_first() {
+        let (port, _, server) = crate::collateral::vendor::pq_only_server();
+        let err = build_client(true)
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+        assert_eq!(
+            server.join().unwrap(),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+    }
+
     #[test]
     fn production_upstream_targets_only_nvidia_over_https() {
         let upstream = Upstream::nvidia().unwrap();
