@@ -9,6 +9,8 @@ pub(crate) mod ffi;
 pub(crate) mod findings;
 #[cfg(target_os = "linux")]
 pub(crate) mod listener;
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+mod record;
 mod rim;
 mod selection;
 pub(crate) mod status;
