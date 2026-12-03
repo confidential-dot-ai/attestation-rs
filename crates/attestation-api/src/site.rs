@@ -193,6 +193,26 @@ impl Site {
             .await??;
         Ok(VerifyResponse::without_token(verified))
     }
+
+    /// Verify `evidence` against the loaded generation at its preparation time,
+    /// enforcing the same local GPU verification gate as `/verify`.
+    pub async fn verify_evidence(
+        &self,
+        evidence: &[u8],
+        policies: &attestation::Policies,
+    ) -> attestation::Result<attestation::Verified> {
+        if !self.local_gpu_verification {
+            let envelope: attestation::AttestationEvidence = serde_json::from_slice(evidence)
+                .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?;
+            if policies.gpu.is_some() || envelope.nvidia_gpu.is_some() {
+                return Err(AttestationError::PlatformNotAllowed(
+                    "nvidia-gpu (this verifier is not configured for local GPU verification)"
+                        .into(),
+                ));
+            }
+        }
+        attestation::verify_with_site_selection(evidence, policies, &self.selection).await
+    }
 }
 
 /// The bytes of the regular file at `path`, refused over [`MAX_GENERATION_BYTES`].
