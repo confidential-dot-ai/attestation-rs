@@ -252,9 +252,15 @@ without grace, at or above its version floor, and revokes the ASK of no
 enrolled VCEK.
 
 `/attest` emits bare evidence of the generation's platform, TDX or SEV-SNP,
-with GPU evidence when asked. For SNP, the collector requests the signed
-report without reading a host certificate table; the verifier uses the
-VCEK from the generation. `/attest` attaches no collateral. `/verify` returns its verdict directly and verifies
+with GPU evidence when asked and no attached collateral. For SNP it requests the signed report from
+`/dev/sev-guest` if present. Otherwise it writes the challenge to ConfigFS
+TSM's `inblob` and reads the report from `outblob`, without reading `auxblob`.
+Neither path attaches a certificate; the verifier uses the enrolled VCEK.
+If the report is not 1184 bytes, names a signer other than a VCEK, or masks
+the chip ID, `/attest` returns HTTP 422 (`verification_failed`) instead of
+evidence. It does not retry with a host certificate.
+
+`/verify` returns its verdict directly and verifies
 NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
 NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
 certificates that sign NVIDIA's statuses against the guest's clock, not the
