@@ -3,7 +3,8 @@
 [![CI](https://github.com/confidential-dot-ai/attestation-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/confidential-dot-ai/attestation-rs/actions/workflows/ci.yml)
 
 One Rust interface to generate and verify attestation evidence across AMD
-SEV-SNP, Intel TDX, Azure, GCP and dstack. Check vendor signatures, bind evidence
+SEV-SNP, Intel TDX, Azure, GCP and dstack, and NVIDIA GPUs in confidential
+computing (CC) mode. Check vendor signatures, bind evidence
 to a fresh challenge, and match workload measurements against your policy.
 Use the library directly, verify in a browser with WebAssembly, or integrate
 through the CLI and HTTP service.
@@ -23,6 +24,9 @@ collateral against built-in vendor roots; a shared cache supports hosts and site
 | GCP SEV-SNP (non-vTPM) | Yes | Yes | Yes |
 | GCP TDX (non-vTPM) | Yes | Yes | Yes |
 | Dstack TDX | Yes | Yes | Yes |
+| NVIDIA Hopper GPU (CC mode) | Yes | Yes | No |
+| NVIDIA Blackwell GPU (CC mode) | Yes | Yes | No |
+| NVIDIA NVSwitch (LS10) | Yes | Yes | No |
 
 This is the library's platform matrix. The six CPU platform features are enabled
 by default; add `dstack` for its TDX socket integration. Generation needs the
@@ -30,11 +34,13 @@ by default; add `dstack` for its TDX socket integration. Generation needs the
 [WASM harness](crates/attestation-wasm/README.md) includes all seven verifiers.
 See each interface guide for its exposed platforms and build features.
 
-**NVIDIA GPUs:** add `nvidia-gpu` for portable verification of GPU bundles
-alongside CPU evidence. Collection uses `nvidia-gpu-attest`, NVIDIA's SDK and
-`libnvat` on a compatible guest. The CLI and HTTP API support GPU verification;
-the JS harness focuses on CPU evidence. See the [GPU workflow and trust
-boundaries](docs/collateral.md#nvidia-gpu).
+**NVIDIA GPUs:** GPU and NVSwitch evidence travels with the CPU evidence of
+the same guest and is bound to its challenge. Add `nvidia-gpu` to verify it,
+through NVIDIA's attestation service (NRAS) or, for GPUs, locally with
+NVIDIA's SDK from held collateral. Collection uses `nvidia-gpu-attest`,
+NVIDIA's SDK and `libnvat` on a guest with CC-mode GPUs. The CLI and HTTP API
+support GPU verification; the WASM harness verifies CPU evidence only. See the
+[GPU workflow and trust boundaries](docs/collateral.md#nvidia-gpu).
 
 ## Verify evidence in Rust
 
