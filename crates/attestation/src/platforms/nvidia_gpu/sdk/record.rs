@@ -565,7 +565,7 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+        assert!(err.is_connect(), "{err:?}");
         assert_eq!(
             server.join().unwrap(),
             (

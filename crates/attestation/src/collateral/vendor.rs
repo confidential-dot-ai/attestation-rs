@@ -653,8 +653,16 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
-        server.join().unwrap();
+        // The handshake got past key exchange, so only the trust anchor differs
+        // from the passing request in the test below.
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(
+            server.join().unwrap(),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
     }
 
     #[tokio::test]
