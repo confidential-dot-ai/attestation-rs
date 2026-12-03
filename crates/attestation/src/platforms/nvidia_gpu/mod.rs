@@ -79,6 +79,8 @@ pub(crate) mod local;
 
 pub use local::init_sdk;
 pub use provider::{jwks_url_for_endpoint, Jwks, JwksKey, NrasRequest};
+#[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+pub use sdk::record::{record_site_gpu_collateral, RecordedGpuCollateral};
 pub use site::{check_selected_gpu_collateral, is_site_gpu_collateral};
 pub(crate) use verify::gather_bundle;
 pub use verify::GpuCollateralSet;

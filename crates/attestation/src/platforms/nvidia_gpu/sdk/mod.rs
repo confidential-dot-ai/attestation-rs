@@ -10,7 +10,7 @@ pub(crate) mod findings;
 #[cfg(target_os = "linux")]
 pub(crate) mod listener;
 #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
-mod record;
+pub(super) mod record;
 mod rim;
 mod selection;
 pub(crate) mod status;
@@ -159,7 +159,7 @@ pub(crate) mod local {
         Ok((result, collateral_used(store, record, &findings, now)))
     }
 
-    fn served_rims(record: &Record) -> Vec<NvidiaSignedRim> {
+    pub(super) fn served_rims(record: &Record) -> Vec<NvidiaSignedRim> {
         let claims = record.served.iter().map(|served| &served.claims);
         let rims = claims.filter_map(|claims| match claims {
             Claims::Rim(rim) => Some(*rim),
