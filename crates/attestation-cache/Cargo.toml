@@ -23,5 +23,5 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio-vsock = "0.7"
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tempfile = { workspace = true }

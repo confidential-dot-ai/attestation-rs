@@ -221,7 +221,7 @@ impl Upstream {
 }
 
 fn build_client(https_only: bool) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::collateral::vendor::client_builder()
         .https_only(https_only)
         .no_proxy()
         .redirect(Policy::none())

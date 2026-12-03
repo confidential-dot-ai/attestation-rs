@@ -166,6 +166,15 @@ pub(crate) fn allowed(url: &str) -> bool {
     }
 }
 
+/// A client builder that trusts the bundled Mozilla roots rather than the
+/// OS store, so hosts and guests without a CA bundle still reach the vendors.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der).expect("bundled root"));
+    reqwest::Client::builder().tls_certs_only(roots)
+}
+
 pub(crate) struct Vendor {
     /// HTTPS only.
     client: reqwest::Client,
@@ -183,7 +192,7 @@ pub(crate) struct Vendor {
 impl Vendor {
     pub(crate) fn new() -> Self {
         let client = |https_only| {
-            reqwest::Client::builder()
+            client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
@@ -546,6 +555,79 @@ mod tests {
         assert_eq!(
             percent_decode(encoded),
             "-----BEGIN CERTIFICATE-----\nMIIB+zCC\n-----END CERTIFICATE-----\n"
+        );
+    }
+
+    /// The server accepts only X25519MLKEM768, so a classical client fails
+    /// the handshake, and one that offers the group without a key share for
+    /// it needs a HelloRetryRequest.
+    #[tokio::test]
+    async fn the_client_sends_an_x25519mlkem768_key_share_first() {
+        use rustls::crypto::{aws_lc_rs, CryptoProvider};
+        use rustls::pki_types::PrivateKeyDer;
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+
+        let provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "connection closed before the request ended");
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let group = tls.negotiated_key_exchange_group().map(|g| g.name());
+            (group, tls.handshake_kind())
+        });
+
+        let client = client_builder()
+            .tls_certs_merge([reqwest::Certificate::from_der(ca.der()).unwrap()])
+            .no_proxy()
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        let (group, kind) = server.join().unwrap();
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(kind, Some(rustls::HandshakeKind::Full));
+        assert_eq!(
+            aws_lc_rs::default_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
         );
     }
 
