@@ -2,16 +2,15 @@
 //! objects, loaded once at startup and judged at its preparation time.
 
 mod amd;
+mod intel;
+mod nvidia;
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context as _};
-use attestation::collateral::{Collateral, Fmspc, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
-use attestation::platforms::nvidia_gpu::is_site_gpu_collateral;
 use attestation::{
     AttachedCollateral, AttestationError, HeldResponse, PlatformType, SiteSelection, SnpSiteFloors,
 };
@@ -20,6 +19,8 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
 use self::amd::{AmdKind, AmdObjects};
+use self::intel::{IntelKind, IntelObjects};
+use self::nvidia::NvidiaObjects;
 use crate::admission::Admission;
 use crate::api::verify::{Verification, VerifyResponse};
 use crate::error::ApiError;
@@ -66,20 +67,13 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SnpSiteF
 struct Generation {
     prepared_at: DateTime<Utc>,
     cpu: CpuObjects,
-    nvidia: Vec<HeldResponse>,
+    nvidia: NvidiaObjects,
 }
 
 /// The objects of the one CPU vendor a generation is for.
 enum CpuObjects {
     Intel(IntelObjects),
     Amd(AmdObjects),
-}
-
-/// Intel's four objects, and the platform they are for.
-struct IntelObjects {
-    fmspc: Fmspc,
-    ca: PckCa,
-    objects: Vec<HeldResponse>,
 }
 
 /// Whether this guest can attest as `platform`, probed once per process and platform.
@@ -114,14 +108,15 @@ impl Site {
         let prepared_at = generation.prepared_at;
         generation.cpu.check(prepared_at.timestamp(), path).await?;
         if config.local_gpu_verification {
-            generation.check_nvidia().with_context(|| {
+            let prepared_at = prepared_at.timestamp();
+            generation.nvidia.check(prepared_at).with_context(|| {
                 format!("the NVIDIA objects of the generation {}", path.display())
             })?;
         }
         let site = Self {
             local_gpu_verification: config.local_gpu_verification,
             digest: hex::encode(Sha256::digest(&bytes)),
-            held_objects: (generation.cpu.objects().len() + generation.nvidia.len()) as u64,
+            held_objects: (generation.cpu.objects().len() + generation.nvidia.objects.len()) as u64,
             selection: generation.selection()?,
         };
         tracing::info!(
@@ -222,21 +217,15 @@ impl Generation {
             "over {MAX_OBJECTS} objects"
         );
         let (mut intel, mut amd, mut nvidia) = (Vec::new(), Vec::new(), Vec::new());
-        let mut nvidia_urls = HashSet::new();
         for object in file.objects {
             let (kind, response) = held(object)?;
             match kind {
                 Kind::Intel(kind) => intel.push((kind, response)),
                 Kind::Amd(kind) => amd.push((kind, response)),
-                Kind::Nvidia => {
-                    ensure!(
-                        nvidia_urls.insert(response.0.clone()),
-                        "duplicate NVIDIA object"
-                    );
-                    nvidia.push(response);
-                }
+                Kind::Nvidia => nvidia.push(response),
             }
         }
+        let nvidia = NvidiaObjects::new(nvidia)?;
         Ok(Self {
             prepared_at: file.prepared_at,
             cpu: CpuObjects::select(intel, amd, file.snp_min_tcb, file.prepared_at)?,
@@ -244,21 +233,16 @@ impl Generation {
         })
     }
 
-    /// NVIDIA's RIMs and statuses, at the preparation time.
-    fn check_nvidia(&self) -> attestation::Result<()> {
-        let prepared_at = self.prepared_at.timestamp();
-        attestation::platforms::nvidia_gpu::check_selected_gpu_collateral(&self.nvidia, prepared_at)
-    }
-
     /// Every object, held once for every verification.
     fn selection(self) -> attestation::Result<SiteSelection> {
         let prepared_at = self.prepared_at.timestamp();
         match self.cpu {
             CpuObjects::Intel(intel) => {
-                SiteSelection::new(intel.objects.into_iter().chain(self.nvidia), prepared_at)
+                let objects = intel.objects.into_iter().chain(self.nvidia.objects);
+                SiteSelection::new(objects, prepared_at)
             }
             CpuObjects::Amd(amd) => {
-                let objects = amd.objects.into_iter().chain(self.nvidia);
+                let objects = amd.objects.into_iter().chain(self.nvidia.objects);
                 SiteSelection::snp(objects, prepared_at, amd.floors)
             }
         }
@@ -313,42 +297,6 @@ impl CpuObjects {
     }
 }
 
-impl IntelObjects {
-    /// Each of Intel's four kinds of object exactly once.
-    fn new(objects: Vec<(IntelKind, HeldResponse)>) -> anyhow::Result<Self> {
-        let mut kinds = HashSet::new();
-        let (mut fmspc, mut ca) = (None, None);
-        for (kind, _) in &objects {
-            ensure!(
-                kinds.insert(std::mem::discriminant(kind)),
-                "duplicate Intel object"
-            );
-            match *kind {
-                IntelKind::TcbInfo(id) => fmspc = Some(id),
-                IntelKind::PckCrl(issuer) => ca = Some(issuer),
-                IntelKind::QeIdentity | IntelKind::RootCrl => {}
-            }
-        }
-        ensure!(kinds.len() == INTEL_KINDS, "missing Intel object");
-        Ok(Self {
-            fmspc: fmspc.context("missing TCB Info")?,
-            ca: ca.context("missing PCK CRL")?,
-            objects: objects.into_iter().map(|(_, response)| response).collect(),
-        })
-    }
-
-    /// Intel's four objects, their signers and CRLs, at the preparation time.
-    async fn check(&self, prepared_at: i64) -> attestation::Result<()> {
-        attestation::check_selected_tdx_collateral(
-            self.fmspc,
-            self.ca,
-            self.objects.clone(),
-            prepared_at,
-        )
-        .await
-    }
-}
-
 /// `object` as the verifier holds it, and its kind, if a generation may carry it.
 fn held(object: AttachedCollateral) -> anyhow::Result<(Kind, HeldResponse)> {
     let Some((kind, url)) = classify(&object.url) else {
@@ -362,8 +310,6 @@ fn held(object: AttachedCollateral) -> anyhow::Result<(Kind, HeldResponse)> {
     Ok((kind, (url, object.body, object.issuer_chain)))
 }
 
-const INTEL_KINDS: usize = 4;
-
 #[derive(Clone, Copy)]
 enum Kind {
     Intel(IntelKind),
@@ -371,59 +317,30 @@ enum Kind {
     Nvidia,
 }
 
-#[derive(Clone, Copy)]
-enum IntelKind {
-    TcbInfo(Fmspc),
-    QeIdentity,
-    PckCrl(PckCa),
-    RootCrl,
-}
-
 impl Kind {
     fn issuer_chain_is_valid(self, chain: Option<&str>) -> bool {
         match self {
-            Kind::Intel(IntelKind::TcbInfo(_) | IntelKind::QeIdentity | IntelKind::PckCrl(_)) => {
-                chain.is_some_and(|chain| !chain.is_empty())
-            }
-            Kind::Intel(IntelKind::RootCrl) | Kind::Amd(_) | Kind::Nvidia => chain.is_none(),
+            Kind::Intel(kind) => kind.issuer_chain_is_valid(chain),
+            Kind::Amd(_) | Kind::Nvidia => chain.is_none(),
         }
     }
 }
 
 /// The kind `url` names and the URL the store holds it under.
 fn classify(url: &str) -> Option<(Kind, String)> {
-    if is_site_gpu_collateral(url) {
+    if nvidia::is_nvidia(url) {
         return Some((Kind::Nvidia, url.to_string()));
     }
     if let Some(kind) = amd::classify(url) {
         return Some((Kind::Amd(kind), url.to_string()));
     }
-    let (kind, url) = classify_intel(url)?;
+    let (kind, url) = intel::classify(url)?;
     Some((Kind::Intel(kind), url))
-}
-
-/// The Intel kind `url` names and the URL the store holds it under, which
-/// omits `&encoding=der`.
-fn classify_intel(url: &str) -> Option<(IntelKind, String)> {
-    if let Some((_, id)) = url.rsplit_once("?fmspc=") {
-        let id = hex::decode(id).ok()?.try_into().ok()?;
-        let expected = TcbInfo::url(&id);
-        return (url == expected).then_some((IntelKind::TcbInfo(id), expected));
-    }
-    if url == QeIdentity::url(&()) {
-        return Some((IntelKind::QeIdentity, url.to_string()));
-    }
-    for ca in [PckCa::Platform, PckCa::Processor] {
-        let expected = PckCrl::url(&ca);
-        if url.strip_suffix("&encoding=der") == Some(&expected) {
-            return Some((IntelKind::PckCrl(ca), expected));
-        }
-    }
-    (url == RootCrl::url(&())).then(|| (IntelKind::RootCrl, url.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
+    use attestation::collateral::{Collateral, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
     use serde_json::{json, Value};
 
     use super::*;
@@ -481,6 +398,7 @@ mod tests {
         assert_eq!(intel.len(), 4);
         let nvidia: Vec<&str> = generation
             .nvidia
+            .objects
             .iter()
             .map(|(url, ..)| url.as_str())
             .collect();
@@ -603,7 +521,7 @@ mod tests {
         let urls: Vec<&str> = amd.objects.iter().map(|(url, ..)| url.as_str()).collect();
         assert_eq!(urls.len(), 5);
         assert_eq!(urls[1], GENOA_CRL);
-        assert_eq!(generation.nvidia.len(), 1);
+        assert_eq!(generation.nvidia.objects.len(), 1);
     }
 
     #[test]
