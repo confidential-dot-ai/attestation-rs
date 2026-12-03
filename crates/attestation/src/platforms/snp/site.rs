@@ -23,8 +23,9 @@ pub fn vcek_identity(url: &str) -> Option<VcekId> {
         .strip_prefix("https://kdsintf.amd.com/vcek/v1/")?
         .split_once('/')?;
     let family = site_family(family)?;
-    let (chip_id, query) = rest.split_once('?')?;
-    let chip_id = hex::decode(chip_id).ok()?.try_into().ok()?;
+    let (chip_id_hex, query) = rest.split_once('?')?;
+    let mut chip_id = [0; 64];
+    hex::decode_to_slice(chip_id_hex, &mut chip_id).ok()?;
     let id = (family, chip_id, reported_tcb(query)?);
     (Vcek::url(&id) == url).then_some(id)
 }
@@ -76,23 +77,58 @@ pub fn check_selected_snp_collateral(
     floors: &SnpSiteFloors,
     prepared_at: i64,
 ) -> Result<()> {
-    let (mut vceks, mut crls) = (Vec::new(), Vec::new());
-    for (url, body, _) in objects {
-        if let Some(id) = vcek_identity(url) {
-            vceks.push((id.0, enrolled_vcek(body, &id, floors, prepared_at)?));
-        } else if let Some(family) = vcek_crl_family(url) {
-            if crls.iter().any(|crl: &AmdCrl| crl.generation == family) {
-                return Err(refused(format!("a second {family:?} VCEK CRL")));
-            }
-            crls.push(family_crl(body, family, prepared_at)?);
-        } else {
-            return Err(refused(format!("{url} is not a site's AMD object")));
-        }
+    refuse_foreign_objects(objects)?;
+    let vceks = enrolled_vceks(objects, floors, prepared_at)?;
+    let crls = family_crls(objects, prepared_at)?;
+    refuse_revoked_issuers(&vceks, &crls)
+}
+
+/// Every object is a site family's VCEK or VCEK CRL.
+fn refuse_foreign_objects(objects: &[HeldResponse]) -> Result<()> {
+    let is_site_object = |url: &str| vcek_identity(url).is_some() || vcek_crl_family(url).is_some();
+    match objects.iter().find(|(url, ..)| !is_site_object(url)) {
+        Some((url, ..)) => Err(refused(format!("{url} is not a site's AMD object"))),
+        None => Ok(()),
     }
+}
+
+/// The VCEK objects, each verified by [`enrolled_vcek`], with their
+/// families. There is at least one.
+fn enrolled_vceks(
+    objects: &[HeldResponse],
+    floors: &SnpSiteFloors,
+    prepared_at: i64,
+) -> Result<Vec<(ProcessorGeneration, Vcek)>> {
+    let vceks = objects
+        .iter()
+        .filter_map(|(url, body, _)| Some((vcek_identity(url)?, body)))
+        .map(|(id, body)| Ok((id.0, enrolled_vcek(body, &id, floors, prepared_at)?)))
+        .collect::<Result<Vec<_>>>()?;
     if vceks.is_empty() {
         return Err(refused("no enrolled VCEK".into()));
     }
-    for (family, vcek) in &vceks {
+    Ok(vceks)
+}
+
+/// The VCEK CRL objects, each verified by [`family_crl`]. There is at
+/// most one per family.
+fn family_crls(objects: &[HeldResponse], prepared_at: i64) -> Result<Vec<AmdCrl>> {
+    let mut crls: Vec<AmdCrl> = Vec::new();
+    for (url, body, _) in objects {
+        let Some(family) = vcek_crl_family(url) else {
+            continue;
+        };
+        if crls.iter().any(|crl| crl.generation == family) {
+            return Err(refused(format!("a second {family:?} VCEK CRL")));
+        }
+        crls.push(family_crl(body, family, prepared_at)?);
+    }
+    Ok(crls)
+}
+
+/// Each VCEK's family has a CRL, and it does not revoke the VCEK's ASK.
+fn refuse_revoked_issuers(vceks: &[(ProcessorGeneration, Vcek)], crls: &[AmdCrl]) -> Result<()> {
+    for (family, vcek) in vceks {
         let crl = crls
             .iter()
             .find(|crl| crl.generation == *family)
@@ -304,6 +340,9 @@ mod tests {
             vcek_url("Turin", GENOA_CHIP, QUERY),
             vcek_url("Genoa", &GENOA_CHIP[..16], QUERY),
             vcek_url("Genoa", &GENOA_CHIP[..126], QUERY),
+            vcek_url("Genoa", &GENOA_CHIP[..127], QUERY),
+            vcek_url("Genoa", &format!("{GENOA_CHIP}00"), QUERY),
+            vcek_url("Genoa", &GENOA_CHIP.replacen('b', "g", 1), QUERY),
             vcek_url(
                 "Genoa",
                 GENOA_CHIP,
@@ -583,6 +622,54 @@ mod tests {
             let twice = [genoa_objects(), vec![crl]].concat();
             let refused = refusal(&twice, &genoa_floor(TCB), testing::NOW);
             assert!(refused.contains("a second Genoa VCEK CRL"), "{refused}");
+        }
+
+        #[test]
+        fn only_vceks_and_vcek_crls_of_site_families_are_site_objects() {
+            refuse_foreign_objects(&genoa_objects()).unwrap();
+            let vlek_crl = (
+                "https://kdsintf.amd.com/vlek/v1/Genoa/crl".into(),
+                vec![1],
+                None,
+            );
+            let refused =
+                refuse_foreign_objects(&[genoa_objects(), vec![vlek_crl]].concat()).unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("vlek/v1/Genoa/crl is not a site's AMD object"),
+                "{refused}"
+            );
+        }
+
+        #[test]
+        fn vceks_and_crls_are_verified_apart_then_paired_by_family() {
+            let (objects, floors) = (genoa_objects(), genoa_floor(TCB));
+            let vceks = enrolled_vceks(&objects, &floors, testing::NOW).unwrap();
+            let families: Vec<_> = vceks.iter().map(|(family, _)| *family).collect();
+            assert_eq!(families, [ProcessorGeneration::Genoa]);
+            let crls = family_crls(&objects, testing::NOW).unwrap();
+            let families: Vec<_> = crls.iter().map(|crl| crl.generation).collect();
+            assert_eq!(families, [ProcessorGeneration::Genoa]);
+            refuse_revoked_issuers(&vceks, &crls).unwrap();
+
+            let refused = refuse_revoked_issuers(&vceks, &[]).unwrap_err();
+            assert!(
+                refused.to_string().contains("no Genoa VCEK CRL"),
+                "{refused}"
+            );
+            assert!(family_crls(&objects[..1], testing::NOW).unwrap().is_empty());
+            let refused = enrolled_vceks(&objects[1..], &floors, testing::NOW).unwrap_err();
+            assert!(
+                refused.to_string().contains("no enrolled VCEK"),
+                "{refused}"
+            );
+            let twice = [objects.clone(), vec![objects[1].clone()]].concat();
+            let refused = family_crls(&twice, testing::NOW).unwrap_err();
+            assert!(
+                refused.to_string().contains("a second Genoa VCEK CRL"),
+                "{refused}"
+            );
         }
 
         #[test]
