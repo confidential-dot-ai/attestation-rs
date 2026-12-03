@@ -24,7 +24,7 @@ impl Mode {
     pub fn detect_platform(&self) -> Result<PlatformType, ApiError> {
         match self {
             Mode::Stock(_) => crate::api::detect_platform(),
-            Mode::Site(_) => crate::site::detect_tdx(),
+            Mode::Site(site) => site.detect_platform(),
         }
     }
 
@@ -49,7 +49,7 @@ impl Mode {
     pub(crate) fn admit_attest(&self, platform: PlatformType) -> Result<(), ApiError> {
         match self {
             Mode::Stock(_) => Ok(()),
-            Mode::Site(_) => Ok(crate::site::only_tdx(platform)?),
+            Mode::Site(site) => Ok(site.admit_platform(platform)?),
         }
     }
 

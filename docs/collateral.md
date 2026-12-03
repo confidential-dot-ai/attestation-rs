@@ -208,7 +208,7 @@ The generation file is one JSON object, and unknown fields are refused:
 
 `prepared_at` is an RFC 3339 time. Each object carries the exact vendor
 `url` it was fetched from, its standard base64 `body`, and the literal PEM
-`issuer_chain` where Intel supplies one. The objects are one each of the
+`issuer_chain` where Intel supplies one. A TDX site's objects are one each of the
 FMSPC's TCB Info (its `fmspc` in lowercase hex), TD QE Identity, the PCK
 CA's CRL (with `&encoding=der`) and the Root CA CRL, and any number of
 NVIDIA objects: RIMs at
@@ -222,8 +222,37 @@ signed validity and version floors at the preparation time, and, with
 chain begun by then, and every status, good then for the certificate its
 URL names. It exits if any check fails.
 
-`/attest` emits bare TDX evidence, with GPU evidence when asked, and
-attaches no collateral. `/verify` returns its verdict directly and verifies
+An SEV-SNP site's file holds AMD objects instead of Intel's, and
+`snp_min_tcb`, the minimum TCB of each enrolled processor family:
+
+```json
+{
+  "prepared_at": "2026-12-01T10:00:00Z",
+  "snp_min_tcb": { "Genoa": { "bootloader": 10, "tee": 0, "snp": 27, "microcode": 28 } },
+  "objects": [
+    { "url": "https://kdsintf.amd.com/vcek/v1/Genoa/<chip-id>?blSPL=10&teeSPL=00&snpSPL=27&ucodeSPL=28", "body": "<base64>" },
+    { "url": "https://kdsintf.amd.com/vcek/v1/Genoa/crl", "body": "<base64>" }
+  ]
+}
+```
+
+`snp_min_tcb` is present exactly when the objects are AMD's. Its keys are
+`Milan` and `Genoa`, each holding all four components, integers from 0
+through 255, not all zero. A VCEK's URL names its family, its 64-byte chip
+ID in lowercase hex, and the four components of the reported TCB it signs
+for, in the order shown, as decimals zero-padded to two digits. Each family has
+one or more VCEKs, its VCEK CRL at `https://kdsintf.amd.com/vcek/v1/<family>/crl`
+and its minimum, or none of them. AMD objects carry no issuer chain, each URL
+appears once, and `prepared_at` is a whole second. A file with both Intel and
+AMD objects is refused. NVIDIA objects are as above. Before listening, the
+service checks that each VCEK is AMD's for the chip and TCB its URL names,
+valid at the preparation time and at or above its family's minimum, and that
+each VCEK CRL is signed by its family's ARK, current at the preparation time
+without grace, at or above its version floor, and revokes the ASK of no
+enrolled VCEK.
+
+`/attest` emits bare evidence of the generation's platform, TDX or SEV-SNP,
+with GPU evidence when asked, and attaches no collateral. `/verify` returns its verdict directly and verifies
 NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
 NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
 certificates that sign NVIDIA's statuses against the guest's clock, not the
@@ -231,8 +260,35 @@ preparation time: once they expire, a few months after NVIDIA issues them,
 GPU evidence no longer verifies against the generation. A service so
 configured refuses to start in a build without `nvidia-gpu-attest`, with a
 libcurl proxy variable set, or if NVIDIA's SDK fails to initialize.
-`/verify` answers 422 to evidence other than bare-metal TDX, and to GPU
+`/verify` answers 422 to evidence from another platform than the
+generation's, to an SEV-SNP report the generation does not cover, and to GPU
 evidence or a GPU policy without local GPU
 verification. It answers 400 to `issue_token: true` and to any `collateral`
 field. `/health` reports `"mode": "site"` and, in `generation`, the
 lowercase hex SHA-256 of the generation file's bytes.
+
+An SEV-SNP site verifier needs no more configuration than a TDX one:
+
+```toml
+[verify.site]
+generation = "/etc/attestation/generation.json"
+local_gpu_verification = false
+```
+
+A relying party sends the worker's raw report, with or without its VCEK,
+and pins the challenge and the launch digest; the site's minimum TCB applies
+whether or not the request sets `min_tcb`:
+
+```json
+{
+  "platform": "snp",
+  "evidence": { "attestation_report": "<base64 report>" },
+  "policies": { "snp": { "report_data": "<base64 challenge>", "launch_digest": ["<base64 measurement>"] } }
+}
+```
+
+A replacement chip or a firmware update that changes a chip's reported TCB
+does not verify until a new generation enrolls it. When preparing a generation,
+use a family CRL whose validity window includes `prepared_at`. After its
+`nextUpdate`, fetch a current CRL before preparing another generation. An
+existing generation still describes revocation status at its preparation time.

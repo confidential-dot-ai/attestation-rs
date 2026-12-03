@@ -4,6 +4,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::{json, Value};
 
+use super::stricter;
 use crate::collateral::{Collateral, Source, Vcek, VersionFloors};
 use crate::platforms::snp::verify::{parse_report, snp_tcb};
 use crate::testing::{self, NOW};
@@ -291,6 +292,32 @@ async fn every_tcb_component_must_reach_the_site_floor_and_the_request_cannot_lo
         );
     }
     assert!(verdict(COVERED_TCB, Some(COVERED_TCB)).await);
+}
+
+#[test]
+fn the_fmc_floor_is_the_higher_of_the_site_and_the_request() {
+    let floor = |fmc| SnpTcb { fmc, ..COVERED_TCB };
+    let fmc = |site, request: Option<SnpTcb>| stricter(floor(site), request).fmc;
+    assert_eq!(fmc(Some(3), None), Some(3));
+    assert_eq!(fmc(Some(3), Some(floor(None))), Some(3));
+    assert_eq!(fmc(Some(3), Some(floor(Some(2)))), Some(3));
+    assert_eq!(fmc(Some(3), Some(floor(Some(4)))), Some(4));
+    assert_eq!(fmc(None, Some(floor(Some(2)))), Some(2));
+    assert_eq!(fmc(None, None), None);
+}
+
+#[tokio::test]
+async fn a_request_fmc_floor_fails_a_genoa_report_which_has_no_fmc() {
+    let policies = policies(SnpParams {
+        min_tcb: Some(SnpTcb {
+            fmc: Some(0),
+            ..COVERED_TCB
+        }),
+        ..Default::default()
+    });
+    let verified = verify(&envelope(COVERED, None), &policies).await.unwrap();
+    assert_eq!(snp(&verified).min_tcb_met, Some(false));
+    assert!(!verified.passed());
 }
 
 #[tokio::test]

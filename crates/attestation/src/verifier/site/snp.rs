@@ -98,8 +98,8 @@ fn refuse_unenrollable_signer(report: &AttestationReport) -> Result<()> {
     Ok(())
 }
 
-/// Each component at the higher of `site` and `request`; FMC as the request
-/// names it, since Milan and Genoa floors have none.
+/// Each component at the higher of `site` and `request`, FMC included
+/// wherever either names one.
 fn stricter(site: SnpTcb, request: Option<SnpTcb>) -> SnpTcb {
     let Some(request) = request else {
         return site;
@@ -109,6 +109,6 @@ fn stricter(site: SnpTcb, request: Option<SnpTcb>) -> SnpTcb {
         tee: site.tee.max(request.tee),
         snp: site.snp.max(request.snp),
         microcode: site.microcode.max(request.microcode),
-        fmc: request.fmc,
+        fmc: site.fmc.max(request.fmc),
     }
 }
