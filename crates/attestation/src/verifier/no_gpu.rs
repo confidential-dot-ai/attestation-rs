@@ -35,12 +35,12 @@ pub(super) async fn verified(
     })
 }
 
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub(super) fn for_site(ctx: Context, _envelope: &AttestationEvidence) -> Result<Context> {
     Ok(ctx)
 }
 
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub(super) fn check_site_policy(_policies: &Policies) -> Result<()> {
     Ok(())
 }

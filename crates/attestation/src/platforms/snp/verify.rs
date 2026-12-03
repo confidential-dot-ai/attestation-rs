@@ -323,7 +323,7 @@ impl Platform for Snp {
 }
 
 /// Decode and parse the report, check its version, and find its generation.
-fn parse_evidence(
+pub(crate) fn parse_evidence(
     evidence: &SnpEvidence,
 ) -> Result<(Vec<u8>, AttestationReport, ProcessorGeneration)> {
     crate::utils::check_field_size("attestation_report", evidence.attestation_report.len())?;

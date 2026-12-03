@@ -261,7 +261,7 @@ impl Store {
     }
 
     /// A held-only store of the same held responses, shared rather than copied.
-    #[cfg(feature = "tdx")]
+    #[cfg(any(feature = "tdx", feature = "snp"))]
     pub(crate) fn sharing_held(&self) -> Self {
         Self {
             held: self.held.clone(),

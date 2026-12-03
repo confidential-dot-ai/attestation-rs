@@ -101,7 +101,7 @@ pub use platforms::tdx::attest::TdxQuoteMethod;
 #[cfg(feature = "tdx")]
 pub use platforms::tdx::{verify::check_selected_tdx_collateral, Tdx, TdxParams, TdxResult};
 pub use types::*;
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub use verifier::{verify_with_site_selection, SiteSelection};
 pub use verifier::{Verifier, MAX_EVIDENCE_SIZE};
 

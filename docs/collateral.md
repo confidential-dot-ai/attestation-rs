@@ -54,7 +54,7 @@ caller-supplied responses; see [WASM](../crates/attestation-wasm/README.md).
 `Context::at(unix_seconds)?` fixes evaluation time for reproducible checks.
 It is not a substitute for a trusted current clock in a live verifier.
 
-At a site, `verify_with_site_selection` verifies bare-metal TDX evidence,
+At a site, `verify_with_site_selection` verifies bare-metal TDX or SEV-SNP evidence,
 and the NVIDIA GPU evidence it carries, against the site's generation: the
 vendor objects prepared for it, judged at the time they were prepared.
 Supply bare evidence and a `SiteSelection` of the preparation time and the
@@ -72,6 +72,21 @@ status between its `thisUpdate` and `nextUpdate` and within its responder
 certificate's validity; and every RIM's signers unexpired. Anything else is
 an error. A passing verdict requires the caller's pins and UpToDate
 platform, QE, module and, for a TDX 1.5 quote, current-platform grades.
+
+For bare-metal AMD SEV-SNP evidence, build the selection with
+`SiteSelection::snp`, which also takes the site's minimum TCB for each
+enrolled processor family (Milan or Genoa). Its objects are one VCEK per
+enrolled chip and reported TCB, at the `Vcek` URL of its family, chip ID and
+TCB, and AMD's VCEK CRL for each family. The report is verified only with
+the generation's VCEK for the chip and reported TCB it names, whatever
+certificate the evidence carries: a report from a chip or at a TCB the
+generation does not hold is an error. So are a VLEK-signed report, a masked
+chip ID, a family without a site minimum, and SNP params that allow debug or
+a VMPL above 0. The VCEK and CRL must be current at the preparation time,
+without grace, and the CRL not below its version floor. A passing verdict
+requires the caller's pins and the reported, committed and launch TCB each at
+or above both the site minimum and the caller's `min_tcb`, component by
+component.
 
 ## Freshness and version floors
 
