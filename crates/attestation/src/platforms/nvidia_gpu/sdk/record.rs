@@ -2,7 +2,7 @@
 //! certificate-status requests only to NVIDIA's two services, validates each
 //! answer before the SDK sees it, and coalesces duplicate requests per URL.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,14 +11,22 @@ use reqwest::redirect::Policy;
 use reqwest::StatusCode;
 use tokio::sync::OnceCell;
 
+use super::ffi;
+use super::findings::judge;
 use super::listener::{self, AnswerBackend, Record};
+use super::local::served_rims;
 use super::rim::{NvidiaSignedRim, MAX_RIM_BYTES};
-use super::rim_url;
+use super::selection::check_selected;
 use super::status::{CertIdDigest, ClaimedStatus};
+use super::{refuse_proxy_variables, rim_url, SdkInput};
+use crate::collateral::{refused, CollateralUsed};
+use crate::context::{Context, HeldResponse};
 use crate::error::{AttestationError, Result};
 use crate::platforms::nvidia_gpu::site::{
     is_rim_id, NVIDIA_OCSP_RESPONDER, NVIDIA_RIM_SERVICE, RIM_PATH,
 };
+use crate::platforms::nvidia_gpu::{gpu_nonce, rules, GpuVerification};
+use crate::types::{AttachedCollateral, NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Leaves room under the SDK's 10 s libcurl timeout alongside header and body reads.
@@ -27,9 +35,156 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_STATUS_BYTES: usize = 64 << 10;
 const MAX_RECORDED_OBJECTS: usize = 512;
 
+/// NVIDIA RIMs and certificate statuses recorded for enrolled GPU evidence,
+/// sorted by URL, with each verified GPU's device identity (UEID), sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedGpuCollateral {
+    pub objects: Vec<AttachedCollateral>,
+    pub ueids: Vec<String>,
+}
+
+/// Verify `bundle` (collected under `user_nonce`) with NVIDIA's SDK while
+/// forwarding RIM and status requests only to NVIDIA's services, then verify
+/// `bundle` again with no network from the recorded objects alone. Refused
+/// while a libcurl proxy variable is set.
+pub async fn record_site_gpu_collateral(
+    bundle: &NvidiaGpuEvidenceBundle,
+    user_nonce: &[u8],
+) -> Result<RecordedGpuCollateral> {
+    refuse_proxy_variables(|name| std::env::var_os(name).is_some())?;
+    let upstream = Upstream::nvidia()?;
+    let started_at = chrono::Utc::now().timestamp();
+    record_with_upstream(bundle, user_nonce, upstream, started_at, next_whole_second).await
+}
+
+/// Strictly after the current second (`timestamp()` truncates sub-second nanoseconds),
+/// so every status fetched before this call has `thisUpdate <= verified_at`.
+fn next_whole_second() -> i64 {
+    chrono::Utc::now().timestamp() + 1
+}
+
+async fn record_with_upstream(
+    bundle: &NvidiaGpuEvidenceBundle,
+    user_nonce: &[u8],
+    upstream: Upstream,
+    started_at: i64,
+    after_fetch: impl FnOnce() -> i64,
+) -> Result<RecordedGpuCollateral> {
+    refuse_proxy_variables(|name| std::env::var_os(name).is_some())?;
+    ffi::init_sdk()?;
+    let params = NvidiaGpuParams {
+        required: true,
+        user_nonce: Some(user_nonce.to_vec()),
+        ..Default::default()
+    };
+    rules::check_preconditions(bundle, &params)?;
+    let nonce = gpu_nonce(user_nonce, &bundle.binding);
+    let input = SdkInput::new(bundle, nonce, started_at)?;
+    let (findings, record) = record_during(upstream, move |url| ffi::findings(&input, url)).await?;
+    if let Some(refusal) = &record.first_refusal {
+        return Err(refused(refusal));
+    }
+    let findings = findings?;
+    let verified_at = after_fetch();
+    let rims = served_rims(&record);
+    let live = judge(&findings, &rims, bundle, &params, &nonce, verified_at)?;
+    if !live.passed() {
+        return Err(refused(
+            "NVIDIA GPU evidence did not pass local verification during recording",
+        ));
+    }
+    let live_ueids = verified_ueids(&live)?;
+    let objects = sorted_objects(&record);
+    let replayed_ueids = prove_offline(bundle, &params, &objects, verified_at).await?;
+    if replayed_ueids != live_ueids {
+        return Err(refused(
+            "offline replay reported different GPU identities than live recording",
+        ));
+    }
+    Ok(RecordedGpuCollateral {
+        objects,
+        ueids: replayed_ueids,
+    })
+}
+
+async fn prove_offline(
+    bundle: &NvidiaGpuEvidenceBundle,
+    params: &NvidiaGpuParams,
+    objects: &[AttachedCollateral],
+    verified_at: i64,
+) -> Result<Vec<String>> {
+    let held: Vec<HeldResponse> = objects
+        .iter()
+        .map(|o| (o.url.clone(), o.body.clone(), None))
+        .collect();
+    check_selected(&held, verified_at)?;
+    let ctx = Context::held(held);
+    let (replayed, used) = GpuVerification::Sdk
+        .verify(bundle, params, ctx.store(), verified_at)
+        .await?;
+    if !replayed.passed() {
+        return Err(refused(
+            "NVIDIA GPU evidence did not pass offline verification against the recorded objects",
+        ));
+    }
+    check_used_matches_recorded(objects, &used)?;
+    verified_ueids(&replayed)
+}
+
+fn sorted_objects(record: &Record) -> Vec<AttachedCollateral> {
+    let mut objects: Vec<AttachedCollateral> = record
+        .served
+        .iter()
+        .map(|s| AttachedCollateral {
+            url: s.url.clone(),
+            body: s.body.to_vec(),
+            issuer_chain: None,
+        })
+        .collect();
+    objects.sort_by(|a, b| a.url.cmp(&b.url));
+    objects
+}
+
+fn check_used_matches_recorded(
+    recorded: &[AttachedCollateral],
+    used: &[CollateralUsed],
+) -> Result<()> {
+    let recorded_urls: BTreeSet<&str> = recorded.iter().map(|o| o.url.as_str()).collect();
+    let used_urls: BTreeSet<&str> = used.iter().map(|u| u.name.as_str()).collect();
+    if recorded_urls != used_urls {
+        return Err(refused(
+            "offline replay did not use the exact set of recorded NVIDIA objects",
+        ));
+    }
+    Ok(())
+}
+
+/// Verified, printable non-whitespace ASCII UEIDs, sorted.
+fn verified_ueids(result: &NvidiaGpuResult) -> Result<Vec<String>> {
+    if result.claims.devices.is_empty() {
+        return Err(refused("verified GPU claims list no devices"));
+    }
+    let mut ueids = Vec::with_capacity(result.claims.devices.len());
+    for device in &result.claims.devices {
+        let ueid = device
+            .ueid
+            .as_deref()
+            .ok_or_else(|| refused("verified GPU claim is missing a UEID"))?;
+        if ueid.is_empty() || !ueid.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(refused("verified GPU claim has an invalid UEID"));
+        }
+        ueids.push(ueid.to_string());
+    }
+    ueids.sort();
+    ueids.dedup();
+    if ueids.len() != result.claims.devices.len() {
+        return Err(refused("verified GPU claims do not have distinct UEIDs"));
+    }
+    Ok(ueids)
+}
+
 /// Run `work` on a worker thread behind a loopback listener that forwards RIM
 /// and status requests only to `upstream`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn record_during<T, W>(upstream: Upstream, work: W) -> Result<(T, Record)>
 where
     T: Send + 'static,
@@ -38,7 +193,6 @@ where
     listener::serve_during(Forwarder::new(upstream), work).await
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Upstream {
     rim_base: String,
     ocsp_url: String,
@@ -46,7 +200,6 @@ pub(super) struct Upstream {
 }
 
 impl Upstream {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn nvidia() -> Result<Self> {
         Ok(Self {
             rim_base: NVIDIA_RIM_SERVICE.into(),
@@ -270,11 +423,44 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
 
-    use super::super::b200::{cert_ids, read, status_url, RIMS};
+    use super::super::b200::{
+        bundle, cert_ids, params, params_with, read, selection, status_url, CAPTURED,
+        DEVICE_CHAIN_STATUS_TIME, RIMS,
+    };
     use super::*;
 
+    /// 2027-03-18T23:59:59Z, when the first of NVIDIA's status signers expires.
+    const FIRST_STATUS_SIGNER_EXPIRY: i64 = 1_805_414_399;
+    const VBIOS_SIGNER_STATUS: &str =
+        "3982c62202e0f6e330f4429ab4359137b3f2c6af94ac1617029b74b8b8b305d4";
     const OCSP_STATUS_UNKNOWN_TAG: u8 = 0x82;
     const OCSP_STATUS_REVOKED_TAG: u8 = 0xa1;
+
+    /// The SDK checks NVIDIA's status signers against the system clock.
+    fn require_capture_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            (DEVICE_CHAIN_STATUS_TIME..=FIRST_STATUS_SIGNER_EXPIRY).contains(&now),
+            "run under a fixed clock: FAKETIME='@2026-12-01 05:00:00' \
+             FAKETIME_DONT_FAKE_MONOTONIC=1 LD_PRELOAD=.../libfaketime.so.1"
+        );
+    }
+
+    /// Alter one byte inside the signed `thisUpdate` of `VBIOS_SIGNER_STATUS`
+    /// so DER parsing still sees `Good` while the SDK rejects NVIDIA's signature.
+    fn tamper_vbios_signer_status() -> Vec<u8> {
+        let mut der = read(&format!("ocsp-responses/{VBIOS_SIGNER_STATUS}.der"));
+        let good_then_time = b"\x80\x00\x18\x0f20261201041825Z";
+        let at = der
+            .windows(good_then_time.len())
+            .position(|w| w == good_then_time)
+            .unwrap();
+        der[at + good_then_time.len() - 2] = b'6';
+        der
+    }
 
     type Handler = Arc<dyn Fn(Method, String, Bytes) -> Response<Full<Bytes>> + Send + Sync>;
 
@@ -469,5 +655,95 @@ mod tests {
             .await
             .unwrap_err()
             .contains("over"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recording_against_b200_capture_equals_the_capture() {
+        require_capture_clock();
+        let server = FakeServer::start(b200_handler()).await;
+        let nonce = params().user_nonce.unwrap();
+        let recorded =
+            record_with_upstream(&bundle(), &nonce, server.upstream(), CAPTURED, || CAPTURED)
+                .await
+                .unwrap();
+        let mut expected: Vec<AttachedCollateral> = selection()
+            .into_iter()
+            .map(|(url, body, _)| AttachedCollateral {
+                url,
+                body,
+                issuer_chain: None,
+            })
+            .collect();
+        expected.sort_by(|a, b| a.url.cmp(&b.url));
+        assert_eq!(recorded.objects, expected);
+        assert_eq!(
+            recorded.ueids,
+            vec!["429642830443261298946467304028136857378647582545"]
+        );
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            RIMS.len() + cert_ids().len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recording_refuses_tampered_good_ocsp_signature() {
+        require_capture_clock();
+        let base = b200_handler();
+        let tampered = tamper_vbios_signer_status();
+        let server = FakeServer::start(Arc::new(move |method, path, body| {
+            if method == Method::POST {
+                let url = CertIdDigest::of_request(&body).unwrap().status_url();
+                if url.ends_with(VBIOS_SIGNER_STATUS) {
+                    return ok(tampered.clone());
+                }
+            }
+            base(method, path, body)
+        }))
+        .await;
+        let nonce = params().user_nonce.unwrap();
+        let err = record_with_upstream(&bundle(), &nonce, server.upstream(), CAPTURED, || CAPTURED)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not pass"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recording_refuses_duplicate_gpu_wrong_nonce_and_nvswitch() {
+        require_capture_clock();
+        let server = FakeServer::start(b200_handler()).await;
+        let nonce = params().user_nonce.unwrap();
+
+        let mut duplicate = bundle();
+        let mut second = duplicate.devices[0].clone();
+        second.uuid = "gpu-cert:dup".into();
+        duplicate.devices.push(second);
+        let err =
+            record_with_upstream(&duplicate, &nonce, server.upstream(), CAPTURED, || CAPTURED)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("did not pass"), "{err}");
+
+        let other = params_with("other-user-nonce.b64").user_nonce.unwrap();
+        let err = record_with_upstream(&bundle(), &other, server.upstream(), CAPTURED, || CAPTURED)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AttestationError::CertChainError(_)),
+            "{err:?}"
+        );
+
+        let mut with_switch = bundle();
+        let mut switch = with_switch.devices[0].clone();
+        switch.arch = crate::types::NvidiaGpuArch::Ls10;
+        with_switch.devices.push(switch);
+        let before = server.hits.load(Ordering::SeqCst);
+        let err = record_with_upstream(&with_switch, &nonce, server.upstream(), CAPTURED, || {
+            CAPTURED
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AttestationError::PlatformNotEnabled(_)));
+        assert_eq!(server.hits.load(Ordering::SeqCst), before);
     }
 }
