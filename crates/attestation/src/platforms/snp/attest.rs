@@ -104,16 +104,14 @@ fn aux_chain(table: &[u8], vlek: bool) -> Option<SnpCertChain> {
 /// Whether a VLEK signed `report`: SIGNING_KEY, bits 4:2 of the key
 /// information word at offset 0x48, is 1.
 fn signed_by_vlek(report: &[u8]) -> Result<bool> {
-    let word: [u8; 4] = report
-        .get(0x48..0x4c)
-        .and_then(|w| w.try_into().ok())
-        .ok_or_else(|| {
-            AttestationError::HardwareAccessFailed(format!(
-                "ConfigFS TSM returned a {}-byte SNP report",
-                report.len()
-            ))
-        })?;
-    match (u32::from_le_bytes(word) >> 2) & 0b111 {
+    const REPORT_SIZE: usize = 1184;
+    let report: &[u8; REPORT_SIZE] = report.try_into().map_err(|_| {
+        AttestationError::HardwareAccessFailed(format!(
+            "SNP report is {} bytes; expected {REPORT_SIZE}",
+            report.len()
+        ))
+    })?;
+    match (report[0x48] >> 2) & 0b111 {
         0 => Ok(false),
         1 => Ok(true),
         key => Err(AttestationError::HardwareAccessFailed(format!(
@@ -204,7 +202,12 @@ fn device_chain(report: &[u8]) -> Result<Option<SnpCertChain>> {
                 .to_string(),
         ));
     }
-    chain_that(report, &[], |_, _| false)
+    if !names_its_chip(report) {
+        return Err(AttestationError::HardwareAccessFailed(
+            "the SNP report is VCEK-signed and masks its chip ID".to_string(),
+        ));
+    }
+    Ok(None)
 }
 
 /// The report data block: `report_data` zero-padded to 64 bytes.
@@ -240,6 +243,7 @@ pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
 /// the event log, without any certificate the host could supply.
 pub(crate) async fn generate_site_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
     let data = report_data_block(report_data)?;
+    // Prefer the report-only device request; stock mode uses TSM for its certificate table.
     let report = if Path::new(SEV_GUEST_DEVICE_PATH).exists() {
         device_report(data)?
     } else {
@@ -447,6 +451,17 @@ mod tests {
         let refused = check_site_report(&masked).unwrap_err();
         assert!(refused.to_string().contains("masks"), "{refused}");
         assert!(check_site_report(&[0; 16]).is_err());
+    }
+
+    #[test]
+    fn report_only_collection_requires_the_exact_firmware_report_size() {
+        let report = report_signed_by(0);
+        let mut oversized = report.clone();
+        oversized.push(0);
+        for wrong_size in [&report[..report.len() - 1], &oversized[..]] {
+            assert!(check_site_report(wrong_size).is_err());
+            assert!(device_chain(wrong_size).is_err());
+        }
     }
 
     #[test]
