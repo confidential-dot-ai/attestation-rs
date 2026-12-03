@@ -153,6 +153,33 @@ async fn an_snp_site_refuses_what_it_does_not_verify() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn site_attestation_is_limited_to_the_generations_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = site_state(&site_config(dir.path())).await;
+    let (status, error) = post(state.clone(), "/attest", json!({"platform": "tdx"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"], "platform_not_allowed");
+
+    let resp = build_api_router(state)
+        .oneshot(Request::get("/platform").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    if attestation::platforms::snp::attest::is_available() {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["platform"], "snp");
+    } else {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["error"], "no_platform");
+    }
+}
+
 #[tokio::test]
 async fn health_reports_the_snp_generation() {
     use sha2::{Digest, Sha256};

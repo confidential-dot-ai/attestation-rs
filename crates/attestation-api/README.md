@@ -110,8 +110,9 @@ evidence of that platform against the generation, and takes GPU evidence or a GP
 another platform, or to GPU evidence or a GPU policy without local GPU
 verification, and 400 to `issue_token: true` or any `collateral` field. A
 `params` request asks for GPU verification only when it sets an
-`nvidia_gpu_*` field. `/platform` reports whether this guest can attest as
-the generation's platform. `/health`
+`nvidia_gpu_*` field. `/platform` returns the generation's platform if this
+guest can attest as that platform, or `503 no_platform` otherwise. In the
+latter case `/health` reports `"platform": null`. `/health`
 reports `"mode": "stock"` or `"mode": "site"` and, in site mode, the
 generation file's SHA-256 in `generation`. See the
 [generation file](../../docs/collateral.md#site-mode).

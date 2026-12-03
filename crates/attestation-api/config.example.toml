@@ -22,7 +22,7 @@ fetch_deadline_ms = 10000         # Fetching missing collateral longer: 502
 # Intel's QE Identity and CRLs, AMD's CRLs); add each fleet FMSPC's TCB Info URL.
 # warm = [...]
 
-# Site mode: verify bare-metal TDX against one generation of vendor objects,
+# Site mode: verify bare-metal TDX or SEV-SNP against one generation of vendor objects,
 # loaded at startup and judged at its preparation time; never fetch.
 # [verify.site]
 # generation = "/run/attestation-api/generation.json"

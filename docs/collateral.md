@@ -288,4 +288,7 @@ whether or not the request sets `min_tcb`:
 ```
 
 A replacement chip or a firmware update that changes a chip's reported TCB
-does not verify until a new generation enrolls it.
+does not verify until a new generation enrolls it. When preparing a generation,
+use a family CRL whose validity window includes `prepared_at`. After its
+`nextUpdate`, fetch a current CRL before preparing another generation. An
+existing generation still describes revocation status at its preparation time.
