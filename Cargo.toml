@@ -34,6 +34,7 @@ p384 = "0.13"
 pem = "3"
 pem-rfc7468 = "1"
 rand = "0.8"
+# No TLS backend by default: each user enables `rustls`.
 reqwest = { version = "0.13", default-features = false }
 rsa = "0.9"
 scroll = "0.12"

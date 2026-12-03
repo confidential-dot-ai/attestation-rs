@@ -239,13 +239,13 @@ pub(crate) fn pq_only_server() -> (
         let mut request = Vec::new();
         let mut buf = [0; 1024];
         while !request.ends_with(b"\r\n\r\n") {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0, "connection closed before the request ended");
-            request.extend_from_slice(&buf[..n]);
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return seen,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
         }
-        stream
-            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        // A failed write shows up as the client's error.
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         seen
     });
     let ca = reqwest::Certificate::from_der(ca.der()).unwrap();
@@ -633,6 +633,21 @@ mod tests {
             percent_decode(encoded),
             "-----BEGIN CERTIFICATE-----\nMIIB+zCC\n-----END CERTIFICATE-----\n"
         );
+    }
+
+    #[tokio::test]
+    async fn the_client_refuses_a_ca_outside_the_bundled_roots() {
+        let (port, _, server) = pq_only_server();
+        let err = client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("UnknownIssuer"), "{err:?}");
+        server.join().unwrap();
     }
 
     #[tokio::test]
