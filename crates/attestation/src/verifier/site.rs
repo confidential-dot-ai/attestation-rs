@@ -1,65 +1,128 @@
-//! Site mode: TDX evidence verified against a site's generation of vendor
-//! objects at its preparation time.
+//! Site mode: evidence verified against a site's generation of vendor
+//! objects at its preparation time. The generation is for one CPU platform,
+//! whose profile adds that platform's site rules.
+
+#[cfg(feature = "snp")]
+mod snp;
+#[cfg(feature = "tdx")]
+mod tdx;
 
 use super::{gpu, parse_envelope};
-use crate::platforms::tdx::site::apply_site_grade;
 use crate::{
     collateral, AttestationError, AttestationEvidence, CollateralUsed, Context, HeldResponse,
     PlatformType, Policies, Result, Verified, Verifier,
 };
 
+/// What site mode adds for one CPU platform.
+trait SiteProfile: Send + Sync {
+    fn platform(&self) -> PlatformType;
+
+    /// The evidence and policies to verify, refusing a request the profile
+    /// does not admit.
+    fn admit(
+        &self,
+        envelope: AttestationEvidence,
+        policies: &Policies,
+    ) -> Result<(AttestationEvidence, Policies)>;
+
+    /// Apply the site's grade to a verdict.
+    fn grade(&self, verified: &mut Verified) -> Result<()>;
+}
+
 /// A site's generation: the vendor objects prepared for the site, held once
-/// and shared by every verification against it, and their preparation time.
+/// and shared by every verification against it, their preparation time and
+/// the CPU platform they are for.
 pub struct SiteSelection {
     ctx: Context,
     prepared_at: i64,
+    profile: Box<dyn SiteProfile>,
 }
 
 impl SiteSelection {
-    /// `objects`, all judged at `prepared_at` (Unix seconds). A time outside
-    /// years 1-9999 is [`AttestationError::InvalidParams`].
+    /// Intel TDX `objects`, all judged at `prepared_at` (Unix seconds). A
+    /// time outside years 1-9999 is [`AttestationError::InvalidParams`].
+    #[cfg(feature = "tdx")]
     pub fn new(objects: impl IntoIterator<Item = HeldResponse>, prepared_at: i64) -> Result<Self> {
+        Self::with_profile(objects, prepared_at, Box::new(tdx::TdxSite))
+    }
+
+    /// AMD SEV-SNP `objects`, all judged at `prepared_at` (Unix seconds),
+    /// for chips at or above `floors` for their family. A time outside years
+    /// 1-9999 is [`AttestationError::InvalidParams`].
+    #[cfg(feature = "snp")]
+    pub fn snp(
+        objects: impl IntoIterator<Item = HeldResponse>,
+        prepared_at: i64,
+        floors: crate::SnpSiteFloors,
+    ) -> Result<Self> {
+        Self::with_profile(objects, prepared_at, Box::new(snp::SnpSite::new(floors)))
+    }
+
+    fn with_profile(
+        objects: impl IntoIterator<Item = HeldResponse>,
+        prepared_at: i64,
+        profile: Box<dyn SiteProfile>,
+    ) -> Result<Self> {
         Ok(Self {
             ctx: Context::held(objects).at(prepared_at)?,
             prepared_at,
+            profile,
         })
+    }
+
+    /// The CPU platform whose evidence this generation verifies.
+    pub fn platform(&self) -> PlatformType {
+        self.profile.platform()
     }
 }
 
-/// Verify bare-metal TDX evidence, and the NVIDIA GPU evidence it carries,
-/// against a site's generation, `selection`, at its preparation time. Its
-/// objects are the four Intel objects for the quote and, for GPU evidence,
-/// NVIDIA's RIMs and certificate status, which are verified locally
-/// ([`Context::with_local_gpu_verification`]). Every object is verified anew.
-/// Besides the caller's policies: the Intel grades must be UpToDate, and
-/// every object current through its nextUpdate, as Intel's QVL judges it,
-/// and not below its version floor; anything else is an error.
+/// Verify evidence, and the NVIDIA GPU evidence it carries, against a site's
+/// generation, `selection`, at its preparation time. Its objects are the
+/// CPU platform's objects and, for GPU evidence, NVIDIA's RIMs and
+/// certificate status, which are verified locally
+/// ([`Context::with_local_gpu_verification`]). Every object is verified anew
+/// and nothing is fetched.
+///
+/// Besides the caller's policies, every object must be current through its
+/// nextUpdate and not below its version floor, and:
+/// - TDX: the Intel grades must be UpToDate, as Intel's QVL judges them;
+/// - SEV-SNP: the report must be signed by a VCEK the generation holds for
+///   its chip and reported TCB, whatever certificate the evidence carries;
+///   VMPL 0 and no debug; and its reported, committed and launch TCB each at
+///   or above the site's floor for its family and the caller's `min_tcb`.
+///
+/// Evidence the generation does not cover is an error.
 pub async fn verify_with_site_selection(
     evidence_json: &[u8],
     policies: &Policies,
     selection: &SiteSelection,
 ) -> Result<Verified> {
     let envelope = parse_envelope(evidence_json)?;
-    refuse_outside_site_mode(&envelope, policies)?;
-    let prepared_at = selection.prepared_at;
+    refuse_outside_site_mode(&envelope, policies, selection.platform())?;
+    let (envelope, policies) = selection.profile.admit(envelope, policies)?;
     let verifier = Verifier::new(gpu::for_site(selection.ctx.sharing_held(), &envelope)?);
     let store = verifier
         .context()
         .store()
         .view(Vec::new(), &policies.floors, false);
     let mut verified = verifier
-        .verify_envelope(envelope, policies, &store)
+        .verify_envelope(envelope, &policies, &store)
         .await
         .map_err(missing_from_generation)?;
-    apply_site_grade(&mut verified.platform)?;
-    refuse_outside_validity(&verified, prepared_at)?;
+    selection.profile.grade(&mut verified)?;
+    refuse_outside_validity(&verified, selection.prepared_at)?;
     Ok(verified)
 }
 
-/// Site mode takes production TDX evidence without collateral of its own,
-/// under the shipped version floors and the default GPU device policy.
-fn refuse_outside_site_mode(envelope: &AttestationEvidence, policies: &Policies) -> Result<()> {
-    if envelope.platform != PlatformType::Tdx {
+/// Site mode takes evidence from the generation's platform without
+/// collateral of its own, under the shipped version floors and the default
+/// GPU device policy.
+fn refuse_outside_site_mode(
+    envelope: &AttestationEvidence,
+    policies: &Policies,
+    platform: PlatformType,
+) -> Result<()> {
+    if envelope.platform != platform {
         return Err(AttestationError::PlatformNotAllowed(
             envelope.platform.to_string(),
         ));
@@ -69,17 +132,12 @@ fn refuse_outside_site_mode(envelope: &AttestationEvidence, policies: &Policies)
             "evidence must omit attached collateral in site mode".into(),
         ));
     }
-    let params = policies
-        .tdx
-        .as_ref()
-        .ok_or_else(|| AttestationError::PlatformNotAllowed("tdx".into()))?;
-    if params.allow_debug
-        || policies
-            .floors
-            .lowers(&collateral::VersionFloors::default())
+    if policies
+        .floors
+        .lowers(&collateral::VersionFloors::default())
     {
         return Err(AttestationError::InvalidParams(
-            "site mode requires production mode and the shipped version floors".into(),
+            "site mode requires the shipped version floors".into(),
         ));
     }
     gpu::check_site_policy(policies)

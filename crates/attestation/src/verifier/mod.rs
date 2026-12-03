@@ -7,14 +7,14 @@ mod gpu;
 #[cfg(not(feature = "nvidia-gpu"))]
 #[path = "no_gpu.rs"]
 mod gpu;
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 mod site;
 #[cfg(all(test, feature = "tdx"))]
 mod tests;
 
 use envelope::parse_envelope;
 pub use envelope::MAX_EVIDENCE_SIZE;
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub use site::{verify_with_site_selection, SiteSelection};
 
 #[cfg(doc)]

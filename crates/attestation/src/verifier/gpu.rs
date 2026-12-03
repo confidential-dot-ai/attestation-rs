@@ -85,7 +85,7 @@ pub(super) async fn verified(
 }
 
 /// Site mode verifies the GPU evidence locally.
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub(super) fn for_site(ctx: Context, envelope: &AttestationEvidence) -> Result<Context> {
     if envelope.nvidia_gpu.is_some() {
         return ctx.with_local_gpu_verification();
@@ -95,7 +95,7 @@ pub(super) fn for_site(ctx: Context, envelope: &AttestationEvidence) -> Result<C
 
 /// Site mode takes a GPU device policy only as strict as the default: debug
 /// refused, secure boot and matching measurements required.
-#[cfg(feature = "tdx")]
+#[cfg(any(feature = "tdx", feature = "snp"))]
 pub(super) fn check_site_policy(policies: &Policies) -> Result<()> {
     let weakened = policies.gpu.as_ref().is_some_and(|gpu| {
         let device = &gpu.device_policy;

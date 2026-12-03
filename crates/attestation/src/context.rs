@@ -186,7 +186,7 @@ impl Context {
 
     /// A context of the same held responses, shared rather than copied, at
     /// the same time, and nothing else of this one's.
-    #[cfg(feature = "tdx")]
+    #[cfg(any(feature = "tdx", feature = "snp"))]
     pub(crate) fn sharing_held(&self) -> Self {
         let mut ctx = Self::from_store(self.store.sharing_held());
         ctx.time = self.time;
