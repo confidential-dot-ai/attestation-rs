@@ -260,7 +260,7 @@ impl CpuObjects {
                     prepared_at.timestamp_subsec_nanos() == 0,
                     "an AMD generation's prepared_at is not whole seconds"
                 );
-                Ok(Self::Amd(AmdObjects::new(amd, &floors)?))
+                Ok(Self::Amd(AmdObjects::new(amd, floors)?))
             }
             (false, false) => anyhow::bail!("both Intel and AMD objects"),
             (true, true) => anyhow::bail!("missing Intel or AMD objects"),
@@ -274,10 +274,15 @@ impl CpuObjects {
                 .check(prepared_at)
                 .await
                 .with_context(|| format!("the Intel objects of the generation {}", path.display())),
-            Self::Amd(_) => anyhow::bail!(
-                "the generation {} holds AMD objects; site mode verifies only TDX workers",
-                path.display()
-            ),
+            Self::Amd(amd) => {
+                amd.check(prepared_at).with_context(|| {
+                    format!("the AMD objects of the generation {}", path.display())
+                })?;
+                anyhow::bail!(
+                    "the generation {} holds AMD objects; site mode verifies only TDX workers",
+                    path.display()
+                )
+            }
         }
     }
 
@@ -696,6 +701,37 @@ mod tests {
         }
         let turin_floor = json!({ "Genoa": floor(), "Turin": floor() });
         assert!(amd_refusal(genoa(), turin_floor).contains("unknown field `Turin`"));
+    }
+
+    /// The Genoa VCEK and CRL as AMD served them, under `floor`.
+    fn genuine_genoa(floor: Value) -> Generation {
+        use base64::Engine as _;
+        let body = |name: &str| {
+            let path = format!(
+                "{}/../attestation/test_data/collateral/2026-10-14/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).unwrap())
+        };
+        let mut objects = genoa();
+        objects[0]["body"] = body("amd_vcek_genoa.der").into();
+        objects[1]["body"] = body("amd_crl_genoa.der").into();
+        parse(amd_file(objects, json!({ "Genoa": floor }))).unwrap()
+    }
+
+    fn check_amd(generation: &Generation) -> attestation::Result<()> {
+        let CpuObjects::Amd(amd) = &generation.cpu else {
+            panic!("not an AMD generation");
+        };
+        amd.check(generation.prepared_at.timestamp())
+    }
+
+    #[test]
+    fn genuine_amd_objects_are_checked_against_their_floors_at_the_preparation_time() {
+        check_amd(&genuine_genoa(floor())).unwrap();
+        let raised = json!({ "bootloader": 10, "tee": 0, "snp": 28, "microcode": 28 });
+        let refused = check_amd(&genuine_genoa(raised)).unwrap_err();
+        assert!(refused.to_string().contains("snp_min_tcb"), "{refused}");
     }
 
     #[test]
