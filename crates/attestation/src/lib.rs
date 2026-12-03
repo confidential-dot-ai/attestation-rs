@@ -74,10 +74,10 @@ mod testing;
 ))]
 mod attached_tests;
 
-#[cfg(all(feature = "nvidia-gpu-attest", feature = "attest", target_os = "linux"))]
-pub use attest::attest_with_nvidia_gpu;
 #[cfg(all(feature = "attest", target_os = "linux"))]
-pub use attest::{attest, detect, AttestOptions};
+pub use attest::{attest, attest_for_site, detect, AttestOptions};
+#[cfg(all(feature = "nvidia-gpu-attest", feature = "attest", target_os = "linux"))]
+pub use attest::{attest_for_site_with_nvidia_gpu, attest_with_nvidia_gpu};
 pub use collateral::CollateralUsed;
 pub use context::{Context, HeldResponse};
 pub use error::{AttestationError, Result};

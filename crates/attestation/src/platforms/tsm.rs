@@ -50,16 +50,48 @@ pub struct Report {
 }
 
 /// Request a report over `report_data` from the TSM driver under `base`,
-/// which must be `provider`.
+/// which must be `provider`, with its supplemental data.
 pub fn report(base: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Report> {
+    in_new_entry(base, |entry| read_entry(entry, provider, report_data))
+}
+
+/// Request only a report over `report_data` from the TSM driver under
+/// `base`, which must be `provider`; the supplemental data is never read.
+pub fn report_only(base: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Vec<u8>> {
+    in_new_entry(base, |entry| read_report_only(entry, provider, report_data))
+}
+
+/// Run `request` in a fresh report directory under `base`, then remove it.
+fn in_new_entry<T>(base: &Path, request: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let entry = tempfile::tempdir_in(base).map_err(|e| hardware("create TSM report dir", e))?;
-    let result = read_entry(entry.path(), provider, report_data);
+    let result = request(entry.path());
     remove_entry(entry);
     result
 }
 
-/// Fill one report directory and read the report back.
+/// Fill one report directory and read the report and its supplemental data back.
 fn read_entry(entry: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Report> {
+    let report = request_report(entry, provider, report_data)?;
+    // Read before the generation check, so that it covers both blobs. A
+    // driver that supplies nothing beside the report has no such attribute.
+    let aux = match fs::read(entry.join("auxblob")) {
+        Ok(aux) => aux,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(hardware("read auxblob", e)),
+    };
+    check_generation(entry)?;
+    Ok(Report { report, aux })
+}
+
+/// Fill one report directory and read only the report back.
+fn read_report_only(entry: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Vec<u8>> {
+    let report = request_report(entry, provider, report_data)?;
+    check_generation(entry)?;
+    Ok(report)
+}
+
+/// Check the provider, write the report data and read the report.
+fn request_report(entry: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Vec<u8>> {
     let found =
         fs::read_to_string(entry.join("provider")).map_err(|e| hardware("read TSM provider", e))?;
     if found.trim() != provider {
@@ -76,25 +108,22 @@ fn read_entry(entry: &Path, provider: &str, report_data: &[u8; 64]) -> Result<Re
             "ConfigFS TSM returned an empty report".to_string(),
         ));
     }
-    // Read before the generation check, so that it covers both blobs. A
-    // driver that supplies nothing beside the report has no such attribute.
-    let aux = match fs::read(entry.join("auxblob")) {
-        Ok(aux) => aux,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(hardware("read auxblob", e)),
-    };
+    Ok(report)
+}
+
+/// Another writer to this directory would have replaced the report data.
+fn check_generation(entry: &Path) -> Result<()> {
     let generation: u32 = fs::read_to_string(entry.join("generation"))
         .map_err(|e| hardware("read generation", e))?
         .trim()
         .parse()
         .map_err(|e| hardware("parse generation", e))?;
-    // Another writer to this directory would have replaced the report data.
     if generation > 1 {
         return Err(AttestationError::HardwareAccessFailed(format!(
             "inblob write race detected: generation={generation}"
         )));
     }
-    Ok(Report { report, aux })
+    Ok(())
 }
 
 /// Mount configfs at `/sys/kernel/config` when nothing is mounted there, and
@@ -178,6 +207,29 @@ mod tests {
         assert!(read_entry(empty.path(), "sev_guest", &[0; 64]).is_err());
         let raced = entry("sev_guest", &[7; 8], "2");
         let err = read_entry(raced.path(), "sev_guest", &[0; 64]).unwrap_err();
+        assert!(err.to_string().contains("race"), "{err}");
+    }
+
+    #[test]
+    fn a_report_only_request_never_reads_the_supplemental_data() {
+        let dir = entry("sev_guest\n", &[7; 1184], "1\n");
+        // A directory: any read of it would fail the request.
+        fs::create_dir(dir.path().join("auxblob")).unwrap();
+        assert!(read_entry(dir.path(), "sev_guest", &[9; 64]).is_err());
+        let report = read_report_only(dir.path(), "sev_guest", &[9; 64]).unwrap();
+        assert_eq!(report, vec![7; 1184]);
+        assert_eq!(fs::read(dir.path().join("inblob")).unwrap(), vec![9; 64]);
+    }
+
+    #[test]
+    fn a_report_only_request_checks_provider_report_and_generation() {
+        let other = entry("tdx_guest", &[7; 8], "1");
+        assert!(read_report_only(other.path(), "sev_guest", &[0; 64]).is_err());
+        assert!(!other.path().join("inblob").exists());
+        let empty = entry("sev_guest", &[], "1");
+        assert!(read_report_only(empty.path(), "sev_guest", &[0; 64]).is_err());
+        let raced = entry("sev_guest", &[7; 8], "2");
+        let err = read_report_only(raced.path(), "sev_guest", &[0; 64]).unwrap_err();
         assert!(err.to_string().contains("race"), "{err}");
     }
 

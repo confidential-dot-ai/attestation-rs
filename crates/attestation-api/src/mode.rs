@@ -53,6 +53,38 @@ impl Mode {
         }
     }
 
+    /// Evidence from this guest as this mode's verifiers take it.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn attest(
+        &self,
+        platform: PlatformType,
+        report_data: &[u8],
+        options: &attestation::AttestOptions,
+    ) -> attestation::Result<Vec<u8>> {
+        match self {
+            Mode::Stock(_) => attestation::attest(platform, report_data, options).await,
+            Mode::Site(_) => attestation::attest_for_site(platform, report_data, options).await,
+        }
+    }
+
+    /// As [`Self::attest`], with the GPU evidence bound to `user_nonce`.
+    #[cfg(all(target_os = "linux", feature = "nvidia-gpu-attest"))]
+    pub(crate) async fn attest_with_nvidia_gpu(
+        &self,
+        platform: PlatformType,
+        user_nonce: &[u8],
+        options: &attestation::AttestOptions,
+    ) -> attestation::Result<Vec<u8>> {
+        match self {
+            Mode::Stock(_) => {
+                attestation::attest_with_nvidia_gpu(platform, user_nonce, options).await
+            }
+            Mode::Site(_) => {
+                attestation::attest_for_site_with_nvidia_gpu(platform, user_nonce, options).await
+            }
+        }
+    }
+
     /// `evidence`, with collateral attached where this mode attaches it.
     #[cfg(target_os = "linux")]
     pub(crate) async fn attach_collateral(&self, evidence: Vec<u8>, report_data: &[u8]) -> Vec<u8> {

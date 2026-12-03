@@ -19,6 +19,14 @@ pub(crate) trait Attester: Sync {
     fn is_available(&self) -> bool;
     fn evidence<'a>(&self, report_data: &'a [u8], options: &'a AttestOptions)
         -> EvidenceFuture<'a>;
+    /// Evidence for a site verifier, which holds the collateral itself.
+    fn site_evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        self.evidence(report_data, options)
+    }
 }
 
 // INVARIANT: in detection order; a cloud overlay or dstack precedes the bare metal under it.
@@ -121,15 +129,20 @@ pub async fn attest(
     options: &AttestOptions,
 ) -> Result<Vec<u8>> {
     let evidence = attester(platform)?.evidence(report_data, options).await?;
+    to_bytes(&envelope(platform, evidence))
+}
 
-    let envelope = AttestationEvidence {
-        platform,
-        evidence,
-        nvidia_gpu: None,
-        collateral: Vec::new(),
-    };
-
-    serde_json::to_vec(&envelope).map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))
+/// As [`attest`], for a verifier that holds a site's generation: SEV-SNP
+/// evidence is the bare report, without the certificates the host supplies.
+pub async fn attest_for_site(
+    platform: PlatformType,
+    report_data: &[u8],
+    options: &AttestOptions,
+) -> Result<Vec<u8>> {
+    let evidence = attester(platform)?
+        .site_evidence(report_data, options)
+        .await?;
+    to_bytes(&envelope(platform, evidence))
 }
 
 /// Attest a CPU TEE quote and an attached NVIDIA GPU bundle in one shot.
@@ -143,17 +156,86 @@ pub async fn attest_with_nvidia_gpu(
     user_nonce: &[u8],
     options: &AttestOptions,
 ) -> Result<Vec<u8>> {
-    // Enforce the same minimum nonce length the verifier requires so callers
-    // can't produce evidence their own verifier will reject.
+    let cpu = attester(platform)?.evidence(user_nonce, options);
+    with_nvidia_gpu(platform, user_nonce, cpu).await
+}
+
+/// As [`attest_with_nvidia_gpu`], with the CPU evidence of [`attest_for_site`].
+#[cfg(feature = "nvidia-gpu-attest")]
+pub async fn attest_for_site_with_nvidia_gpu(
+    platform: PlatformType,
+    user_nonce: &[u8],
+    options: &AttestOptions,
+) -> Result<Vec<u8>> {
+    let cpu = attester(platform)?.site_evidence(user_nonce, options);
+    with_nvidia_gpu(platform, user_nonce, cpu).await
+}
+
+/// The envelope of the CPU evidence `cpu` yields and the GPU bundle for `user_nonce`.
+#[cfg(feature = "nvidia-gpu-attest")]
+async fn with_nvidia_gpu(
+    platform: PlatformType,
+    user_nonce: &[u8],
+    cpu: EvidenceFuture<'_>,
+) -> Result<Vec<u8>> {
+    // The verifier's minimum, so callers cannot produce evidence it rejects.
     platforms::nvidia_gpu::check_user_nonce_len(user_nonce)?;
-    let cpu_envelope_bytes = attest(platform, user_nonce, options).await?;
-    let mut envelope: AttestationEvidence = serde_json::from_slice(&cpu_envelope_bytes)
-        .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?;
+    let mut envelope = envelope(platform, cpu.await?);
     let bundle = platforms::nvidia_gpu::attest::collect_bundle(
         user_nonce,
         types::NvidiaGpuBinding::default(),
     )
     .await?;
     envelope.nvidia_gpu = Some(bundle);
-    serde_json::to_vec(&envelope).map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))
+    to_bytes(&envelope)
+}
+
+fn envelope(platform: PlatformType, evidence: serde_json::Value) -> AttestationEvidence {
+    AttestationEvidence {
+        platform,
+        evidence,
+        nvidia_gpu: None,
+        collateral: Vec::new(),
+    }
+}
+
+fn to_bytes(envelope: &AttestationEvidence) -> Result<Vec<u8>> {
+    serde_json::to_vec(envelope).map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StockOnly;
+
+    impl Attester for StockOnly {
+        fn platform(&self) -> PlatformType {
+            PlatformType::Tdx
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn evidence<'a>(&self, report_data: &'a [u8], _: &'a AttestOptions) -> EvidenceFuture<'a> {
+            json_value(async move { Ok(report_data.to_vec()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_platform_without_its_own_site_evidence_gives_its_stock_evidence() {
+        let options = AttestOptions::default();
+        let site = StockOnly.site_evidence(b"nonce", &options).await.unwrap();
+        assert_eq!(site, StockOnly.evidence(b"nonce", &options).await.unwrap());
+    }
+
+    #[cfg(feature = "nvidia-gpu-attest")]
+    #[tokio::test]
+    async fn a_short_gpu_nonce_is_refused_before_any_cpu_evidence_is_collected() {
+        let cpu: EvidenceFuture<'_> = Box::pin(async { panic!("CPU evidence was collected") });
+        assert!(with_nvidia_gpu(PlatformType::Snp, b"short", cpu)
+            .await
+            .is_err());
+    }
 }
