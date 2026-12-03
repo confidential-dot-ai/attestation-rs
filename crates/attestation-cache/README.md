@@ -16,6 +16,9 @@ vendors  <-  site cache (upstream: the vendors; the only egress to vendors)
          <-  attesters in the host's VMs, over vsock
 ```
 
+A site cache is unrelated to the API's site mode, which never fetches
+collateral; see [site mode](../../docs/collateral.md#site-mode).
+
 ## Behaviour
 
 - One upstream fetch per piece, however many clients ask at once.
@@ -95,7 +98,9 @@ upstream = "https://cache.example"
 upstream_key = "replace-with-the-site-secret"
 ```
 
-Replace the example URL with the TLS site-cache endpoint. Do not set `keys`
+Replace the example URL with the TLS site-cache endpoint. Its certificate
+must chain to a root in the Mozilla set bundled into the binary; the system
+trust store is not used, so a private CA does not work. Do not set `keys`
 on this host listener: automatically discovering guests send no key. Restrict
 host access to loopback and intended vsock guests. A configured upstream
 failure never falls back to direct vendors.

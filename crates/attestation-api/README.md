@@ -50,8 +50,8 @@ All endpoints except `/health` require `Authorization: Bearer TOKEN` when
 keys are configured. An empty list allows unauthenticated access and logs a
 warning. Set `attestation.enabled = false` for a verifier-only deployment.
 `attestation.platforms` restricts generation, not the caller's verification
-policy. Default builds verify NVIDIA bundles; GPU collection requires
-`--features nvidia-gpu-attest` plus the SDK/runtime on Linux.
+policy. Default builds verify NVIDIA bundles through NRAS; GPU collection
+requires `--features nvidia-gpu-attest` plus the SDK/runtime on Linux.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
@@ -115,7 +115,10 @@ guest can attest as that platform, or `503 no_platform` otherwise. In the
 latter case `/health` reports `"platform": null`. `/health`
 reports `"mode": "stock"` or `"mode": "site"` and, in site mode, the
 generation file's SHA-256 in `generation`. See the
-[generation file](../../docs/collateral.md#site-mode).
+[generation file](../../docs/collateral.md#site-mode). The
+`attestation-site-collateral` binary records a generation's NVIDIA objects and
+checks a finished generation offline; see
+[preparing GPU objects](../../docs/collateral.md#preparing-and-checking-gpu-objects-attestation-site-collateral).
 
 The server additionally refuses these policies with 400:
 
@@ -208,15 +211,17 @@ Set `attestation.allow_legacy_params = false` to refuse `params` with a 400.
 | --- | --- |
 | 200 | Evaluated; inspect `passed` (a `params` request: passed) |
 | 400 `bad_request` | Malformed request or invalid/disallowed params |
-| 401 | Missing/incorrect configured bearer token |
+| 401 `unauthorized` | Missing/incorrect configured bearer token |
 | 413 `payload_too_large` | Body exceeds 1 MiB |
 | 415 `unsupported_media_type` | Missing JSON content type |
 | 422 `platform_not_allowed` | No policy for the evidence platform |
 | 422 `verification_failed` | Evidence/collateral cannot be verified, or a `params` request did not pass |
 | 502 `collateral_unavailable` | Missing collateral could not be fetched (or not within `verify.fetch_deadline_ms`); bounded retry may help |
 | 503 `overloaded` | The queue is full, no worker was free within `verify.queue_deadline_ms`, or the request outlived its total deadline |
+| 503 `no_platform` | No platform detected, for `/platform` or `/attest` with `"platform": "auto"` |
 
-502 and 503 carry `Retry-After` (1 s unless a vendor asked for longer); honor it. Match error keys, not
+`collateral_unavailable` and `overloaded` carry `Retry-After` (1 s unless a
+vendor asked for longer, at most 3600 s); honor it. Match error keys, not
 message text. A request for tokens without token configuration also fails;
 turn on token configuration before requesting them.
 
@@ -240,5 +245,10 @@ replace workload authorization, challenge management or network access control.
 ## Container
 
 `docker build .` builds the API image from the workspace root. The published
-image is `ghcr.io/confidential-dot-ai/attestation-api`. No deployment or live
-hardware validation is implied by the examples above.
+image is `ghcr.io/confidential-dot-ai/attestation-api`. It is built without
+`nvidia-gpu-attest`, so it cannot collect GPU evidence or run site mode with
+`local_gpu_verification`. A container usually has no configfs mount; at
+startup the service mounts configfs at `/sys/kernel/config` when nothing is
+mounted there and it has `CAP_SYS_ADMIN`, so ConfigFS TSM reports work without
+a device node. No deployment or live hardware validation is implied by the
+examples above.

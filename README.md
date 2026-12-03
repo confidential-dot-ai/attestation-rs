@@ -30,16 +30,19 @@ collateral against built-in vendor roots; a shared cache supports hosts and site
 
 This is the library's platform matrix. The six CPU platform features are enabled
 by default; add `dstack` for its TDX socket integration. Generation needs the
-`attest` feature and Linux with the matching guest devices or socket. The
+`attest` feature and Linux with the matching guest device, ConfigFS TSM
+reports or socket. The
 [WASM harness](crates/attestation-wasm/README.md) includes all seven verifiers.
 See each interface guide for its exposed platforms and build features.
 
 **NVIDIA GPUs:** GPU and NVSwitch evidence travels with the CPU evidence of
-the same guest and is bound to its challenge. Add `nvidia-gpu` to verify it,
-through NVIDIA's attestation service (NRAS) or, for GPUs, locally with
-NVIDIA's SDK from held collateral. Collection uses `nvidia-gpu-attest`,
-NVIDIA's SDK and `libnvat` on a guest with CC-mode GPUs. The CLI and HTTP API
-support GPU verification; the WASM harness verifies CPU evidence only. See the
+the same guest and is bound to its challenge. Add `nvidia-gpu` to verify it
+through NVIDIA's attestation service (NRAS). Builds with `nvidia-gpu-attest`
+on Linux can instead verify GPUs (not NVSwitches) locally with NVIDIA's SDK,
+from RIMs and certificate statuses the caller holds. Collection also uses
+`nvidia-gpu-attest`, NVIDIA's SDK and `libnvat` on a guest with CC-mode GPUs.
+The CLI and HTTP API support GPU verification; the WASM harness verifies CPU
+evidence only. See the
 [GPU workflow and trust boundaries](docs/collateral.md#nvidia-gpu).
 
 ## Verify evidence in Rust
@@ -158,8 +161,11 @@ stdin, GPU options, offline mode and failure exit codes.
 
 - [Evidence and collateral](docs/collateral.md): envelope lifecycle, trust,
   freshness, offline use and upstream discovery.
-- [Migration](docs/migration.md): changes from the released 0.5.0 interface.
-  These docs describe this checkout.
+- [Site mode](docs/collateral.md#site-mode): verify TDX or SEV-SNP workers,
+  and their GPUs, against a generation of vendor objects prepared in advance,
+  with no fetching.
+- [Migration](docs/migration.md): moving from v0.6.0 or earlier to the
+  interface introduced in v0.7.0. These docs describe this checkout.
 
 ## Build and check
 
@@ -175,7 +181,10 @@ cargo doc --locked --workspace --no-deps
 ```
 
 The default API build verifies GPU bundles. For collection, add
-`--features nvidia-gpu-attest` on a suitably provisioned Linux guest.
+`--features nvidia-gpu-attest` on a suitably provisioned Linux guest. That
+feature also enables local GPU verification in site mode and builds the
+`attestation-site-collateral` tool
+([preparing GPU objects](docs/collateral.md#preparing-and-checking-gpu-objects-attestation-site-collateral)).
 `docker build .` builds the API image, published as
 `ghcr.io/confidential-dot-ai/attestation-api`. Every `main` commit is pushed
 as `sha-<first 7 of the commit>`; a release adds its `vX.Y.Z` name to that
