@@ -3,7 +3,6 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
 use sev::firmware::guest::Firmware;
-use sev::firmware::host::{CertTableEntry, CertType};
 
 use crate::attest::{json_value, AttestOptions, Attester, EvidenceFuture};
 use crate::error::{AttestationError, Result};
@@ -29,25 +28,6 @@ const TSM_PROVIDER: &str = "sev_guest";
 pub fn is_available() -> bool {
     Path::new(SEV_GUEST_DEVICE_PATH).exists()
         || tsm::has_provider(Path::new(tsm::REPORT_PATH), TSM_PROVIDER)
-}
-
-/// Extract certificates from the sev crate's cert table entries.
-fn certs_to_chain(certs: Vec<CertTableEntry>) -> Option<SnpCertChain> {
-    let mut vcek = None;
-    let mut ask = None;
-    let mut ark = None;
-
-    for entry in &certs {
-        let encoded = BASE64.encode(entry.data());
-        match entry.cert_type {
-            CertType::VCEK | CertType::VLEK => vcek = Some(encoded),
-            CertType::ASK => ask = Some(encoded),
-            CertType::ARK => ark = Some(encoded),
-            _ => {}
-        }
-    }
-
-    vcek.map(|v| SnpCertChain { vcek: v, ask, ark })
 }
 
 /// The event log, base64 encoded; `None` only when the file does not exist
@@ -203,42 +183,92 @@ fn chain_that(
     Ok(chain)
 }
 
-/// The extended report from `/dev/sev-guest`: the attestation report and the
-/// certificate table the host supplied.
-fn device_report(data: [u8; 64]) -> Result<(Vec<u8>, Option<SnpCertChain>)> {
+/// The report alone from `/dev/sev-guest`: the guest asks for no certificate
+/// table, so the host supplies none.
+fn device_report(data: [u8; 64]) -> Result<Vec<u8>> {
     let mut firmware = Firmware::open().map_err(|e| {
-        AttestationError::HardwareAccessFailed(format!("Firmware::open failed: {}", e))
+        AttestationError::HardwareAccessFailed(format!("Firmware::open failed: {e}"))
     })?;
-    let (report_bytes, certs) =
-        firmware
-            .get_ext_report(None, Some(data), Some(0))
-            .map_err(|e| {
-                AttestationError::HardwareAccessFailed(format!("get_ext_report failed: {}", e))
-            })?;
-    Ok((report_bytes, certs.and_then(certs_to_chain)))
+    firmware
+        .get_report(None, Some(data), Some(0))
+        .map_err(|e| AttestationError::HardwareAccessFailed(format!("get_report failed: {e}")))
 }
 
-/// Generate SNP attestation evidence.
-pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
-    let padded = pad_report_data(report_data, 64)?;
-    let data: [u8; 64] = padded
-        .try_into()
-        .map_err(|_| AttestationError::ReportDataTooLarge { max: 64 })?;
+/// The certificate chain for a report that came without one: none, which a
+/// verifier can stand in for only on a VCEK-signed report that names its chip.
+fn device_chain(report: &[u8]) -> Result<Option<SnpCertChain>> {
+    if signed_by_vlek(report)? {
+        return Err(AttestationError::HardwareAccessFailed(
+            "the SNP report is signed with a VLEK, and /dev/sev-guest returns no certificate; \
+             a VLEK-signed guest needs ConfigFS TSM"
+                .to_string(),
+        ));
+    }
+    chain_that(report, &[], |_, _| false)
+}
 
-    let (report_bytes, cert_chain) = if Path::new(SEV_GUEST_DEVICE_PATH).exists() {
-        device_report(data)?
-    } else {
+/// The report data block: `report_data` zero-padded to 64 bytes.
+fn report_data_block(report_data: &[u8]) -> Result<[u8; 64]> {
+    pad_report_data(report_data, 64)?
+        .try_into()
+        .map_err(|_| AttestationError::ReportDataTooLarge { max: 64 })
+}
+
+fn tsm_is_available() -> bool {
+    tsm::has_provider(Path::new(tsm::REPORT_PATH), TSM_PROVIDER)
+}
+
+/// Generate SNP attestation evidence, with the host's certificate chain when
+/// ConfigFS TSM supplies one a verifier would accept.
+pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
+    let data = report_data_block(report_data)?;
+    let (report_bytes, cert_chain) = if tsm_is_available() {
         let tsm::Report { report, aux } =
             tsm::report(Path::new(tsm::REPORT_PATH), TSM_PROVIDER, &data)?;
         log::info!("SNP report generated via ConfigFS TSM");
         let chain = tsm_chain(&report, &aux)?;
         (report, chain)
+    } else {
+        let report = device_report(data)?;
+        let chain = device_chain(&report)?;
+        (report, chain)
     };
+    with_event_log(&report_bytes, cert_chain)
+}
+
+/// Generate SNP evidence for a site verifier: the raw VCEK-signed report and
+/// the event log, without any certificate the host could supply.
+pub(crate) async fn generate_site_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
+    let data = report_data_block(report_data)?;
+    let report = if Path::new(SEV_GUEST_DEVICE_PATH).exists() {
+        device_report(data)?
+    } else {
+        tsm::report_only(Path::new(tsm::REPORT_PATH), TSM_PROVIDER, &data)?
+    };
+    check_site_report(&report)?;
+    with_event_log(&report, None)
+}
+
+/// A site verifier selects its held VCEK by the chip the report names.
+fn check_site_report(report: &[u8]) -> Result<()> {
+    if signed_by_vlek(report)? {
+        return Err(AttestationError::HardwareAccessFailed(
+            "site mode takes VCEK-signed SNP reports, and this one is VLEK-signed".to_string(),
+        ));
+    }
+    if !names_its_chip(report) {
+        return Err(AttestationError::HardwareAccessFailed(
+            "site mode takes SNP reports that name their chip, and this one masks it".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn with_event_log(report: &[u8], cert_chain: Option<SnpCertChain>) -> Result<SnpEvidence> {
     // Read after the report: the log then holds the prefix the report commits to.
     let event_log = read_event_log(Path::new(EVENT_LOG_PATH))?;
-
     Ok(SnpEvidence {
-        attestation_report: BASE64.encode(&report_bytes),
+        attestation_report: BASE64.encode(report),
         cert_chain,
         event_log,
     })
@@ -259,6 +289,13 @@ impl Attester for Snp {
         _options: &'a AttestOptions,
     ) -> EvidenceFuture<'a> {
         json_value(generate_evidence(report_data))
+    }
+    fn site_evidence<'a>(
+        &self,
+        report_data: &'a [u8],
+        _options: &'a AttestOptions,
+    ) -> EvidenceFuture<'a> {
+        json_value(generate_site_evidence(report_data))
     }
 }
 
@@ -386,6 +423,38 @@ mod tests {
         let mut in_entries = table;
         in_entries[16..20].copy_from_slice(&0u32.to_le_bytes());
         assert!(aux_chain(&in_entries, false).is_none());
+    }
+
+    #[test]
+    fn a_report_without_a_chain_is_refused_when_vlek_signed_or_chip_masked() {
+        assert!(device_chain(&report_signed_by(0)).unwrap().is_none());
+        let refused = device_chain(&report_signed_by(1)).unwrap_err();
+        assert!(refused.to_string().contains("VLEK"), "{refused}");
+        let mut masked = report_signed_by(0);
+        masked[0x1a0] = 0;
+        assert!(device_chain(&masked).is_err());
+        assert!(device_chain(&report_signed_by(7)).is_err());
+    }
+
+    #[test]
+    fn site_evidence_takes_only_a_vcek_signed_report_that_names_its_chip() {
+        check_site_report(&report_signed_by(0)).unwrap();
+        let vlek = check_site_report(&report_signed_by(1)).unwrap_err();
+        assert!(vlek.to_string().contains("VLEK-signed"), "{vlek}");
+        assert!(check_site_report(&report_signed_by(7)).is_err());
+        let mut masked = report_signed_by(0);
+        masked[0x1a0] = 0;
+        let refused = check_site_report(&masked).unwrap_err();
+        assert!(refused.to_string().contains("masks"), "{refused}");
+        assert!(check_site_report(&[0; 16]).is_err());
+    }
+
+    #[test]
+    fn report_data_is_padded_to_one_block() {
+        let mut expected = [0; 64];
+        expected[..3].copy_from_slice(b"abc");
+        assert_eq!(report_data_block(b"abc").unwrap(), expected);
+        assert!(report_data_block(&[1; 65]).is_err());
     }
 
     #[test]

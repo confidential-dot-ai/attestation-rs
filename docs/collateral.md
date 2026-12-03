@@ -252,7 +252,9 @@ without grace, at or above its version floor, and revokes the ASK of no
 enrolled VCEK.
 
 `/attest` emits bare evidence of the generation's platform, TDX or SEV-SNP,
-with GPU evidence when asked, and attaches no collateral. `/verify` returns its verdict directly and verifies
+with GPU evidence when asked. For SNP, the collector requests the signed
+report without reading a host certificate table; the verifier uses the
+VCEK from the generation. `/attest` attaches no collateral. `/verify` returns its verdict directly and verifies
 NVIDIA GPU evidence only with `local_gpu_verification = true`, locally with
 NVIDIA's SDK against the generation's RIMs and statuses. The SDK checks the
 certificates that sign NVIDIA's statuses against the guest's clock, not the

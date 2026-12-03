@@ -68,7 +68,10 @@ pub async fn handler(
         let evidence_bytes = if req.nvidia_gpu {
             #[cfg(feature = "nvidia-gpu-attest")]
             {
-                attestation::attest_with_nvidia_gpu(platform, &report_data, &options).await?
+                state
+                    .mode
+                    .attest_with_nvidia_gpu(platform, &report_data, &options)
+                    .await?
             }
             #[cfg(not(feature = "nvidia-gpu-attest"))]
             {
@@ -79,7 +82,7 @@ pub async fn handler(
                 ));
             }
         } else {
-            attestation::attest(platform, &report_data, &options).await?
+            state.mode.attest(platform, &report_data, &options).await?
         };
 
         let evidence_bytes = state
