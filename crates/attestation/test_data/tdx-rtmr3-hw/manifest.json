@@ -1,0 +1,111 @@
+{
+  "format": 1,
+  "purpose": "TDX RTMR[3] runtime-measurement golden vector (attestation-go runtimemeasure convention)",
+  "captured_utc": "2026-12-04T09:15:19Z",
+  "convention": {
+    "library": "attestation-go@6b3b146 runtimemeasure",
+    "seed": "Seed(anchor)=SHA384(0x00*48 || SHA384(anchor))",
+    "event": "Event(d)=SHA384(\"sha256:<hex>\")",
+    "expected_rtmr3": "FromDigestsSeeded(Seed(anchor), digests.txt)"
+  },
+  "expected_rtmr3_hex": "7026a45a1a338edb2fdcb89baefa136bc60707d5b8088332308110b56afcaa13211079090fc49fd762359b0c4f932852",
+  "quoted_rtmr3_hex": "7026a45a1a338edb2fdcb89baefa136bc60707d5b8088332308110b56afcaa13211079090fc49fd762359b0c4f932852",
+  "seed_hex": "c99f7f0708b33ce2b8ea6367c4b45dfb0ddc8df1c176e07095c82c17eb302c9569198b4c1dd5ae604d931ed0513ff3f8",
+  "nonce_hex": "72746d72332d766563746f722f6e6f6e63652f763115161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "anchor_sha384_hex": "1e0682c608bb5dc2979f5ff9366e1aa151e2bcb3b70a10ed670779cca576d78b11867ca3b4fdba4b78c26ee55fcef272",
+  "digests": [
+    "sha256:306cebf1c86fb8a99e41136cbe985a47ed889ba20df150dc6bda60cd42ab4a38",
+    "sha256:aecc6cb40a06bfa088d9e296ad598acc9927546f930e3747b56ecb63446329ce",
+    "sha256:6e2f08c349c61b93e9aceead52ec5e4f9e6052136ea665cfa9f318d03a8263d4",
+    "sha256:94b7ede8b2bb8a3720a95c3d832f4fc9d0f388dc45a5d81c17bc281b0ec3abd5"
+  ],
+  "journal_digests": [
+    "sha256:306cebf1c86fb8a99e41136cbe985a47ed889ba20df150dc6bda60cd42ab4a38",
+    "sha256:aecc6cb40a06bfa088d9e296ad598acc9927546f930e3747b56ecb63446329ce",
+    "sha256:6e2f08c349c61b93e9aceead52ec5e4f9e6052136ea665cfa9f318d03a8263d4",
+    "sha256:94b7ede8b2bb8a3720a95c3d832f4fc9d0f388dc45a5d81c17bc281b0ec3abd5",
+    "sha256:058ccf0353826f503668be50b16006df6f8591da368ced2898ccf3dc9cb57c34"
+  ],
+  "rtmr3_after_quote_hex": "98047eac6e7b6dccaf12ca07c51fb24c4ae9634453f9613137c51bfb660c65ac3b3327ea2d3ee7c270368faf8660c2fa",
+  "expected_match_binding_prefix": 4,
+  "fmspc": "70a06d070000",
+  "platform": {
+    "qemu": "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.2), -accel kvm, tdx-guest object, 2 vCPU, 2G, quote via QGS unix socket",
+    "tdvf": {
+      "path": "/opt/kata/share/ovmf/OVMF.inteltdx.fd",
+      "sha256": "2af9e5e974c0dc201163d1fd419f234cc4b6e64e99425ce6619e9a077fb0c0b6",
+      "kata_version": "3.30.0"
+    },
+    "kernel": {
+      "path": "~/build/tdx-validate/build/vmlinuz",
+      "sha256": "9f55ef7253055a9cf68f8a04323c93dead2fca617386d842fbde9ca7b178b27e",
+      "uname": "Linux (none) 7.0.0-38-generic #38-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep  4 09:10:14 UTC 2026 x86_64 GNU/Linux"
+    },
+    "modules": {
+      "tsm_report.ko": "5163d8ce308a07b5f4c89e0932d05caad84a1a480d50a83dafcf376ad2c3cab3",
+      "tdx-guest.ko": "0ce1e6a77b7a8f38e3e9346f90bb8b7e5d1d8e73b1fe7bf6d9bb50ac55be5c26"
+    },
+    "cmdline": "initrd=initrd console=ttyS0 panic=-1",
+    "host_launch_utc": "2026-12-04T09:15:16Z",
+    "host_capture_end_utc": "2026-12-04T09:15:25Z"
+  },
+  "tcb_status": "UpToDate",
+  "files": [
+    {
+      "path": "anchor.pem",
+      "sha256": "123e5303161234e38d73d51cad34011e5cacc362938fbdfd527ca6934694de70"
+    },
+    {
+      "path": "capture-time.txt",
+      "sha256": "072b4c01d570ac8b509a8de2d5f28df7016b435d5a11728f8951073d0d535be8"
+    },
+    {
+      "path": "ccel/CCEL",
+      "sha256": "e1458d1c6f0dfaa074783e3f67a881c4f2a9c8a2e61d7b69a729bfd0a07aa655"
+    },
+    {
+      "path": "ccel/data_CCEL",
+      "sha256": "6da7670bc026074a0b65003df3ed06835f208fc0c956c538c06b7d3577901310"
+    },
+    {
+      "path": "collateral/go-pcs.json",
+      "sha256": "ecbdd1fe173ff3cf348d7cdaf9db413875cff1ab6abbd1694d0eb12748d92ff4"
+    },
+    {
+      "path": "collateral/rs-cache/attestation/47bfb550aef273d738c13eb341d37301.json",
+      "sha256": "dd19d9d81fd86ec62e10d3f09fd9b7df6592882b7329dbb074973d7572ebd3c5"
+    },
+    {
+      "path": "collateral/rs-cache/attestation/5ba43fc3726b9a75c19b84afc116967a.json",
+      "sha256": "fd4fb234056140740c65d645a861bdbd762f64bec21ae5902f1a9d856247b1ac"
+    },
+    {
+      "path": "collateral/rs-cache/attestation/719dd8c87977f63c165bbc2f350cc3d0.json",
+      "sha256": "8ed9d369e50215c4a2ed4b6d18ebb1fbd6513141323c1db0ff59df799df6d820"
+    },
+    {
+      "path": "collateral/rs-cache/attestation/c56e36bf5a7e69fe044b6a8e394d2928.json",
+      "sha256": "7130f405cadf19ed94448d1bcfa6df628407fe07f218da707ba0f2f4200d264f"
+    },
+    {
+      "path": "digests.txt",
+      "sha256": "7eb7c759f7e0d235b169a71efdf71bf794108abd20b28742908daf981762f9c1"
+    },
+    {
+      "path": "evidence.json",
+      "sha256": "432c35c3a95954a39c52e54bf3bd54f86a553b6f9510a567ce477303ed682ed3"
+    },
+    {
+      "path": "journal.txt",
+      "sha256": "83d4c9a644b52631b07e0190426aa638425c16385726445d20edbbec9d010196"
+    },
+    {
+      "path": "nonce.bin",
+      "sha256": "6f84e6d7a38b42d81c055dcad083df845e3fb9be12f23668e4d951aec165e8df"
+    },
+    {
+      "path": "quote.bin",
+      "sha256": "0bdaca7501bdf4b70c36de7dd9ac3771b0858822d94225a1b51146196079403f"
+    }
+  ]
+}
