@@ -212,6 +212,29 @@ fn malformed_lines_are_skipped_and_reported() {
     assert_eq!(node.extends.get(), 0);
 }
 
+/// A digest recorded after a partial last line gets its own line, so the
+/// journal still explains the register on the next open.
+#[test]
+fn a_record_after_a_partial_line_survives_a_restart() {
+    let (_dir, node_path, journal_path) = paths();
+    let node = FoldingNode::new(&node_path, from_digests(&[DIGEST_A]));
+    write_journal(&journal_path, &format!("{DIGEST_A}\n{}", &DIGEST_B[..20]));
+    let (mut journal, problems) = Journal::open(&journal_path, &node).unwrap();
+    assert!(
+        matches!(problems[..], [Error::MalformedEntry(_)]),
+        "{problems:?}"
+    );
+    assert!(journal.measure_once(DIGEST_B).unwrap());
+
+    let (journal, problems) = Journal::open(&journal_path, &node).unwrap();
+    assert!(
+        matches!(problems[..], [Error::MalformedEntry(_)]),
+        "{problems:?}"
+    );
+    assert_eq!(journal.digests(), [DIGEST_A, DIGEST_B]);
+    assert_eq!(node.value(), from_digests(&[DIGEST_A, DIGEST_B]));
+}
+
 #[test]
 fn a_failed_extend_rolls_the_record_back() {
     let (_dir, node_path, journal_path) = paths();

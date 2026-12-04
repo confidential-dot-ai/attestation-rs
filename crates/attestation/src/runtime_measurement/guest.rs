@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -229,11 +229,20 @@ impl<R: Register> Journal<R> {
     /// page cache could vanish after the extend landed, which nothing repairs.
     fn record(&mut self, digest: &str) -> std::io::Result<()> {
         let mut file = fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .open(&self.path)?;
-        file.write_all(format!("{digest}\n").as_bytes())?;
+        // A partial last line from an interrupted append would swallow this
+        // digest, and the next open could no longer explain the register.
+        let len = file.metadata()?.len();
+        let mut last = *b"\n";
+        if len > 0 {
+            file.read_exact_at(&mut last, len - 1)?;
+        }
+        let separator = if last[0] == b'\n' { "" } else { "\n" };
+        file.write_all(format!("{separator}{digest}\n").as_bytes())?;
         file.sync_all()?;
         self.order.push(digest.to_owned());
         Ok(())
