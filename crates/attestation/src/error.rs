@@ -106,6 +106,10 @@ pub enum AttestationError {
     #[cfg(feature = "nvidia-gpu")]
     NvidiaGpuSubmoduleNonceMismatch { name: String },
 
+    #[error("NVIDIA device \"{name}\" did not pass its kind's signed architecture check")]
+    #[cfg(feature = "nvidia-gpu")]
+    NvidiaGpuArchCheckFailed { name: String },
+
     #[error("GPU bundle requires NvidiaGpuParams::user_nonce")]
     #[cfg(feature = "nvidia-gpu")]
     NvidiaGpuUserNonceMissing,

@@ -196,6 +196,28 @@ checks each NRAS submodule's signed nonce rather than re-deriving NVIDIA's
 detached submodule digest. No live GPU end-to-end validation is implied by
 these interfaces.
 
+GPUs and NVSwitches are verified in separate groups, each under its own
+derived nonce. Verification fails unless each device's token has its group's
+`eat_nonce` and passes its kind's signed checks:
+`x-nvidia-gpu-attestation-report-nonce-match` and `x-nvidia-gpu-arch-check`
+for a GPU, `x-nvidia-switch-attestation-report-nonce-match` and
+`x-nvidia-switch-arch-check` for an NVSwitch. If a required check is absent
+or false, `/verify` returns 422 `verification_failed`.
+A signed `hwmodel` that does not name its group's architecture instead sets
+`device_count_match` to false, as does a group without exactly one claim per
+device, so the result does not pass. Each verified device in
+the GPU result's `claims.devices` carries `kind` (`"gpu"` or `"switch"`), the
+group it was verified in, and `hwmodel`, the signed model string exactly as
+NVIDIA issued it, such as `GH100 A01 GSP BROM` or `LS_10 A01 FSP BROM`.
+`/verify` answers these devices at `result.gpu.claims.devices` for `policies`
+requests and at `result.claims.nvidia_gpu.devices` for `params` requests.
+`expected_archs` and `device_count_match` cover every device, NVSwitches
+included, so an allowlist of GPU models should check only the devices whose
+`kind` is `"gpu"`. A `policies` request reports an architecture or count mismatch in
+`result.gpu.archs_allowed` or `result.gpu.device_count_match`, with `passed`
+false. A `params` request returns 422 `verification_failed` instead. Local verification refuses NVSwitch evidence, so every
+device it verifies is a GPU.
+
 ## Site mode
 
 The service runs in site mode for its whole life when its configuration has

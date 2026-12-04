@@ -10,10 +10,12 @@ use serde_json::Value;
 use super::rim::NvidiaSignedRim;
 use crate::error::Result;
 use crate::platforms::nvidia_gpu::rules::{
-    check_device_report_nonce, check_submodule_nonce, device_claims_from_submodule,
-    device_policy_holds, gpu_result, one_claim_per_device,
+    attested_device_claims, check_submodule_nonce, device_policy_holds, gpu_result,
+    one_claim_per_device,
 };
-use crate::types::{NvidiaGpuClaims, NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult};
+use crate::types::{
+    NvidiaDeviceKind, NvidiaGpuClaims, NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult,
+};
 
 /// A value a finding must have.
 #[derive(Debug, Clone, Copy)]
@@ -83,9 +85,10 @@ const REQUIRED_OF_CHAIN: [(&str, Required); 3] = [
 /// the one the verifier derived and gave the SDK, which refuses evidence under
 /// any other.
 ///
-/// Findings made for another nonce, or without the SDK's report nonce match,
-/// are an error. A device that fails any other finding, or a RIM signer
-/// certificate that began after `now`, makes `overall_ok` false.
+/// Findings made for another nonce, or without the SDK's passed report nonce
+/// match and GPU architecture check, are an error. A device that fails any
+/// other finding, or a RIM signer certificate that began after `now`, makes
+/// `overall_ok` false.
 pub(crate) fn judge(
     findings: &[Value],
     rims: &[NvidiaSignedRim],
@@ -101,8 +104,8 @@ pub(crate) fn judge(
     for (index, finding) in findings.iter().enumerate() {
         let name = format!("GPU finding {index}");
         check_submodule_nonce(&name, finding, nonce)?;
-        let claims = device_claims_from_submodule(finding);
-        check_device_report_nonce(&name, &claims)?;
+        // INVARIANT: SdkInput refuses NVSwitch evidence, so every finding is a GPU's.
+        let claims = attested_device_claims(&name, finding, NvidiaDeviceKind::Gpu)?;
         if let Some(unmet) = unmet_finding(finding, now) {
             log::warn!("{name} failed local verification: {unmet}");
             every_device_verified = false;
@@ -229,7 +232,9 @@ mod tests {
         let [device] = result.claims.devices.as_slice() else {
             panic!("{:?}", result.claims.devices);
         };
+        assert_eq!(device.kind, Some(NvidiaDeviceKind::Gpu));
         assert_eq!(device.arch, Some(NvidiaGpuArch::Blackwell));
+        assert_eq!(device.hwmodel.as_deref(), Some("GB100 A01 GSP BROM"));
         assert_eq!(
             device.ueid.as_deref(),
             Some("429642830443261298946467304028136857378647582545")
@@ -474,6 +479,24 @@ mod tests {
         let mut not_reported = saved_findings();
         not_reported[0].as_object_mut().unwrap().remove(key);
         assert!(mismatch(&not_reported, &nonce()));
+    }
+
+    #[test]
+    fn findings_without_a_passed_gpu_arch_check_are_an_error() {
+        let key = "x-nvidia-gpu-arch-check";
+        let mut failed = saved_findings();
+        failed[0][key] = json!(false);
+        let mut missing = saved_findings();
+        let check = missing[0].as_object_mut().unwrap().remove(key).unwrap();
+        let mut switch_named = missing.clone();
+        switch_named[0]["x-nvidia-switch-arch-check"] = check;
+        for findings in [failed, missing, switch_named] {
+            let err = judge(&findings, &rims(), &bundle(), &params(), &nonce(), CAPTURED);
+            assert!(
+                matches!(err, Err(AttestationError::NvidiaGpuArchCheckFailed { .. })),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

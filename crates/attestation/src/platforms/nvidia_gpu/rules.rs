@@ -5,8 +5,8 @@
 use crate::error::{AttestationError, Result};
 use crate::platforms::nvidia_gpu::{gpu_nonce, switch_nonce};
 use crate::types::{
-    NvidiaGpuArch, NvidiaGpuClaims, NvidiaGpuDeviceClaims, NvidiaGpuEvidenceBundle,
-    NvidiaGpuParams, NvidiaGpuResult,
+    NvidiaDeviceKind, NvidiaGpuArch, NvidiaGpuBinding, NvidiaGpuClaims, NvidiaGpuDeviceClaims,
+    NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult,
 };
 
 pub(crate) fn arch_nonce(
@@ -14,9 +14,26 @@ pub(crate) fn arch_nonce(
     user_nonce: &[u8],
     bundle: &NvidiaGpuEvidenceBundle,
 ) -> [u8; 32] {
-    match arch {
-        NvidiaGpuArch::Ls10 => switch_nonce(user_nonce, &bundle.binding),
-        _ => gpu_nonce(user_nonce, &bundle.binding),
+    arch.kind().nonce(user_nonce, &bundle.binding)
+}
+
+impl NvidiaDeviceKind {
+    /// The SPDM nonce devices of this kind are challenged with.
+    fn nonce(self, user_nonce: &[u8], binding: &NvidiaGpuBinding) -> [u8; 32] {
+        match self {
+            NvidiaDeviceKind::Gpu => gpu_nonce(user_nonce, binding),
+            NvidiaDeviceKind::Switch => switch_nonce(user_nonce, binding),
+        }
+    }
+
+    /// The name NRAS gives this kind's device claim `name`, such as
+    /// `x-nvidia-switch-attestation-report-nonce-match`.
+    fn claim_name(self, name: &str) -> String {
+        let prefix = match self {
+            NvidiaDeviceKind::Gpu => "x-nvidia-gpu-",
+            NvidiaDeviceKind::Switch => "x-nvidia-switch-",
+        };
+        format!("{prefix}{name}")
     }
 }
 
@@ -207,14 +224,42 @@ pub(crate) fn check_submodule_nonce(
     }
 }
 
+/// The claims of the device `name`, attested as a `kind` device by `body`,
+/// the submodule claims already bound to this session's nonce. Its kind's
+/// signed report nonce match and architecture check must both pass; only
+/// then do the claims name their kind.
+pub(crate) fn attested_device_claims(
+    name: &str,
+    body: &serde_json::Value,
+    kind: NvidiaDeviceKind,
+) -> Result<NvidiaGpuDeviceClaims> {
+    let mut claims = device_claims_from_submodule(body, kind);
+    check_device_report_nonce(name, &claims)?;
+    check_device_arch(name, &claims)?;
+    claims.kind = Some(kind);
+    Ok(claims)
+}
+
 /// The device's SPDM report must have been produced for this session's nonce
-/// (`x-nvidia-gpu-attestation-report-nonce-match`); otherwise it could be a
-/// replay, so the evidence is not genuine.
-pub(crate) fn check_device_report_nonce(name: &str, dc: &NvidiaGpuDeviceClaims) -> Result<()> {
+/// (`x-nvidia-<kind>-attestation-report-nonce-match`); otherwise it could be
+/// a replay, so the evidence is not genuine.
+fn check_device_report_nonce(name: &str, dc: &NvidiaGpuDeviceClaims) -> Result<()> {
     if dc.nonce_match == Some(true) {
         Ok(())
     } else {
         Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch {
+            name: name.to_string(),
+        })
+    }
+}
+
+/// The verifier must have found the device's evidence to be of its kind's
+/// expected architecture (`x-nvidia-<kind>-arch-check`).
+fn check_device_arch(name: &str, dc: &NvidiaGpuDeviceClaims) -> Result<()> {
+    if dc.arch_check == Some(true) {
+        Ok(())
+    } else {
+        Err(AttestationError::NvidiaGpuArchCheckFailed {
             name: name.to_string(),
         })
     }
@@ -245,12 +290,22 @@ pub(crate) fn device_policy_holds(
     failed.is_none()
 }
 
-/// Decode a single GPU submodule JWT body into [`NvidiaGpuDeviceClaims`].
-pub(crate) fn device_claims_from_submodule(body: &serde_json::Value) -> NvidiaGpuDeviceClaims {
+/// Decode a device's submodule JWT body, reading its device claims under
+/// `kind`'s names. The result does not name a kind.
+fn device_claims_from_submodule(
+    body: &serde_json::Value,
+    kind: NvidiaDeviceKind,
+) -> NvidiaGpuDeviceClaims {
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(String::from);
     let b = |k: &str| body.get(k).and_then(|v| v.as_bool());
+    let device_b = |name: &str| b(&kind.claim_name(name));
 
+    let gpu = match kind {
+        NvidiaDeviceKind::Gpu => body,
+        NvidiaDeviceKind::Switch => &serde_json::Value::Null,
+    };
     NvidiaGpuDeviceClaims {
+        kind: None,
         arch: body
             .get("hwmodel")
             .and_then(|v| v.as_str())
@@ -260,13 +315,15 @@ pub(crate) fn device_claims_from_submodule(body: &serde_json::Value) -> NvidiaGp
         measres: s("measres"),
         secboot: b("secboot"),
         dbgstat: s("dbgstat"),
-        driver_version: s("x-nvidia-gpu-driver-version"),
-        vbios_version: s("x-nvidia-gpu-vbios-version"),
-        arch_check: b("x-nvidia-gpu-arch-check"),
-        nonce_match: b("x-nvidia-gpu-attestation-report-nonce-match"),
-        report_signature_verified: b("x-nvidia-gpu-attestation-report-signature-verified"),
-        driver_rim_fetched: b("x-nvidia-gpu-driver-rim-fetched"),
-        vbios_rim_fetched: b("x-nvidia-gpu-vbios-rim-fetched"),
+        driver_version: gpu["x-nvidia-gpu-driver-version"]
+            .as_str()
+            .map(String::from),
+        vbios_version: gpu["x-nvidia-gpu-vbios-version"].as_str().map(String::from),
+        arch_check: device_b("arch-check"),
+        nonce_match: device_b("attestation-report-nonce-match"),
+        report_signature_verified: device_b("attestation-report-signature-verified"),
+        driver_rim_fetched: gpu["x-nvidia-gpu-driver-rim-fetched"].as_bool(),
+        vbios_rim_fetched: gpu["x-nvidia-gpu-vbios-rim-fetched"].as_bool(),
         raw: body.clone(),
     }
 }
@@ -287,6 +344,45 @@ pub(crate) fn arch_from_hwmodel(s: &str) -> Option<NvidiaGpuArch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_claims_use_switch_checks_and_omit_gpu_metadata() {
+        let body = serde_json::json!({
+            "hwmodel": "LS_10 A01 FSP BROM",
+            "x-nvidia-switch-attestation-report-nonce-match": true,
+            "x-nvidia-switch-arch-check": true,
+            "x-nvidia-switch-attestation-report-signature-verified": true,
+            "x-nvidia-gpu-driver-version": "driver",
+            "x-nvidia-gpu-vbios-version": "vbios",
+            "x-nvidia-gpu-driver-rim-fetched": true,
+            "x-nvidia-gpu-vbios-rim-fetched": true
+        });
+        let claims = attested_device_claims("switch", &body, NvidiaDeviceKind::Switch).unwrap();
+        assert_eq!(claims.kind, Some(NvidiaDeviceKind::Switch));
+        assert_eq!(claims.arch, Some(NvidiaGpuArch::Ls10));
+        assert_eq!(claims.report_signature_verified, Some(true));
+        assert_eq!(claims.driver_version, None);
+        assert_eq!(claims.vbios_version, None);
+        assert_eq!(claims.driver_rim_fetched, None);
+        assert_eq!(claims.vbios_rim_fetched, None);
+
+        let gpu_checks = serde_json::json!({
+            "x-nvidia-gpu-attestation-report-nonce-match": true,
+            "x-nvidia-gpu-arch-check": true
+        });
+        assert!(matches!(
+            attested_device_claims("switch", &gpu_checks, NvidiaDeviceKind::Switch),
+            Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn claims_without_a_device_kind_round_trip_without_one() {
+        let old = serde_json::json!({"arch": "LS10"});
+        let claims: NvidiaGpuDeviceClaims = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(claims.kind, None);
+        assert_eq!(serde_json::to_value(claims).unwrap(), old);
+    }
 
     #[test]
     fn every_device_names_its_identity_once() {
@@ -362,8 +458,10 @@ mod tests {
     fn architecture_policy_uses_signed_device_claims() {
         // Synthetic post-signature payloads through production extraction.
         // No bundle architecture enters this claims-construction path.
-        let switch =
-            device_claims_from_submodule(&serde_json::json!({"hwmodel": "LS_10 A01 FSP BROM"}));
+        let switch = device_claims_from_submodule(
+            &serde_json::json!({"hwmodel": "LS_10 A01 FSP BROM"}),
+            NvidiaDeviceKind::Switch,
+        );
         assert_eq!(switch.arch, Some(NvidiaGpuArch::Ls10));
         for (payload, blackwell, hopper) in [
             (serde_json::json!({"hwmodel": "Blackwell"}), true, false),
@@ -375,7 +473,10 @@ mod tests {
                 overall_ok: true,
                 eat_nonce: None,
                 overall_raw: serde_json::Value::Null,
-                devices: vec![device_claims_from_submodule(&payload)],
+                devices: vec![device_claims_from_submodule(
+                    &payload,
+                    NvidiaDeviceKind::Gpu,
+                )],
             };
             assert_eq!(archs_match(&claims, &[NvidiaGpuArch::Blackwell]), blackwell);
             assert_eq!(archs_match(&claims, &[NvidiaGpuArch::Hopper]), hopper);
@@ -482,6 +583,25 @@ mod tests {
             assert!(matches!(
                 check_device_report_nonce("GPU-0", &dc),
                 Err(AttestationError::NvidiaGpuSubmoduleNonceMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn device_arch_check_failure_is_an_error() {
+        let checked = NvidiaGpuDeviceClaims {
+            arch_check: Some(true),
+            ..Default::default()
+        };
+        check_device_arch("GPU-0", &checked).expect("passed arch check");
+        for arch_check in [Some(false), None] {
+            let dc = NvidiaGpuDeviceClaims {
+                arch_check,
+                ..Default::default()
+            };
+            assert!(matches!(
+                check_device_arch("GPU-0", &dc),
+                Err(AttestationError::NvidiaGpuArchCheckFailed { .. })
             ));
         }
     }
