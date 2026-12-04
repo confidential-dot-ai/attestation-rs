@@ -46,10 +46,10 @@ impl Verifier {
         let mut envelope = parse_envelope(evidence_json)?;
         gpu::check_attach(&envelope, report_data)?;
         let policies = Policies::all();
-        let store = self
-            .ctx
-            .store()
-            .view(envelope.held_collateral(), &policies.floors, true);
+        let store =
+            self.ctx
+                .store()
+                .view_with_attached(&envelope.collateral, &policies.floors, true)?;
         let gathered = self.gather(&envelope, report_data, &policies, &store).await;
         let used = match gathered {
             Ok(used) => used,
@@ -60,6 +60,7 @@ impl Verifier {
             Err(e) => return Err(e),
         };
         envelope.attach(used);
+        crate::types::validate_attached_collateral(&envelope.collateral)?;
         serde_json::to_vec(&envelope)
             .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))
     }

@@ -161,7 +161,7 @@ async fn attached_collateral_is_checked_like_any_other() {
 async fn tdx_with_qe_identity(file: &str) -> Vec<u8> {
     let mut envelope: crate::AttestationEvidence =
         serde_json::from_slice(&attached(&tdx()).await).unwrap();
-    let mut held = envelope.held_collateral();
+    let mut held = envelope.held_collateral().unwrap();
     for (url, body, _) in &mut held {
         if url.ends_with("/qe/identity") {
             *body = read(&format!("collateral/2026-10-14/{file}"));
@@ -275,7 +275,7 @@ async fn past_next_update_passes_stale_for_the_grace_period_then_fails() {
 async fn tdx_with_pck_crl(file: &str) -> Vec<u8> {
     let mut envelope: crate::AttestationEvidence =
         serde_json::from_slice(&attached(&tdx()).await).unwrap();
-    let mut held = envelope.held_collateral();
+    let mut held = envelope.held_collateral().unwrap();
     for (url, body, _) in &mut held {
         if url.contains("/pckcrl?ca=platform") {
             *body = read(&format!("collateral/2026-10-14/{file}"));
@@ -513,7 +513,7 @@ async fn an_expired_attached_nras_answer_is_not_used() {
     let mut envelope: crate::AttestationEvidence =
         serde_json::from_slice(&attached(&tdx()).await).unwrap();
     envelope.nvidia_gpu = Some(bundle);
-    let mut held = envelope.held_collateral();
+    let mut held = envelope.held_collateral().unwrap();
     held.push((
         format!("{nras}#arch=HOPPER&nonce={nonce}"),
         serde_json::to_vec(&answer).unwrap(),
@@ -541,4 +541,112 @@ async fn an_expired_attached_nras_answer_is_not_used() {
         .await
         .unwrap_err();
     assert!(matches!(err, AttestationError::JwsVerification(_)), "{err}");
+}
+
+#[tokio::test]
+async fn excessive_attached_collateral_entries_are_refused() {
+    let mut envelope: crate::AttestationEvidence = serde_json::from_slice(&tdx()).unwrap();
+    envelope.collateral = (0..=crate::types::MAX_ATTACHED_COLLATERAL)
+        .map(|i| crate::AttachedCollateral {
+            url: format!("https://example.invalid/{i}"),
+            body: Vec::new(),
+            issuer_chain: None,
+        })
+        .collect();
+    assert!(matches!(
+        envelope.held_collateral(),
+        Err(AttestationError::EvidenceDeserialize(_))
+    ));
+    let raw = serde_json::to_vec(&envelope).unwrap();
+    let err = roots_only(NOW)
+        .verify(&raw, &Policies::all())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::EvidenceDeserialize(_)),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_attached_collateral_urls_are_refused() {
+    let mut envelope: crate::AttestationEvidence =
+        serde_json::from_slice(&attached(&tdx()).await).unwrap();
+    let valid_first = envelope.collateral[0].clone();
+    let mut poisoned = valid_first.clone();
+    poisoned.body = b"corrupted".to_vec();
+    envelope.collateral.insert(0, poisoned);
+
+    assert!(matches!(
+        envelope.held_collateral(),
+        Err(AttestationError::EvidenceDeserialize(_))
+    ));
+    let raw = serde_json::to_vec(&envelope).unwrap();
+    let err = roots_only(NOW)
+        .verify(&raw, &Policies::all())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::EvidenceDeserialize(ref msg) if !msg.contains(&valid_first.url)),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn carried_issuer_chain_amplification_beyond_evidence_limit_is_refused() {
+    let mut envelope: crate::AttestationEvidence = serde_json::from_slice(&tdx()).unwrap();
+    let chain_len = 512 * 1024;
+    let count = crate::MAX_EVIDENCE_SIZE / chain_len + 1;
+    envelope.collateral.push(crate::AttachedCollateral {
+        url: "https://example.invalid/0".into(),
+        body: Vec::new(),
+        issuer_chain: Some("A".repeat(chain_len)),
+    });
+    for i in 1..count {
+        envelope.collateral.push(crate::AttachedCollateral {
+            url: format!("https://example.invalid/{i}"),
+            body: Vec::new(),
+            issuer_chain: None,
+        });
+    }
+    assert!(matches!(
+        envelope.held_collateral(),
+        Err(AttestationError::EvidenceTooLarge { .. })
+    ));
+    let raw = serde_json::to_vec(&envelope).unwrap();
+    assert!(raw.len() < crate::MAX_EVIDENCE_SIZE);
+    let err = roots_only(NOW)
+        .verify(&raw, &Policies::all())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::EvidenceTooLarge { .. }),
+        "{err}"
+    );
+    let disallowed = roots_only(NOW)
+        .verify(&raw, &Policies::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(disallowed, AttestationError::PlatformNotAllowed(_)),
+        "{disallowed}"
+    );
+    #[cfg(feature = "nvidia-gpu")]
+    {
+        let gpu_required = Policies {
+            gpu: Some(crate::NvidiaGpuParams {
+                required: true,
+                ..Default::default()
+            }),
+            ..Policies::all()
+        };
+        let missing_gpu = roots_only(NOW)
+            .verify(&raw, &gpu_required)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_gpu, AttestationError::NvidiaGpuRequired),
+            "{missing_gpu}"
+        );
+    }
 }

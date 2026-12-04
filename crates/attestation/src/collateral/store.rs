@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::{Collateral, Dates, VersionFloors, GRACE};
 use crate::context::HeldResponse;
 use crate::error::{AttestationError, Result, Unavailable};
+use crate::types::{resolve_attached_collateral, AttachedCollateral};
 
 /// Where a piece of collateral used for a verdict came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +95,13 @@ impl CollateralUsed {
     }
 }
 
+type IssuerChain = Option<Arc<str>>;
+
 #[derive(Clone)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Entry {
     body: Vec<u8>,
-    issuer_chain: Option<String>,
+    issuer_chain: IssuerChain,
     dates: Dates,
     origin: Source,
     /// `(id, piece)`: what `body` verified as, and for which id.
@@ -170,7 +173,7 @@ fn check<C: Collateral>(
     let dates = piece.dates();
     Ok(Entry {
         body,
-        issuer_chain,
+        issuer_chain: issuer_chain.map(Arc::from),
         refresh_at: refresh_at(&dates),
         dates,
         origin,
@@ -191,7 +194,7 @@ fn piece<C: Collateral>(entry: &Entry, id: &C::Id) -> std::result::Result<C, Fai
 }
 
 /// Vendor responses by URL: body and issuer chain.
-type Responses = HashMap<String, (Vec<u8>, Option<String>)>;
+type Responses = HashMap<String, (Vec<u8>, IssuerChain)>;
 
 /// The vendor responses a caller supplied, by URL.
 #[cfg(all(
@@ -269,20 +272,31 @@ impl Store {
         }
     }
 
-    /// This store for one verdict: with the `attached` pieces, judged
-    /// against `floors`, and recording what it used when `record`.
-    pub(crate) fn view(
+    /// This store for one verdict: judged against `floors`, and recording what
+    /// it used when `record`.
+    pub(crate) fn view(&self, floors: &VersionFloors, record: bool) -> Self {
+        self.view_map(HashMap::new(), floors, record)
+    }
+
+    /// As [`Self::view`], with the `attached` pieces validated and carried
+    /// issuer chains shared across entries.
+    pub(crate) fn view_with_attached(
         &self,
-        attached: Vec<HeldResponse>,
+        attached: &[AttachedCollateral],
         floors: &VersionFloors,
         record: bool,
-    ) -> Self {
+    ) -> Result<Self> {
+        let attached_map = resolve_attached_collateral(attached)?
+            .into_iter()
+            .map(|(url, body, chain)| (url, (body, chain)))
+            .collect();
+        Ok(self.view_map(attached_map, floors, record))
+    }
+
+    fn view_map(&self, attached: Responses, floors: &VersionFloors, record: bool) -> Self {
         Self {
             held: self.held.clone(),
-            attached: attached
-                .into_iter()
-                .map(|(url, body, chain)| (url, (body, chain)))
-                .collect(),
+            attached,
             missing: self.missing.clone(),
             floors: floors.clone(),
             used: record.then(Arc::default),
@@ -294,11 +308,11 @@ impl Store {
     }
 
     /// Keep `url`'s response in what a recording view used.
-    pub(crate) fn record(&self, url: String, body: Vec<u8>, chain: Option<String>) {
+    pub(crate) fn record(&self, url: String, body: Vec<u8>, chain: IssuerChain) {
         if let Some(record) = &self.used {
             let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
             if !record.iter().any(|(u, _, _)| *u == url) {
-                record.push((url, body, chain));
+                record.push((url, body, chain.map(|c| c.to_string())));
             }
         }
     }
@@ -330,7 +344,7 @@ impl Store {
     }
 
     pub(crate) fn hold(&mut self, url: String, body: Vec<u8>, issuer_chain: Option<String>) {
-        Arc::make_mut(&mut self.held).insert(url, (body, issuer_chain));
+        Arc::make_mut(&mut self.held).insert(url, (body, issuer_chain.map(Arc::from)));
     }
 
     /// The vendor URLs a held-only store was asked for and did not hold,
@@ -377,7 +391,7 @@ impl Store {
         let floor = C::floor(id, &self.floors);
         // The newest of the copies on hand; on a tie, the first of held,
         // cached, attached. Attached pieces never push the verifier back.
-        let mut best: Option<(C, Vec<u8>, Option<String>, Source)> = None;
+        let mut best: Option<(C, Vec<u8>, IssuerChain, Source)> = None;
         for (body, chain, from) in self.on_hand::<C>(&url, id).await {
             let piece = C::verify(&body, chain.as_deref(), id).map_err(Failure::refused)?;
             if best
@@ -424,7 +438,7 @@ impl Store {
         &self,
         url: &str,
         id: &C::Id,
-    ) -> Vec<(Vec<u8>, Option<String>, Source)> {
+    ) -> Vec<(Vec<u8>, IssuerChain, Source)> {
         let mut copies = Vec::new();
         if let Some((body, chain)) = self.held.get(url) {
             copies.push((body.clone(), chain.clone(), Source::Held));
@@ -1611,7 +1625,7 @@ mod tests {
         // Offline, an expired disk copy is a miss, and memory keeps nothing.
         let disk = ctx(&v).with_cache_dir(dir.path());
         let store = disk.store();
-        let mut view = store.view(Vec::new(), &VersionFloors::default(), false);
+        let mut view = store.view(&VersionFloors::default(), false);
         view.offline = true;
         let missed = view.get::<QeIdentity>(&(), NOW).await.err().unwrap();
         assert!(missed.is_retryable() && !store.holds(&url));
@@ -1789,22 +1803,37 @@ mod tests {
             "2026-10-14/td_qe_identity_2026-03-16_eval18_expired.json",
             Some(CHAIN),
         );
-        let attached = || vec![(QeIdentity::url(&()), expired.0.clone(), expired.1.clone())];
+        let attached = || {
+            vec![AttachedCollateral {
+                url: QeIdentity::url(&()),
+                body: expired.0.clone(),
+                issuer_chain: expired.1.clone(),
+            }]
+        };
         let floors = VersionFloors::default();
 
         let v = vendor(vec![pcs("2026-10-14/td_qe_identity.json")], Duration::ZERO).await;
-        let view = ctx(&v).store().view(attached(), &floors, false);
+        let view = ctx(&v)
+            .store()
+            .view_with_attached(&attached(), &floors, false)
+            .unwrap();
         let (_, used) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
         assert_eq!((used.version, used.from), (Some(20), Source::Vendor));
         assert!(used.acceptable());
 
         let v = vendor(vec![status(503, vec![])], Duration::ZERO).await;
-        let view = ctx(&v).store().view(attached(), &floors, false);
+        let view = ctx(&v)
+            .store()
+            .view_with_attached(&attached(), &floors, false)
+            .unwrap();
         let (_, used) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
         assert_eq!((used.version, used.from), (Some(18), Source::Attached));
         assert!(!used.acceptable());
         // Offline, it is a miss, which online is refetched.
-        let mut view = ctx(&v).store().view(attached(), &floors, false);
+        let mut view = ctx(&v)
+            .store()
+            .view_with_attached(&attached(), &floors, false)
+            .unwrap();
         view.offline = true;
         let missed = view.get::<QeIdentity>(&(), NOW).await.err().unwrap();
         assert!(missed.is_retryable());
@@ -1832,5 +1861,34 @@ mod tests {
         let native = Context::offline();
         let _ = tcb_info(&native, NOW).await;
         assert!(native.store().missing().is_empty());
+    }
+
+    #[test]
+    fn attached_view_shares_carried_issuer_chain_allocation() {
+        let attached = vec![
+            AttachedCollateral {
+                url: "https://example.invalid/a".into(),
+                body: vec![1],
+                issuer_chain: Some("CHAIN-PEM".into()),
+            },
+            AttachedCollateral {
+                url: "https://example.invalid/b".into(),
+                body: vec![2],
+                issuer_chain: None,
+            },
+        ];
+        let view = Store::held_only()
+            .view_with_attached(&attached, &VersionFloors::default(), false)
+            .unwrap();
+        let chain_a = view.attached["https://example.invalid/a"]
+            .1
+            .as_ref()
+            .unwrap();
+        let chain_b = view.attached["https://example.invalid/b"]
+            .1
+            .as_ref()
+            .unwrap();
+        assert!(Arc::ptr_eq(chain_a, chain_b));
+        assert_eq!(chain_b.as_ref(), "CHAIN-PEM");
     }
 }

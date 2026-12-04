@@ -101,10 +101,7 @@ pub async fn verify_with_site_selection(
     refuse_outside_site_mode(&envelope, policies, selection.platform())?;
     let (envelope, policies) = selection.profile.admit(envelope, policies)?;
     let verifier = Verifier::new(gpu::for_site(selection.ctx.sharing_held(), &envelope)?);
-    let store = verifier
-        .context()
-        .store()
-        .view(Vec::new(), &policies.floors, false);
+    let store = verifier.context().store().view(&policies.floors, false);
     let mut verified = verifier
         .verify_envelope(envelope, &policies, &store)
         .await
