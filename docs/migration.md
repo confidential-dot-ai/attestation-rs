@@ -68,8 +68,9 @@ or grace flags. [CLI guide](../crates/attestation-cli/README.md).
   evidence and `collateral`; do not nest the full envelope under `evidence`.
 - Read top-level `passed`; GPU results are under `result.gpu`, collateral under
   `result.collateral`. HTTP 200 alone is not acceptance.
-- Azure results and tokens, in both request shapes, list a `platform_data.tpm`
-  `pcrNN` value only for a PCR in the quote's signed selection.
+- Azure results and tokens, in both request shapes, list a
+  `claims.platform_data.tpm.pcrNN` value only for a PCR in the quote's signed
+  selection.
 - Retry 502 `collateral_unavailable` and 503 `overloaded` with bounded
   backoff and `Retry-After`; 400/422 are not transient collateral failures.
 - Delete `[certs]` configuration. Move NRAS URL overrides to `[nras]` as
