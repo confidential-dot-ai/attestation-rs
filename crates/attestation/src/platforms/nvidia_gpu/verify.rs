@@ -534,6 +534,16 @@ const NRAS_TRUSTED_SPKI_SHA256: &[&str] = &[
     "ba14d00377699189b6762c22c744a9dbdc62aa9396097ada7150426c6ff39afc",
 ];
 
+/// Whether `spki_sha256` is a pinned NRAS anchor. Unit tests also pin the
+/// anchor they sign NRAS-shaped tokens under.
+fn is_trusted_nras_anchor(spki_sha256: &str) -> bool {
+    #[cfg(test)]
+    if spki_sha256 == super::nras_token_tests::anchor_spki_sha256() {
+        return true;
+    }
+    NRAS_TRUSTED_SPKI_SHA256.contains(&spki_sha256)
+}
+
 /// Validate the x5c certificate chain and return the leaf's P-384 verifying key.
 ///
 /// Checks, for a leaf-first chain:
@@ -629,7 +639,7 @@ fn verify_x5c_chain_and_extract_key(
     let top_spki_der = spki::der::Encode::to_der(&top.tbs_certificate.subject_public_key_info)
         .map_err(|e| AttestationError::JwsVerification(format!("x5c top spki encode: {e}")))?;
     let top_spki_hash = hex::encode(sha2::Sha256::digest(&top_spki_der));
-    if !NRAS_TRUSTED_SPKI_SHA256.contains(&top_spki_hash.as_str()) {
+    if !is_trusted_nras_anchor(&top_spki_hash) {
         return Err(AttestationError::JwsVerification(format!(
             "x5c chain root SPKI not in trusted set (got {top_spki_hash})"
         )));
