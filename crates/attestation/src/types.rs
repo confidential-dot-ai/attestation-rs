@@ -267,6 +267,20 @@ pub enum TdxTcbStatus {
     NoMatchingLevel,
 }
 
+impl TdxTcbStatus {
+    /// Every status Intel issues for a platform it still supports: all but
+    /// `Revoked` and `NoMatchingLevel`. Only `UpToDate` is accepted unless the
+    /// caller lists the others.
+    pub const VALID: [Self; 6] = [
+        Self::UpToDate,
+        Self::SWHardeningNeeded,
+        Self::ConfigurationNeeded,
+        Self::ConfigurationAndSWHardeningNeeded,
+        Self::OutOfDate,
+        Self::OutOfDateConfigurationNeeded,
+    ];
+}
+
 impl std::fmt::Display for TdxTcbStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

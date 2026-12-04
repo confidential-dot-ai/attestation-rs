@@ -309,7 +309,7 @@ async fn verify(
 }
 
 /// Params below the server's floors are refused unless its config allows
-/// them: `allow_debug`, a TCB status outside the default set, and `max_vmpl`
+/// them: `allow_debug`, a `Revoked` or `NoMatchingLevel` TCB status, and `max_vmpl`
 /// above 0. Collateral floors below the shipped ones and a GPU device policy
 /// weaker than the default are always refused.
 fn check_server_floors(
@@ -329,9 +329,8 @@ fn check_server_floors(
         return refuse("allow_debug");
     }
     if !config.allow_revoked_or_unlisted_tcb {
-        let valid = attestation::TdxParams::default().accepted_tcb_statuses;
         let mut statuses = policies.tdx_params().flat_map(|p| &p.accepted_tcb_statuses);
-        if let Some(status) = statuses.find(|s| !valid.contains(s)) {
+        if let Some(status) = statuses.find(|s| !attestation::TdxTcbStatus::VALID.contains(s)) {
             return refuse(&format!("accepting TCB status {status}"));
         }
     }

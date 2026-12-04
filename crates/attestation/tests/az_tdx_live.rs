@@ -17,13 +17,15 @@ use std::path::Path;
 use base64::Engine;
 
 use attestation::{
-    AzTdxParams, AzTdxResult, Context, PlatformResult, Policies, TdxParams, Verifier,
+    AzTdxParams, AzTdxResult, Context, PlatformResult, Policies, TdxParams, TdxTcbStatus, Verifier,
 };
 
 fn nonce_params(nonce: &[u8]) -> AzTdxParams {
     AzTdxParams {
         tdx: TdxParams {
             report_data: Some(nonce.to_vec()),
+            // These tests check the nonce; Azure hosts are regraded over time.
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         },
         ..Default::default()
