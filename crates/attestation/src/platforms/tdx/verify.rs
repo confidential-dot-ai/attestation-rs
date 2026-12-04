@@ -390,7 +390,8 @@ pub struct TdxParams {
     /// RTMR[3] must be the anchor's seed extended with exactly these
     /// workloads (attestation-go's `runtimemeasure` convention). Result in
     /// [`TdxResult::rtmr3_binding_match`]. Refused on dstack, whose RTMR[3]
-    /// holds dstack's own events.
+    /// holds dstack's own events. RTMR[3] is guest-extendable, so pin `mrtd`
+    /// and the boot RTMRs of an image whose initrd seeds it too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtmr3_binding: Option<crate::runtime_measurement::BindingPin>,
 }

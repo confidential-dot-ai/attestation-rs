@@ -134,6 +134,12 @@ Pin the binding in a policy with `rtmr3_binding` (TDX) or `host_data_binding`
 - `extends`: the canonical digests measured after the seed, in order. TDX
   only, at most 4096.
 
+A binding pin identifies the anchor only on a pinned guest image. RTMR[3] is
+guest-extendable and HOSTDATA is launcher-chosen, so any other image can
+present the expected value. Pin `rtmr3_binding` together with `mrtd` and the
+boot RTMRs (`rtmr1`, `rtmr2`), and `host_data_binding` together with
+`launch_digest`, each naming images that enforce the anchor.
+
 The pin passes only when the signed register equals that exact chain. The
 result reports it as `rtmr3_binding_match` or `host_data_binding_match`. The
 following pins are refused as `InvalidParams`:
