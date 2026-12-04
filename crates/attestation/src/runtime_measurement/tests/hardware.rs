@@ -150,10 +150,9 @@ async fn the_rtmr3_binding_pin_is_a_rule() {
     ];
     for (name, params, want) in cases {
         let verified = verify(&read("evidence.json"), params).await.unwrap();
-        let crate::PlatformResult::Tdx(tdx) = &verified.platform else {
-            panic!("{name}: not a TDX result")
-        };
-        assert_eq!(tdx.rtmr3_binding_match, Some(want), "{name}");
+        let json = serde_json::to_value(&verified).unwrap();
+        assert_eq!(json["platform"], "tdx", "{name}");
+        assert_eq!(json["rtmr3_binding_match"], want, "{name}");
         assert_eq!(verified.passed(), want, "{name}");
     }
 }

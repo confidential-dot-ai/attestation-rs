@@ -3,8 +3,7 @@
 
 use super::binding::binding_of;
 use super::{
-    event, extend, is_canonical, seed, Error, Family, Result, HOST_DATA_SIZE, MAX_EXTENDS,
-    MAX_LOG_LEN, SIZE, ZERO,
+    event, extend, is_canonical, seed, Error, Family, Result, HOST_DATA_SIZE, MAX_EXTENDS, SIZE,
 };
 use crate::platform::PlatformResult;
 use crate::types::PlatformType;
@@ -237,7 +236,7 @@ impl Backend for SnpKmr {
             ));
         }
         check_extends(extends, (REGISTER_COUNT - 1) as u8, None)?;
-        let mut registers = vec![ZERO; REGISTER_COUNT];
+        let mut registers = vec![super::ZERO; REGISTER_COUNT];
         for e in extends {
             let reg = &mut registers[e.index as usize];
             *reg = extend(reg, &e.event);
@@ -250,11 +249,11 @@ impl Backend for SnpKmr {
     /// verifier's ([`crate::Verifier`] in measurement-register mode).
     fn replay(&self, log: &[u8]) -> Result<Binding> {
         use crate::platforms::snp::measurement_registers::{replay, ENTRY_LEN};
-        if log.len() > MAX_LOG_LEN {
+        if log.len() > super::MAX_LOG_LEN {
             return Err(Error::TooLarge {
                 what: "event log length",
                 len: log.len(),
-                max: MAX_LOG_LEN,
+                max: super::MAX_LOG_LEN,
             });
         }
         let count = (log.len() / ENTRY_LEN) as u32;

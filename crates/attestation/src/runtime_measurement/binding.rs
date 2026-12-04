@@ -273,9 +273,8 @@ impl BindingPin {
     }
 
     /// Whether `actual` (the signed binding field) is what the pin requires
-    /// on `platform`. A pin that cannot be checked never matches; params
-    /// validation refuses it first.
-    pub(crate) fn matches(&self, platform: PlatformType, actual: &[u8]) -> bool {
+    /// on `platform`. A pin that cannot be checked never matches.
+    pub fn matches(&self, platform: PlatformType, actual: &[u8]) -> bool {
         self.expected(platform)
             .is_ok_and(|want| crate::utils::constant_time_eq(&want, actual))
     }
