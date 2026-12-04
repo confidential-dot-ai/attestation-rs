@@ -351,6 +351,99 @@ fn collateral_unavailable_exits_three() {
     assert!(out.stdout.is_empty(), "nothing was verified");
 }
 
+/// `verify` on the TDX v4 fixture (a debug TD graded OutOfDate), offline with
+/// Intel's collateral in the cache.
+fn verify_tdx(args: &[&str]) -> Output {
+    use attestation::collateral::{Collateral, PckCa, PckCrl, QeIdentity, RootCrl, TcbInfo};
+    const DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../attestation/test_data/collateral/2026-10-14/"
+    );
+    let read = |file: &str| std::fs::read(format!("{DIR}{file}")).unwrap();
+    let chain = |file: &str| Some(String::from_utf8(read(file)).unwrap());
+    let tcb_info = |fmspc: &str| {
+        let id = hex::decode(fmspc).unwrap().try_into().unwrap();
+        let file = format!("tcb_info_{fmspc}.json");
+        (TcbInfo::url(&id), file, chain("tcb_signing_chain.pem"))
+    };
+    let pieces = [
+        tcb_info("50806f000000"),
+        tcb_info("00806f050000"),
+        (
+            QeIdentity::url(&()),
+            "td_qe_identity.json".into(),
+            chain("tcb_signing_chain.pem"),
+        ),
+        (
+            PckCrl::url(&PckCa::Platform),
+            "pck_crl_platform.der".into(),
+            chain("pck_crl_platform_chain.pem"),
+        ),
+        (
+            PckCrl::url(&PckCa::Processor),
+            "pck_crl_processor.pem".into(),
+            chain("pck_crl_processor_chain.pem"),
+        ),
+        (RootCrl::url(&()), "root_ca_crl.der".into(), None),
+    ];
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cli-tdx-{}-{n}", std::process::id()));
+    for (url, file, chain) in &pieces {
+        let cache = dir.join("attestation");
+        attestation::collateral::save_to_cache_dir(&cache, url, &read(file), chain.as_deref());
+    }
+    let quote = include_bytes!("../../attestation/test_data/tdx_quote_4.dat");
+    let evidence =
+        serde_json::json!({ "platform": "tdx", "evidence": { "quote": BASE64.encode(quote) } });
+    let path = dir.join("evidence.json");
+    std::fs::write(&path, evidence.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_attestation-cli"))
+        .env("XDG_CACHE_HOME", &dir)
+        .args(["verify", "--offline", "--at", AT, "--evidence"])
+        .arg(&path)
+        .args(args)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    out
+}
+
+#[test]
+fn only_an_up_to_date_tcb_is_accepted_unless_listed() {
+    let out = verify_tdx(&["--platform", "tdx"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json = stdout_json(&out);
+    assert_eq!(json["tcb_status"]["tcb_status"], "OutOfDate", "{json}");
+    assert_eq!(json["tcb_status_accepted"], false);
+
+    for args in [
+        &["--accept-tcb-status", "OutOfDate"][..],
+        &[
+            "--platform",
+            "tdx",
+            "--platform",
+            "snp",
+            "--accept-tcb-status",
+            "OutOfDate",
+        ],
+    ] {
+        let out = verify_tdx(args);
+        let json = stdout_json(&out);
+        assert_eq!(json["tcb_status_accepted"], true, "{args:?}: {json}");
+        assert_eq!(out.status.code(), Some(1), "the fixture is a debug TD");
+    }
+
+    for args in [
+        &["--accept-tcb-status", "Stale"][..],
+        &["--platform", "snp", "--accept-tcb-status", "OutOfDate"],
+    ] {
+        let out = verify_tdx(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "nothing was verified: {args:?}");
+    }
+}
+
 /// The verdict without where each piece came from, after checking that every
 /// piece came from `from`.
 fn sourced_from(mut json: serde_json::Value, from: &str) -> serde_json::Value {
