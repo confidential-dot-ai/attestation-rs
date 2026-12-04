@@ -20,6 +20,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 /// - `platform_not_allowed`: the evidence is for a platform not accepted.
 /// - `verification_failed`: the evidence, or its collateral, is not genuine.
 /// - `binding_mismatch`: a runtime-measurement binding is not the expected one.
+/// - `not_passed`: a binding was asked of a result that did not pass.
 #[derive(Debug)]
 struct Failure {
     kind: &'static str,
@@ -136,6 +137,7 @@ impl From<runtime_measurement::Error> for Failure {
     fn from(e: runtime_measurement::Error) -> Self {
         let kind = match e {
             runtime_measurement::Error::Mismatch(_) => "binding_mismatch",
+            runtime_measurement::Error::NotPassed => "not_passed",
             _ => "bad_request",
         };
         Self {
@@ -595,6 +597,11 @@ mod tests {
                 let err = verify_binding_impl(verified, &anchor, &list).unwrap_err();
                 assert_eq!(err.kind, "bad_request", "{err:?}");
             }
+            // A result that did not pass binds nothing.
+            let mut failed: serde_json::Value = serde_json::from_str(&verified).unwrap();
+            failed["report_data_match"] = false.into();
+            let err = verify_binding_impl(&failed.to_string(), &anchor(), &digests).unwrap_err();
+            assert_eq!(err.kind, "not_passed", "{err:?}");
             // A journal holds canonical digests only.
             let err =
                 match_binding_prefix_impl(&verified, &anchor(), "[\"nginx:latest\"]").unwrap_err();

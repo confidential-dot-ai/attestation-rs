@@ -147,6 +147,7 @@ following pins are refused as `InvalidParams`:
 
 A guest's journal can run ahead of its quote. To find the prefix the quote
 proves, call `runtime_measurement::match_binding_prefix` on a verified result.
+These functions refuse a result that did not pass its policy.
 `verify_binding`, `parse_journal` and the per-mechanism `Backend`s (TDX
 RTMR[3], SNP HOSTDATA, SNP KMR) are in the same module.
 

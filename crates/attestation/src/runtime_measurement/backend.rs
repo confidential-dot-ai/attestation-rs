@@ -1,7 +1,7 @@
 //! One backend per runtime-measurement mechanism, so a caller asks what a
 //! platform offers instead of branching on its tag.
 
-use super::binding::binding_of;
+use super::binding::{binding_of, check_passed};
 use super::{
     event, extend, is_canonical, seed, Error, Family, Result, HOST_DATA_SIZE, MAX_EXTENDS, SIZE,
 };
@@ -69,7 +69,8 @@ pub trait Backend: Sync {
     fn capability(&self) -> Capability;
 
     /// The binding a verified result carries. Only a result from a verifier
-    /// is hardware-signed.
+    /// is hardware-signed, and only a passing one is accepted
+    /// ([`Error::NotPassed`]).
     fn binding(&self, result: &PlatformResult) -> Result<Binding>;
 
     /// The binding a guest launched with `anchor` reaches after `extends`.
@@ -121,7 +122,9 @@ fn require_anchor(anchor: Option<&[u8]>) -> Result<&[u8]> {
     })
 }
 
+/// A passing result of `family`'s evidence.
 fn require_family(result: &PlatformResult, family: Family) -> Result<()> {
+    check_passed(result)?;
     if Family::of(result.platform())? != family {
         return Err(Error::Invalid(format!(
             "{} evidence has no {family} binding",
@@ -208,6 +211,7 @@ impl Backend for SnpKmr {
     /// The registers `REPORT_DATA` commits to. Only a bare-metal SNP result
     /// verified in measurement-register mode, and passing, carries them.
     fn binding(&self, result: &PlatformResult) -> Result<Binding> {
+        check_passed(result)?;
         #[allow(unreachable_patterns)]
         match result {
             PlatformResult::Snp(r) => r
@@ -217,7 +221,7 @@ impl Backend for SnpKmr {
                 .ok_or_else(|| {
                     Error::Invalid(
                         "the result carries no verified measurement registers: set \
-                         SnpParams::measurement_registers, and only a passing result has them"
+                         SnpParams::measurement_registers"
                             .into(),
                     )
                 }),

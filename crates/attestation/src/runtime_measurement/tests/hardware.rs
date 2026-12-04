@@ -110,6 +110,35 @@ async fn the_quote_verifies_and_binds_its_anchor_and_four_workloads() {
     assert!(match_binding_prefix(result, &anchor, none).is_err());
 }
 
+/// A genuine quote that failed its policy proves nothing about RTMR[3].
+#[tokio::test]
+async fn a_result_that_did_not_pass_binds_nothing() {
+    let verified = verify(
+        &read("evidence.json"),
+        TdxParams {
+            mrtd: Some(vec![[0; SIZE]]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!verified.passed());
+    let result = &verified.platform;
+    let anchor = read("anchor.pem");
+    let digests = lines("digests.txt");
+    let none: &[String] = &[];
+    let digest = launch_file_digest(Family::Tdx, &anchor).unwrap();
+    for got in [
+        binding(result).map(|_| 0),
+        verify_binding(result, &anchor, &digests).map(|_| 0),
+        match_binding_prefix(result, &anchor, none),
+        match_launch_file_digest_prefix(result, &digest, none),
+        TdxRtmr3.binding(result).map(|_| 0),
+    ] {
+        assert!(matches!(got, Err(Error::NotPassed)), "{got:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_rtmr3_binding_pin_is_a_rule() {
     let anchor = read("anchor.pem");

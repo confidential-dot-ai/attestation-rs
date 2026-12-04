@@ -37,7 +37,8 @@ digest lists are JSON arrays, and register values come back as hex:
 - `verify_binding(verified_json, anchor_b64, digests_json)` and
   `match_binding_prefix(verified_json, anchor_b64, claimed_json)` check the
   JSON `evaluate` returned. They do not verify it again, so pass only that
-  JSON. A mismatch throws with `kind` set to `binding_mismatch`.
+  JSON. A mismatch throws with `kind` set to `binding_mismatch`, and a result
+  that did not pass throws with `not_passed`.
 
 The discovery call uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;

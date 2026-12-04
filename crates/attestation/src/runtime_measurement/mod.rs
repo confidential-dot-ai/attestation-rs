@@ -75,6 +75,10 @@ pub enum Error {
     /// so the message may be logged.
     #[error("guest is not bound to the expected launch binding: {0}")]
     Mismatch(String),
+    /// The result did not pass its policy (wrong nonce, debug guest, TCB not
+    /// accepted, ...), so the binding it carries proves nothing.
+    #[error("the result did not pass its policy, so its binding proves nothing")]
+    NotPassed,
     /// Caller input that cannot be checked: an empty anchor, a digest of the
     /// wrong width, all zero or of the empty file, a non-canonical digest.
     #[error("{0}")]

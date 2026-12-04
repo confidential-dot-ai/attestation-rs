@@ -3,7 +3,9 @@
 //! journal_test.go, register_test.go), plus the real-hardware RTMR[3]
 //! vector both libraries share.
 
-use super::binding::{binding_of, match_prefix_of, verify_binding_of};
+use super::binding::{
+    binding_from_digest, binding_of, expected_binding, match_prefix_of, verify_binding_of,
+};
 use super::*;
 use crate::types::{Claims, TcbInfo};
 
@@ -372,9 +374,8 @@ fn lists_over_the_cap_are_refused_before_hashing() {
 }
 
 fn match_prefix(platform: PlatformType, claims: &Claims, claimed: &[String]) -> Result<usize> {
-    match_prefix_of(platform, claims, claimed, |p| match Family::of(p)? {
-        Family::Tdx => Ok(seed(ANCHOR).to_vec()),
-        Family::Snp => Ok(host_data(ANCHOR).to_vec()),
+    match_prefix_of(platform, claims, claimed, |p| {
+        expected_binding::<&str>(p, ANCHOR, &[])
     })
 }
 
@@ -514,6 +515,173 @@ fn match_prefix_without_a_list_fails_like_verify_binding() {
     let got = match_prefix(PlatformType::Tdx, &claims, none).unwrap_err();
     let want = verify_binding_of(PlatformType::Tdx, &claims, ANCHOR, none).unwrap_err();
     assert_eq!(got.to_string(), want.to_string());
+}
+
+#[test]
+fn match_launch_file_digest_prefix_refuses_digests_that_bind_nothing() {
+    let snp = launch_file_digest(Family::Snp, LAUNCH_FILE).unwrap();
+    let tdx = launch_file_digest(Family::Tdx, LAUNCH_FILE).unwrap();
+    let claimed = vec![d("01"), d("02")];
+    let file_seed = seed(LAUNCH_FILE);
+    let extended = from_digests_seeded(&file_seed, &claimed[..1]);
+    let other_seed = seed(b"another file\n");
+    let empty_snp = Sha256::digest([]).to_vec();
+    let empty_tdx = Sha384::digest([]).to_vec();
+    let empty_seed = extend(&ZERO, &empty_tdx.clone().try_into().unwrap());
+    let zero_seed = extend(&ZERO, &ZERO);
+    /// Name, platform, claims, digest, claimed list, the proven prefix.
+    type Case = (
+        &'static str,
+        PlatformType,
+        Claims,
+        Vec<u8>,
+        Vec<String>,
+        Option<usize>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "tdx bare seed",
+            PlatformType::Tdx,
+            tdx_claims(&file_seed),
+            tdx.clone(),
+            vec![],
+            Some(0),
+        ),
+        (
+            "tdx extended",
+            PlatformType::Tdx,
+            tdx_claims(&extended),
+            tdx.clone(),
+            claimed.clone(),
+            Some(1),
+        ),
+        (
+            "tdx extended, no list",
+            PlatformType::Tdx,
+            tdx_claims(&extended),
+            tdx.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "tdx other file",
+            PlatformType::Tdx,
+            tdx_claims(&other_seed),
+            tdx.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "snp",
+            PlatformType::Snp,
+            snp_claims(&snp),
+            snp.clone(),
+            claimed.clone(),
+            Some(0),
+        ),
+        (
+            "snp other file",
+            PlatformType::Snp,
+            snp_claims(&other_seed[..HOST_DATA_SIZE]),
+            snp.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "zero digest on keyless snp",
+            PlatformType::Snp,
+            snp_claims(&[0; HOST_DATA_SIZE]),
+            vec![0; HOST_DATA_SIZE],
+            vec![],
+            None,
+        ),
+        (
+            "zero digest on tdx",
+            PlatformType::Tdx,
+            tdx_claims(&zero_seed),
+            ZERO.to_vec(),
+            vec![],
+            None,
+        ),
+        (
+            "empty file on snp",
+            PlatformType::Snp,
+            snp_claims(&empty_snp),
+            empty_snp.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "empty file on tdx",
+            PlatformType::Tdx,
+            tdx_claims(&empty_seed),
+            empty_tdx.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "non-canonical claim",
+            PlatformType::Tdx,
+            tdx_claims(&extended),
+            tdx.clone(),
+            vec![claimed[0].to_uppercase()],
+            None,
+        ),
+        (
+            "az-snp refused",
+            PlatformType::AzSnp,
+            snp_claims(&snp),
+            snp.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "dstack refused",
+            PlatformType::Dstack,
+            tdx_claims(&file_seed),
+            tdx.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "tdx digest cut to snp width",
+            PlatformType::Tdx,
+            tdx_claims(&file_seed),
+            tdx[..HOST_DATA_SIZE].to_vec(),
+            vec![],
+            None,
+        ),
+        (
+            "snp digest on tdx",
+            PlatformType::Tdx,
+            tdx_claims(&file_seed),
+            snp.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "tdx digest on snp",
+            PlatformType::Snp,
+            snp_claims(&snp),
+            tdx.clone(),
+            vec![],
+            None,
+        ),
+        (
+            "no digest",
+            PlatformType::Tdx,
+            tdx_claims(&file_seed),
+            vec![],
+            vec![],
+            None,
+        ),
+    ];
+    for (name, platform, claims, digest, list, want) in cases {
+        let got = match_prefix_of(platform, &claims, &list, |p| {
+            binding_from_digest::<&str>(p, &digest, &[])
+        });
+        assert_eq!(got.as_ref().ok(), want.as_ref(), "{name}: {got:?}");
+    }
 }
 
 #[test]
@@ -782,6 +950,10 @@ mod kmr {
     /// The kernel fixture verified in measurement-register mode, at a time
     /// inside its VCEK's window.
     async fn verified(expected: Vec<[u8; SIZE]>) -> PlatformResult {
+        verified_with(Some(expected)).await
+    }
+
+    async fn verified_with(expected: Option<Vec<[u8; SIZE]>>) -> PlatformResult {
         const AT: i64 = 1_792_454_400;
         let report = read("kmr-full-report.bin");
         let evidence: SnpEvidence = serde_json::from_value(serde_json::json!({
@@ -791,9 +963,10 @@ mod kmr {
         }))
         .unwrap();
         let params = SnpParams {
-            report_data: Some(read("kmr-full-caller-data.bin")),
+            // Outside measurement-register mode REPORT_DATA is the commitment.
+            report_data: expected.is_some().then(|| read("kmr-full-caller-data.bin")),
             launch_digest: Some(vec![report[0x90..0xC0].try_into().unwrap()]),
-            measurement_registers: Some(expected),
+            measurement_registers: expected,
             ..Default::default()
         };
         let responses = vec![crate::testing::amd_crl(
@@ -820,7 +993,25 @@ mod kmr {
         // A failing result exposes no registers, so it has no binding.
         let failed = verified(vec![[1; SIZE]]).await;
         assert!(!failed.passed());
-        assert!(matches!(SnpKmr.binding(&failed), Err(Error::Invalid(_))));
+        assert!(matches!(SnpKmr.binding(&failed), Err(Error::NotPassed)));
+        for got in [
+            SnpHostData.binding(&failed).map(|_| ()),
+            binding(&failed).map(|_| ()),
+            verify_binding::<&str>(&failed, ANCHOR, &[]),
+        ] {
+            assert!(matches!(got, Err(Error::NotPassed)), "{got:?}");
+        }
+
+        // A passing SNP result has HOSTDATA (all zero here) and no RTMR[3].
+        assert_eq!(
+            SnpHostData.binding(&result).unwrap(),
+            Binding::HostData([0; HOST_DATA_SIZE])
+        );
+        assert!(matches!(TdxRtmr3.binding(&result), Err(Error::Invalid(_))));
+        // Outside measurement-register mode there are no registers to bind.
+        let plain = verified_with(None).await;
+        assert!(plain.passed());
+        assert!(matches!(SnpKmr.binding(&plain), Err(Error::Invalid(_))));
 
         let extends: Vec<Extension> = log()
             .chunks(49)
@@ -948,6 +1139,59 @@ mod tdx_params {
         .unwrap_err()
         .is_invalid_params());
     }
+}
+
+/// The pins sit in the flattened cloud params too, and the platforms whose
+/// binding carries no anchor refuse them.
+#[cfg(all(
+    feature = "az-tdx",
+    feature = "gcp-snp",
+    feature = "az-snp",
+    feature = "dstack"
+))]
+#[test]
+fn binding_pins_round_trip_in_policies() {
+    let pin = serde_json::json!({ "anchor": "AQI=", "extends": [DIGEST_A] });
+    let json = serde_json::json!({
+        "az-tdx": { "rtmr3_binding": pin },
+        "gcp-snp": { "host_data_binding": { "anchor": "AQI=" } },
+    });
+    let policies: crate::Policies = serde_json::from_value(json.clone()).unwrap();
+    let az = policies.az_tdx.as_ref().unwrap();
+    az.validate().unwrap();
+    assert_eq!(az.tdx.rtmr3_binding.as_ref().unwrap().extends, [DIGEST_A]);
+    let gcp = policies.gcp_snp.as_ref().unwrap();
+    assert_eq!(
+        gcp.snp
+            .host_data_binding
+            .as_ref()
+            .unwrap()
+            .anchor
+            .as_deref(),
+        Some(&[1, 2][..])
+    );
+    assert_eq!(
+        serde_json::to_value(&policies).unwrap()["az-tdx"]["rtmr3_binding"],
+        pin
+    );
+
+    let refused = serde_json::json!({
+        "dstack": { "rtmr3_binding": { "anchor": "AQI=" } },
+        "az-snp": { "host_data_binding": { "anchor": "AQI=" } },
+    });
+    let policies: crate::Policies = serde_json::from_value(refused).unwrap();
+    assert!(policies
+        .dstack
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .is_invalid_params());
+    assert!(policies
+        .az_snp
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .is_invalid_params());
 }
 
 #[cfg(all(feature = "tdx", not(target_arch = "wasm32")))]

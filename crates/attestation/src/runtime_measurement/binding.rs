@@ -14,11 +14,20 @@ use crate::utils::b64;
 /// HOSTDATA on SNP ([`HOST_DATA_SIZE`] bytes). The widths are never
 /// interchangeable, so compare with [`verify_binding`], not by hand.
 ///
-/// `result` must come from a verifier: only then is the field
-/// hardware-signed. az-snp is refused ([`Error::NoRegister`]): the Azure
-/// paravisor owns its HOSTDATA.
+/// `result` must come from a verifier and have passed its policy
+/// ([`Error::NotPassed`] otherwise): a result with a wrong nonce, a debug
+/// guest or an unaccepted TCB proves nothing about its registers. az-snp is
+/// refused ([`Error::NoRegister`]): the Azure paravisor owns its HOSTDATA.
 pub fn binding(result: &PlatformResult) -> Result<Vec<u8>> {
+    check_passed(result)?;
     binding_of(result.platform(), result.claims())
+}
+
+pub(super) fn check_passed(result: &PlatformResult) -> Result<()> {
+    if !result.passed() {
+        return Err(Error::NotPassed);
+    }
+    Ok(())
 }
 
 pub(super) fn binding_of(platform: PlatformType, claims: &Claims) -> Result<Vec<u8>> {
@@ -61,7 +70,7 @@ fn check_binding_platform(platform: PlatformType) -> Result<Family> {
 /// The value [`binding`] must equal for a guest launched with `anchor` that
 /// measured `workload_digests`. An empty anchor is refused: its digest is a
 /// public constant.
-fn expected_binding<S: AsRef<str>>(
+pub(super) fn expected_binding<S: AsRef<str>>(
     platform: PlatformType,
     anchor: &[u8],
     workload_digests: &[S],
@@ -79,7 +88,7 @@ fn expected_binding<S: AsRef<str>>(
 /// [`launch_file_digest`]: on TDX, RTMR[3] seeded with the digest then
 /// extended with each workload; on SNP, the digest itself, and a workload is
 /// [`Error::NoRegister`].
-fn binding_from_digest<S: AsRef<str>>(
+pub(super) fn binding_from_digest<S: AsRef<str>>(
     platform: PlatformType,
     digest: &[u8],
     workload_digests: &[S],
@@ -105,12 +114,14 @@ fn binding_from_digest<S: AsRef<str>>(
 /// order; empty for a guest running no measurer). Resolves the TDX/SNP
 /// difference, so callers never branch on platform.
 ///
-/// A mismatch is [`Error::Mismatch`] naming both values.
+/// A mismatch is [`Error::Mismatch`] naming both values. A result that did
+/// not pass its policy is [`Error::NotPassed`].
 pub fn verify_binding<S: AsRef<str>>(
     result: &PlatformResult,
     anchor: &[u8],
     workload_digests: &[S],
 ) -> Result<()> {
+    check_passed(result)?;
     verify_binding_of(result.platform(), result.claims(), anchor, workload_digests)
 }
 
@@ -162,12 +173,14 @@ fn field_name(platform: PlatformType) -> &'static str {
 /// `claimed` is the guest's own journal, which may run ahead of the quote:
 /// only `claimed[..k]` is proven. Every entry must be canonical. On SNP a
 /// well-formed list yields 0; az-snp is refused as by [`verify_binding`].
-/// A list over [`MAX_EXTENDS`] is refused before any hashing.
+/// A list over [`MAX_EXTENDS`] is refused before any hashing, and a result
+/// that did not pass its policy is [`Error::NotPassed`].
 pub fn match_binding_prefix<S: AsRef<str>>(
     result: &PlatformResult,
     anchor: &[u8],
     claimed: &[S],
 ) -> Result<usize> {
+    check_passed(result)?;
     match_prefix_of(result.platform(), result.claims(), claimed, |p| {
         expected_binding::<&str>(p, anchor, &[])
     })
@@ -182,6 +195,7 @@ pub fn match_launch_file_digest_prefix<S: AsRef<str>>(
     digest: &[u8],
     claimed: &[S],
 ) -> Result<usize> {
+    check_passed(result)?;
     match_prefix_of(result.platform(), result.claims(), claimed, |p| {
         binding_from_digest::<&str>(p, digest, &[])
     })
