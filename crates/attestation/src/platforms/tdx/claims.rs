@@ -1,17 +1,21 @@
 use crate::types::{Claims, TcbInfo};
 use crate::utils::strip_trailing_nulls;
 
-use super::verify::TdxQuote;
+use super::verify::{
+    TdxQuote, TDX_ATTR_DEBUG, TDX_ATTR_KEY_LOCKER, TDX_ATTR_MIGRATABLE, TDX_ATTR_PERFMON,
+    TDX_ATTR_PROTECTION_KEYS, TDX_ATTR_SEPTVE_DISABLE,
+};
 
 /// Parse TD attributes bitflags into named booleans.
 fn parse_td_attributes(raw: &[u8; 8]) -> serde_json::Value {
     let bits = u64::from_le_bytes(*raw);
     serde_json::json!({
-        "debug": bits & (1 << 0) != 0,
-        "septve_disable": bits & (1 << 28) != 0,
-        "protection_keys": bits & (1 << 30) != 0,
-        "key_locker": bits & (1 << 31) != 0,
-        "perfmon": bits & (1 << 63) != 0,
+        "debug": bits & TDX_ATTR_DEBUG != 0,
+        "septve_disable": bits & TDX_ATTR_SEPTVE_DISABLE != 0,
+        "migratable": bits & TDX_ATTR_MIGRATABLE != 0,
+        "protection_keys": bits & TDX_ATTR_PROTECTION_KEYS != 0,
+        "key_locker": bits & TDX_ATTR_KEY_LOCKER != 0,
+        "perfmon": bits & TDX_ATTR_PERFMON != 0,
     })
 }
 
@@ -213,22 +217,27 @@ mod tests {
         );
         assert!(parsed.get("debug").is_some(), "should have debug field");
         assert!(parsed.get("septve_disable").is_some());
+        assert!(parsed.get("migratable").is_some());
         assert!(parsed.get("protection_keys").is_some());
         assert!(parsed.get("key_locker").is_some());
         assert!(parsed.get("perfmon").is_some());
     }
 
     #[test]
-    fn test_td_attributes_debug_flag() {
-        // Parse raw td_attributes and check debug bit
-        let td_attrs: [u8; 8] = [0x01, 0, 0, 0, 0, 0, 0, 0]; // bit 0 set = DEBUG
-        let parsed = parse_td_attributes(&td_attrs);
+    fn test_td_attributes_debug_and_migratable_flags() {
+        let debug_attrs = (1u64 << 0).to_le_bytes();
+        let parsed = parse_td_attributes(&debug_attrs);
         assert_eq!(parsed["debug"], true);
+        assert_eq!(parsed["migratable"], false);
         assert_eq!(parsed["septve_disable"], false);
 
-        // No debug
-        let td_attrs_no_debug: [u8; 8] = [0x00, 0, 0, 0, 0, 0, 0, 0];
-        let parsed2 = parse_td_attributes(&td_attrs_no_debug);
-        assert_eq!(parsed2["debug"], false);
+        let migratable_attrs = (1u64 << 29).to_le_bytes();
+        let parsed = parse_td_attributes(&migratable_attrs);
+        assert_eq!(parsed["debug"], false);
+        assert_eq!(parsed["migratable"], true);
+
+        let parsed = parse_td_attributes(&[0u8; 8]);
+        assert_eq!(parsed["debug"], false);
+        assert_eq!(parsed["migratable"], false);
     }
 }

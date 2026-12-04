@@ -347,6 +347,7 @@ fn failed_rules(verified: &Verified) -> Vec<String> {
                 rule(held(rtmr), &format!("expected_rtmr{i} does not match"));
             }
             rule(!r.debug || r.allow_debug, "debug is enabled");
+            rule(!r.migratable, "the TD allows migration");
             rule(held(r.crl_ok), "the PCK certificate chain is revoked");
             rule(
                 held(r.tcb_status_accepted),
@@ -533,7 +534,8 @@ mod tests {
                 "current": true, "floor": 2 }] });
         let own = match platform {
             "tdx" => json!({ "init_data_match": null, "mrtd_match": null, "tcb_status": null,
-                "rtmr_match": [null, true, null, null], "tcb_status_accepted": true }),
+                "migratable": false, "rtmr_match": [null, true, null, null],
+                "tcb_status_accepted": true }),
             _ => json!({ "host_data_match": true, "launch_digest_match": true,
                 "migrate_ma": false, "vmpl": 0, "max_vmpl": 0, "min_tcb_met": null,
                 "reported_tcb": { "bootloader": 0, "tee": 0, "snp": 0, "microcode": 0 },
@@ -597,7 +599,11 @@ mod tests {
             .map(|c| (c, json!(false)))
             .collect();
         cases.extend([("tdx/debug", json!(true)), ("snp/debug", json!(true))]);
-        cases.extend([("snp/migrate_ma", json!(true)), ("snp/vmpl", json!(1))]);
+        cases.extend([
+            ("tdx/migratable", json!(true)),
+            ("snp/migrate_ma", json!(true)),
+            ("snp/vmpl", json!(1)),
+        ]);
         cases.push(("snp/collateral/0/version", json!(1)));
         for (case, value) in cases {
             let (platform, pointer) = case.split_at(3);

@@ -71,6 +71,12 @@ pub enum QuoteVersion {
 
 pub(crate) const QUOTE_HEADER_SIZE: usize = 48;
 pub(crate) const REPORT_BODY_SIZE: usize = 584;
+pub(super) const TDX_ATTR_DEBUG: u64 = 1 << 0;
+pub(super) const TDX_ATTR_SEPTVE_DISABLE: u64 = 1 << 28;
+pub(super) const TDX_ATTR_MIGRATABLE: u64 = 1 << 29;
+pub(super) const TDX_ATTR_PROTECTION_KEYS: u64 = 1 << 30;
+pub(super) const TDX_ATTR_KEY_LOCKER: u64 = 1 << 31;
+pub(super) const TDX_ATTR_PERFMON: u64 = 1 << 63;
 
 impl QuoteHeader {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
@@ -177,6 +183,14 @@ impl TdxReportBody {
             tee_tcb_svn2,
             mr_servicetd,
         })
+    }
+
+    pub fn is_debug(&self) -> bool {
+        u64::from_le_bytes(self.td_attributes) & TDX_ATTR_DEBUG != 0
+    }
+
+    pub fn is_migratable(&self) -> bool {
+        u64::from_le_bytes(self.td_attributes) & TDX_ATTR_MIGRATABLE != 0
     }
 }
 
@@ -452,6 +466,9 @@ pub struct TdxResult {
     pub debug: bool,
     /// The params allowed a debug TD.
     pub allow_debug: bool,
+    /// The TD's MIGRATABLE attribute (bit 29) is set.
+    #[serde(default)]
+    pub migratable: bool,
     /// Neither the PCK certificate nor its issuing CA is listed in Intel's
     /// CRLs (`None` when collateral was not evaluated).
     pub crl_ok: Option<bool>,
@@ -477,6 +494,7 @@ impl TdxResult {
             self.crl_ok,
             self.tcb_status_accepted,
         ]) && (!self.debug || self.allow_debug)
+            && !self.migratable
     }
 }
 
@@ -778,8 +796,9 @@ fn quote_rules(quote: &TdxQuote, params: &TdxParams) -> TdxResult {
             compare(&params.rtmr2, &body.rtmr_2),
             compare(&params.rtmr3, &body.rtmr_3),
         ],
-        debug: body.td_attributes[0] & 0x01 != 0,
+        debug: body.is_debug(),
         allow_debug: params.allow_debug,
+        migratable: body.is_migratable(),
         crl_ok: None,
         tcb_status: None,
         tcb_status_accepted: None,
@@ -1442,6 +1461,52 @@ mod tests {
         let r = verify(&evidence, &params).await.unwrap();
         assert!(r.debug);
         assert!(r.passed(), "debug TD with allow_debug should pass");
+    }
+
+    #[test]
+    fn a_migratable_td_never_passes() {
+        const MIGRATABLE_BIT_29: u64 = 1 << 29;
+        for (raw, td_attributes_offset) in [
+            (V4_QUOTE, QUOTE_HEADER_SIZE + 120),
+            (V5_QUOTE, QUOTE_HEADER_SIZE + 6 + 120),
+        ] {
+            let allow_debug = TdxParams {
+                allow_debug: true,
+                ..TdxParams::default()
+            };
+            let clean_quote = parse_tdx_quote(raw).unwrap();
+            assert!(!clean_quote.body.is_migratable());
+            let clean = quote_rules(&clean_quote, &allow_debug);
+            assert!(!clean.migratable && clean.passed());
+            assert_eq!(
+                clean.claims.platform_data["td_attributes_parsed"]["migratable"],
+                false
+            );
+
+            let mut raw_migratable = raw.to_vec();
+            let range = td_attributes_offset..td_attributes_offset + 8;
+            let attrs = u64::from_le_bytes(raw_migratable[range.clone()].try_into().unwrap())
+                | MIGRATABLE_BIT_29;
+            raw_migratable[range].copy_from_slice(&attrs.to_le_bytes());
+
+            let quote = parse_tdx_quote(&raw_migratable).unwrap();
+            assert!(quote.body.is_migratable());
+            let migratable = quote_rules(&quote, &allow_debug);
+            assert!(migratable.migratable && !migratable.passed());
+            assert_eq!(
+                migratable.claims.platform_data["td_attributes_parsed"]["migratable"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_without_migratable_deserializes() {
+        let quote = parse_tdx_quote(V5_QUOTE).unwrap();
+        let mut json = serde_json::to_value(quote_rules(&quote, &TdxParams::default())).unwrap();
+        json.as_object_mut().unwrap().remove("migratable").unwrap();
+        let r: TdxResult = serde_json::from_value(json).unwrap();
+        assert!(!r.migratable);
     }
 
     #[test]

@@ -139,7 +139,8 @@ requester's 64 bytes into `REPORT_DATA`. SNP evidence carries the log as
 With `allow_debug`, the host can read and change guest memory; with `min_tcb`
 unset, a host on firmware with known bugs can forge registers. Production
 verifiers set `min_tcb` and leave debug off. Every SNP result refuses a guest
-policy that allows a migration agent.
+policy that allows a migration agent, and every TDX result refuses a TD with the
+migratable attribute set.
 
 ## Results, errors and retry
 
