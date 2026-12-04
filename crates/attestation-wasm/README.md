@@ -35,8 +35,9 @@ digest lists are JSON arrays, and register values come back as hex:
 - `rtmr3_seed(anchor_b64)`, `rtmr3_event(digest)`, `rtmr3_extend(reg_hex, event_hex)`
   and `rtmr3_from_digests_seeded(seed_hex, digests_json)` are the RTMR[3]
   primitives, byte for byte as in attestation-go's `runtimemeasure`.
-- `launch_file_digest(platform, anchor_b64)` returns the digest a pin's
-  `anchor_digest` holds: SHA-384 on TDX flavours, SHA-256 on SNP ones.
+- `launch_file_digest(platform, anchor_b64)` returns, in hex, the digest a
+  pin's `anchor_digest` holds in base64: SHA-384 on TDX flavours, SHA-256 on
+  SNP ones.
 - `parse_journal(journal)` returns `{digests, skipped}` from a measurer's
   journal file.
 - `verify_binding(verified_json, anchor_b64, digests_json)`,
