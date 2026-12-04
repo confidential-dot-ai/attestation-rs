@@ -86,19 +86,65 @@ pub struct AttachedCollateral {
     pub issuer_chain: Option<String>,
 }
 
+pub(crate) const MAX_ATTACHED_COLLATERAL: usize = 64;
+
+pub(crate) type ResolvedCollateral = (String, Vec<u8>, Option<std::sync::Arc<str>>);
+
+pub(crate) fn validate_attached_collateral(attached: &[AttachedCollateral]) -> crate::Result<()> {
+    if attached.len() > MAX_ATTACHED_COLLATERAL {
+        return Err(crate::AttestationError::EvidenceDeserialize(format!(
+            "attached collateral has {} entries (max {MAX_ATTACHED_COLLATERAL})",
+            attached.len()
+        )));
+    }
+    let mut seen_urls = std::collections::HashSet::with_capacity(attached.len());
+    let mut expanded_bytes = 0usize;
+    let mut carried_chain_len = 0usize;
+    for (index, piece) in attached.iter().enumerate() {
+        if !seen_urls.insert(piece.url.as_str()) {
+            return Err(crate::AttestationError::EvidenceDeserialize(format!(
+                "duplicate attached collateral URL at index {index}"
+            )));
+        }
+        if let Some(chain) = &piece.issuer_chain {
+            carried_chain_len = chain.len();
+        }
+        expanded_bytes = expanded_bytes
+            .saturating_add(piece.url.len())
+            .saturating_add(piece.body.len())
+            .saturating_add(carried_chain_len);
+        if expanded_bytes > crate::MAX_EVIDENCE_SIZE {
+            return Err(crate::AttestationError::EvidenceTooLarge {
+                size: expanded_bytes,
+                max: crate::MAX_EVIDENCE_SIZE,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_attached_collateral(
+    attached: &[AttachedCollateral],
+) -> crate::Result<Vec<ResolvedCollateral>> {
+    validate_attached_collateral(attached)?;
+    let mut carried_chain: Option<std::sync::Arc<str>> = None;
+    let mut resolved = Vec::with_capacity(attached.len());
+    for piece in attached {
+        if let Some(chain) = &piece.issuer_chain {
+            carried_chain = Some(std::sync::Arc::from(chain.as_str()));
+        }
+        resolved.push((piece.url.clone(), piece.body.clone(), carried_chain.clone()));
+    }
+    Ok(resolved)
+}
+
 impl AttestationEvidence {
     /// The attached collateral as held responses, each with its issuer chain.
-    pub fn held_collateral(&self) -> Vec<crate::context::HeldResponse> {
-        let mut chain = None;
-        self.collateral
-            .iter()
-            .map(|c| {
-                if c.issuer_chain.is_some() {
-                    chain.clone_from(&c.issuer_chain);
-                }
-                (c.url.clone(), c.body.clone(), chain.clone())
-            })
-            .collect()
+    pub fn held_collateral(&self) -> crate::Result<Vec<crate::context::HeldResponse>> {
+        Ok(resolve_attached_collateral(&self.collateral)?
+            .into_iter()
+            .map(|(url, body, chain)| (url, body, chain.map(|c| c.to_string())))
+            .collect())
     }
 
     /// Attach `responses`: roots removed from issuer chains, and pieces with
