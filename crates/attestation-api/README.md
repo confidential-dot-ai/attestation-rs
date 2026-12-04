@@ -133,7 +133,9 @@ The server additionally refuses these policies with 400:
 For JWT issuance, enable `[token]`, then request `issue_token: true`. The policy
 for the evidence's platform must contain nonempty `report_data`. A token is
 issued only on a passing result. Tokens use ES256 and include `result` and the
-serialized policy as `policy`. Default duration is 5 minutes; an empty key path
+serialized policy as `policy`. For Azure, `result.platform_data.tpm` lists only
+the PCRs in the quote's signed selection; pin PCRs with `policies.<az-*>.pcrs`.
+Default duration is 5 minutes; an empty key path
 uses an ephemeral key, so configure persistence if keys must survive restart.
 
 For SNP measurement registers, add `measurement_registers` to the `snp`
