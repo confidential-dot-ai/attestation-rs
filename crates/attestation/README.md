@@ -153,8 +153,9 @@ boot RTMRs (`rtmr1`, `rtmr2`), and `host_data_binding` together with
 `launch_digest`, each naming images that enforce the anchor.
 
 The pin passes only when the signed register equals that exact chain. The
-result reports it as `rtmr3_binding_match` or `host_data_binding_match`. The
-following pins are refused as `InvalidParams`:
+result reports it as `rtmr3_binding_match` or `host_data_binding_match`; a
+failed pin makes `verify` return `PolicyRejected` with that field in
+`failures`. The following pins are refused as `InvalidParams`:
 
 - an empty anchor;
 - an all-zero digest or the digest of the empty file;
