@@ -386,7 +386,13 @@ fn match_binding_prefix_finds_the_proven_prefix() {
     let h = host_data(ANCHOR);
     let dup = vec![claimed[0].clone(), claimed[0].clone()];
     /// Name, platform, claims, claimed list, the proven prefix (`None`: an error).
-    type Case = (&'static str, PlatformType, Claims, Vec<String>, Option<usize>);
+    type Case = (
+        &'static str,
+        PlatformType,
+        Claims,
+        Vec<String>,
+        Option<usize>,
+    );
     let cases: Vec<Case> = vec![
         (
             "bare seed, no list",
