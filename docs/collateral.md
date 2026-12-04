@@ -13,8 +13,10 @@
    `/attest` (outside site mode) attempt this automatically. Preserve the whole
    envelope in transit.
 4. A verifier authenticates evidence and collateral, evaluates the policy and
-   checks freshness. The caller must check the complete `Verified::passed()`:
-   `verified.platform.passed()` alone omits collateral and GPU checks.
+   checks freshness. `verify` accepts only when every check held, collateral
+   and GPU included; a caller of `evaluate` must check the complete
+   `Verified::passed()`: `verified.platform.passed()` alone omits collateral
+   and GPU checks.
 
 Collateral supplies AMD VCEKs and CRLs, Intel TCB Info/QE Identity/CRLs,
 Google launch endorsements and NVIDIA NRAS signing keys. Each piece is checked
@@ -96,8 +98,9 @@ Each result lists used collateral with `name`, `from`, `version`,
 Sources include `attached`, `held`, `memory`, `disk`, `vendor` and `cache`.
 
 A piece beyond `nextUpdate` remains acceptable for the fixed **7-day grace**,
-marked stale. Beyond grace, or below its version floor, it produces a result
-with `passed() == false`, not a retryable error. Grace does not waive evidence
+marked stale. Beyond grace, or below its version floor, it fails the verdict
+(`PolicyRejected` from `verify`, `passed() == false` from `evaluate`), not a
+retryable error. Grace does not waive evidence
 signature checks, certificate checks or NRAS token expiration.
 
 `Policies::floors` uses `collateral::VersionFloors`. Current defaults, recorded

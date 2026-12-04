@@ -126,7 +126,8 @@ The server additionally refuses these policies with 400:
   `attestation.allow_debug` is enabled;
 - SNP `max_vmpl > 0`, unless `allow_nonzero_vmpl` is enabled;
 - TDX `Revoked` / `NoMatchingLevel`, unless
-  `allow_revoked_or_unlisted_tcb` is enabled;
+  `allow_revoked_or_unlisted_tcb` is enabled. Other statuses are accepted
+  when the policy lists them; by default only `UpToDate` is;
 - collateral floors below shipped defaults, always;
 - GPU device policy disabling `require_secboot` or `require_measres_success`, always.
 
@@ -199,6 +200,8 @@ refusing more:
 - an unknown member in `params` or beside it is a 400, where it was ignored;
 - `min_tcb.fmc` is enforced and `min_tcb` on TDX is a 422, where both were
   ignored;
+- a TDX TCB status other than `UpToDate` is a 422, since `params` cannot list
+  the statuses to accept (`policies` can, in `accepted_tcb_statuses`);
 - a request with neither `params` nor `policies` allows no platform, where it
   was verified with no checks;
 - `issue_token` and attached `collateral` require `policies`.

@@ -29,7 +29,8 @@ not `file://`. The module exports three async functions returning JSON strings:
 
 The discovery call uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;
-a stale/low-floor verdict is not automatically a thrown error.
+a stale or below-floor piece is not `collateral_unavailable`: `verify` throws
+`policy_rejected` and `evaluate` returns `passed: false`.
 
 ## Browser integration
 

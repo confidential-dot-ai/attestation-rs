@@ -9,6 +9,13 @@ See the [supported platform matrix](../../README.md#capabilities) and
 [generate/verify walkthrough](../../README.md#verify-evidence-in-rust) to get
 started; this guide covers policy fields, results and integration choices.
 
+**Breaking in 0.10.0:** `verify` returns `Err(PolicyRejected)` when genuine
+evidence breaks a rule, instead of `Ok` with `passed()` false; use `evaluate`
+for the old answer. TDX accepts only an `UpToDate` TCB unless
+`accepted_tcb_statuses` lists more. `Platform::verify` is now
+`Platform::evaluate`; `Platform::gather_and_verify` rejects, and
+`gather_and_evaluate` answers as `evaluate` does.
+
 ## Rust verification
 
 This function accepts TDX only. Supply a fresh relying-party challenge and a
@@ -19,7 +26,7 @@ use attestation::{Policies, TdxParams};
 
 async fn check(
     evidence: &[u8], nonce: &[u8], expected_mrtd: [u8; 48],
-) -> attestation::Result<bool> {
+) -> attestation::Result<attestation::Verified> {
     let policies = Policies {
         tdx: Some(TdxParams {
             report_data: Some(nonce.to_vec()),
@@ -28,13 +35,15 @@ async fn check(
         }),
         ..Default::default()
     };
-    let verified = attestation::verify(evidence, &policies).await?;
-    Ok(verified.passed())
+    attestation::verify(evidence, &policies).await
 }
 ```
 
-For explicit storage and time control, reuse `Verifier::new(context)` and call
-`verifier.verify(evidence, &policies).await`. `Context::new()` uses native
+`Ok` is acceptance: the evidence is genuine and every rule held. For
+explicit storage and time control, reuse `Verifier::new(context)` and call
+`verifier.verify(evidence, &policies).await`. To report on evidence rather
+than accept it, call `verifier.evaluate(...)`: it answers `Ok` whether or not
+the rules held, so read `passed()`. `Context::new()` uses native
 network access; `Context::offline()` does not. Both accept attached collateral.
 `Context::held(responses)` uses only attached collateral and the vendor
 responses you pass.
@@ -47,7 +56,8 @@ context that fetches nothing from vendors. See the
 
 To verify against a site's generation of vendor objects, build a
 `SiteSelection` (`SiteSelection::new` for TDX, `SiteSelection::snp` for
-SEV-SNP) and call `verify_with_site_selection`. It fetches nothing and judges
+SEV-SNP) and call `verify_with_site_selection` (or
+`evaluate_with_site_selection`). It fetches nothing and judges
 everything at the generation's preparation time; generate the evidence with
 `attest_for_site`. See [site mode](../../docs/collateral.md#site-mode).
 
@@ -90,11 +100,12 @@ flattens them. `DstackParams` wraps `TdxParams`. Azure params additionally
 contain a `BTreeMap<u8, [u8; 32]>` of PCR pins.
 
 Default CPU checks disallow debug; SNP requires VMPL 0 and applies no caller
-minimum TCB unless set. TDX defaults accept `UpToDate`, `SWHardeningNeeded`,
-`ConfigurationNeeded`, `ConfigurationAndSWHardeningNeeded`, `OutOfDate` and
-`OutOfDateConfigurationNeeded`, **not just UpToDate**. They refuse `Revoked`
-and `NoMatchingLevel`. Choose a narrower nonempty set when required. The set
-applies to the TD's launch TCB status and, for TDX 1.5 quotes, to the current
+minimum TCB unless set. TDX defaults accept only `UpToDate`. To accept
+`SWHardeningNeeded`, `ConfigurationNeeded`, `ConfigurationAndSWHardeningNeeded`,
+`OutOfDate` or `OutOfDateConfigurationNeeded`, list it with `UpToDate` in
+`accepted_tcb_statuses` (`TdxTcbStatus::VALID` holds all six). `Revoked` and
+`NoMatchingLevel` are accepted only when listed too. The set must not be
+empty. It applies to the TD's launch TCB status and, for TDX 1.5 quotes, to the current
 platform's TCB status. Both include the grades of the TDX module and the QE
 from Intel's TCB Info and QE Identity.
 
@@ -146,19 +157,23 @@ policy that allows a migration agent.
 | Outcome | Library contract |
 | --- | --- |
 | Genuine evidence, every requested rule and collateral check passed | `Ok(v)` and `v.passed()` |
-| Measurement/nonce mismatch, debug/VMPL/TCB rejection, revocation, stale beyond grace or below-floor collateral | `Ok(v)` and `!v.passed()` |
+| Measurement/nonce mismatch, debug/VMPL/TCB rejection, revocation, stale beyond grace or below-floor collateral | `verify`: `Err(PolicyRejected { verified, failures })`; `evaluate`: `Ok(v)` and `!v.passed()` |
 | Malformed evidence, invalid params, disabled/disallowed platform, bad signature/chain/event log or GPU nonce binding | Non-retryable `Err` |
 | Required collateral absent and unavailable | `Err(CollateralUnavailable { collateral, retry_after, detail })` |
 
 Only `is_retryable()` errors should enter a bounded retry/backoff path; honor
 `retry_after()` when present. Do not retry a policy mismatch as if it were a
-network outage. `*_match: None` means a check was not requested, not that it
-passed. Read platform fields via `verified.platform`, optional GPU result via
+network outage. `PolicyRejected` carries the whole verdict and `failures`, the
+rules it broke by their path in the serialized verdict (`mrtd_match`,
+`rtmr_match[3]`, `tcb_status_accepted`, `gpu.device_policy_met`), or
+`collateral <name>` for a piece of collateral.
+`*_match: None` means a check was not requested, not that it passed. Read platform fields via `verified.platform`, optional GPU result via
 `verified.gpu` with that feature, and freshness via `verified.collateral`.
 
 Plain serialization of `Verified` does not add a `passed` field; call
-`passed()` yourself. CLI, HTTP API and WASM add it to their own output. Results
-are `#[must_use]`, but callers still need an explicit acceptance decision.
+`passed()` yourself. CLI, HTTP API and WASM add it to their own output. A
+result from `evaluate` is `#[must_use]`, but it is not an acceptance decision;
+`Verified::accept()` turns it into one.
 
 ## Generation and features
 
