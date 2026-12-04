@@ -442,7 +442,7 @@ mod tests {
             };
             let evidence = evidence.clone();
             async move {
-                crate::testing::verify::<AzTdx>(&evidence, &params, crate::testing::intel())
+                crate::testing::evaluate::<AzTdx>(&evidence, &params, crate::testing::intel())
                     .await
                     .unwrap()
             }

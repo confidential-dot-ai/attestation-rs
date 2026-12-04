@@ -976,7 +976,7 @@ mod kmr {
         let (collateral, _) = Snp::gather(&evidence, ctx.store(), AT).await.unwrap();
         Verified {
             platform: PlatformResult::Snp(
-                Snp::verify(&evidence, &params, &collateral, AT).unwrap(),
+                Snp::evaluate(&evidence, &params, &collateral, AT).unwrap(),
             ),
             #[cfg(feature = "nvidia-gpu")]
             gpu: None,
