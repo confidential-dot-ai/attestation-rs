@@ -92,6 +92,12 @@ async fn the_quote_verifies_and_binds_its_anchor_and_four_workloads() {
         TdxRtmr3.binding(result).unwrap(),
         TdxRtmr3.expect(Some(&anchor), &as_quoted).unwrap()
     );
+    assert!(matches!(
+        SnpHostData.binding(result),
+        Err(Error::Invalid(_))
+    ));
+    #[cfg(feature = "snp")]
+    assert!(matches!(SnpKmr.binding(result), Err(Error::NoRegister(_))));
 
     // The journal ran one extend past the quote: only its prefix is proven.
     assert!(matches!(
@@ -200,6 +206,24 @@ async fn the_rtmr3_binding_pin_is_a_rule() {
         assert_eq!(json["rtmr3_binding_match"], want, "{name}");
         assert_eq!(verified.passed(), want, "{name}");
     }
+}
+
+/// The CCEL replays to the quoted RTMR[0..2]. It never logs the runtime
+/// extends, so its RTMR[3] is not the quoted one.
+#[test]
+fn the_event_log_replays_to_the_quoted_boot_registers() {
+    use crate::platforms::tdx::{ccel, verify::parse_tdx_quote};
+    let envelope: serde_json::Value = serde_json::from_slice(&read("evidence.json")).unwrap();
+    let ccel_data = read("ccel/data_CCEL");
+    assert_eq!(
+        envelope["evidence"]["cc_eventlog"],
+        BASE64.encode(&ccel_data)
+    );
+    let body = parse_tdx_quote(&read("quote.bin")).unwrap().body;
+    let replayed = ccel::replay_rtmrs(&ccel::parse_ccel(&ccel_data).unwrap());
+    assert_eq!(replayed[..3], [body.rtmr_0, body.rtmr_1, body.rtmr_2]);
+    assert_ne!(replayed[3], body.rtmr_3);
+    assert_eq!(hex::encode(body.rtmr_3), EXPECTED_RTMR3);
 }
 
 /// RTMR[0..2] replay from the CCEL is what passing proves; a log that does

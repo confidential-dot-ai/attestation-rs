@@ -184,6 +184,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_rtmr3_binding_pin_is_a_rule() {
+        let params = |rtmr3_binding| GcpTdxParams {
+            tdx: TdxParams {
+                rtmr3_binding,
+                ..Default::default()
+            },
+        };
+        let r = verify(ENDORSEMENT, &params(None)).await.unwrap();
+        assert_eq!(r.tdx.rtmr3_binding_match, None);
+        assert!(r.passed());
+        let pin = crate::runtime_measurement::BindingPin {
+            anchor: Some(b"wrong anchor".to_vec()),
+            ..Default::default()
+        };
+        let r = verify(ENDORSEMENT, &params(Some(pin))).await.unwrap();
+        assert_eq!(r.tdx.rtmr3_binding_match, Some(false));
+        assert!(!r.passed());
+    }
+
+    #[tokio::test]
     async fn an_endorsement_for_another_build_or_tampered_is_refused() {
         let mut tampered = ENDORSEMENT.to_vec();
         *tampered.last_mut().unwrap() ^= 1;
