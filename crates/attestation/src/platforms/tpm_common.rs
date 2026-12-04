@@ -784,17 +784,30 @@ pub fn check_pcr_pin_indexes(expected: &BTreeMap<u8, [u8; 32]>) -> Result<()> {
 }
 
 /// Add the TPM PCR values and nonce to the platform claims.
+///
+/// Same trust rule as [`check_pcrs`]: only the PCRs in the quote's signed
+/// `pcrSelect` are published; the rest of `tpm_pcrs` is left out. A quote
+/// that does not parse publishes no PCRs.
+///
+/// Callers MUST have verified the quote signature and called `verify_tpm_pcrs`
+/// before calling this.
 pub fn tpm_claims(base_claims: Claims, tpm_pcrs: &[Vec<u8>], tpm_msg: &[u8]) -> Claims {
     let mut platform_data = base_claims.platform_data.clone();
 
-    let pcr_map: serde_json::Value = tpm_pcrs
-        .iter()
-        .enumerate()
-        .map(|(i, pcr)| {
-            (
+    let selected_pcrs = parse_quote_info(tpm_msg)
+        .map(|quote| quote.selected_pcrs)
+        .unwrap_or_else(|e| {
+            log::warn!("no PCR claims published, the quote's PCR selection is unreadable: {e}");
+            Vec::new()
+        });
+    let pcr_map: serde_json::Value = selected_pcrs
+        .into_iter()
+        .filter_map(|i| {
+            let pcr = tpm_pcrs.get(i)?;
+            Some((
                 format!("pcr{i:02}"),
                 serde_json::Value::String(hex::encode(pcr)),
-            )
+            ))
         })
         .collect::<serde_json::Map<String, serde_json::Value>>()
         .into();
@@ -1469,6 +1482,62 @@ mod tests {
             claims.platform_data["tpm"]["nonce"].as_str().unwrap(),
             hex::encode(&padded_nonce),
         );
+    }
+
+    #[test]
+    fn test_tpm_claims_publishes_only_signed_selection() {
+        use crate::types::{Claims, TcbInfo};
+        use crate::utils::sha256;
+
+        let base_claims = Claims {
+            launch_digest: "abcd".to_string(),
+            report_data: vec![0xFF; 64],
+            signed_data: vec![0xFF; 64],
+            init_data: vec![0x00; 32],
+            tcb: TcbInfo::Snp {
+                bootloader: 1,
+                tee: 0,
+                snp: 1,
+                microcode: 1,
+                fmc: None,
+            },
+            platform_data: serde_json::json!({}),
+        };
+        let nonce = b"nonce".to_vec();
+        let mut pcrs: Vec<Vec<u8>> = (0..24).map(|_| vec![0u8; 32]).collect();
+        pcrs[0] = vec![0xaa; 32];
+        pcrs[4] = vec![0xbb; 32];
+        pcrs[8] = vec![0x88; 32];
+        let pcr_keys = |claims: &Claims| -> Vec<String> {
+            claims.platform_data["tpm"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with("pcr"))
+                .cloned()
+                .collect()
+        };
+
+        let narrow = build_tpms_attest(&nonce, &[3, 0x00, 0x01, 0x00], &sha256(&pcrs[8]));
+        verify_tpm_pcrs(&narrow, &pcrs).unwrap();
+        let claims = tpm_claims(base_claims.clone(), &pcrs, &narrow);
+        assert_eq!(pcr_keys(&claims), ["pcr08"], "narrow selection");
+        assert_eq!(claims.platform_data["tpm"]["pcr08"], hex::encode(&pcrs[8]));
+        assert_eq!(claims.platform_data["tpm"]["nonce"], hex::encode(&nonce));
+
+        let full = build_tpms_attest(&nonce, &[3, 0xFF, 0xFF, 0xFF], &sha256(&pcrs.concat()));
+        verify_tpm_pcrs(&full, &pcrs).unwrap();
+        let claims = tpm_claims(base_claims.clone(), &pcrs, &full);
+        assert_eq!(pcr_keys(&claims).len(), 24, "full selection");
+        assert_eq!(claims.platform_data["tpm"]["pcr00"], hex::encode(&pcrs[0]));
+
+        let empty = build_tpms_attest(&nonce, &[3, 0, 0, 0], &sha256(&[]));
+        let claims = tpm_claims(base_claims.clone(), &pcrs, &empty);
+        assert!(pcr_keys(&claims).is_empty(), "empty selection");
+        assert_eq!(claims.platform_data["tpm"]["nonce"], hex::encode(&nonce));
+
+        let claims = tpm_claims(base_claims, &pcrs, &[]);
+        assert!(pcr_keys(&claims).is_empty(), "unparsable quote");
     }
 
     // --- check_init_data tests ---
