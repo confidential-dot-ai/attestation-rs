@@ -85,6 +85,9 @@ const TPM_ALG_NULL: u16 = 0x0010;
 /// TPMS_ATTEST magic value: 0xFF544347 ("TCG\xFF")
 const TPM_ATTEST_MAGIC: u32 = 0xFF544347;
 
+const TPM_CLOCK_INFO_SIZE: usize = 17;
+const TPM_FIRMWARE_VERSION_SIZE: usize = 8;
+
 /// Default RSA public exponent (65537 = 0x010001).
 /// A zero exponent in TPM2B_PUBLIC means this default value.
 const RSA_DEFAULT_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01];
@@ -103,6 +106,103 @@ fn read_be_u32(data: &[u8], offset: usize, field: &str) -> Result<u32> {
         .and_then(|s| s.try_into().ok())
         .map(u32::from_be_bytes)
         .ok_or_else(|| AttestationError::QuoteParseFailed(format!("truncated at {field}")))
+}
+
+struct ByteReader<'a> {
+    remaining: &'a [u8],
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { remaining: bytes }
+    }
+
+    fn take(&mut self, len: usize, field: &str) -> Result<&'a [u8]> {
+        let (head, tail) = self
+            .remaining
+            .split_at_checked(len)
+            .ok_or_else(|| AttestationError::QuoteParseFailed(format!("truncated at {field}")))?;
+        self.remaining = tail;
+        Ok(head)
+    }
+
+    fn take_array<const N: usize>(&mut self, field: &str) -> Result<[u8; N]> {
+        self.take(N, field)?
+            .try_into()
+            .map_err(|_| AttestationError::QuoteParseFailed(format!("truncated at {field}")))
+    }
+
+    fn u8(&mut self, field: &str) -> Result<u8> {
+        Ok(self.take_array::<1>(field)?[0])
+    }
+
+    fn be_u16(&mut self, field: &str) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take_array(field)?))
+    }
+
+    fn be_u32(&mut self, field: &str) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take_array(field)?))
+    }
+
+    fn tpm2b(&mut self, field: &str) -> Result<&'a [u8]> {
+        let size = self.be_u16(field)? as usize;
+        self.take(size, field)
+    }
+
+    fn finish(self, context: &str) -> Result<()> {
+        if !self.remaining.is_empty() {
+            return Err(AttestationError::QuoteParseFailed(format!(
+                "unexpected trailing bytes after {context}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct AttestHeader<'a> {
+    attest_type: u16,
+    extra_data: &'a [u8],
+}
+
+fn read_tpm_attest_magic(reader: &mut ByteReader<'_>) -> Result<()> {
+    let magic = reader.be_u32("TPM magic")?;
+    if magic != TPM_ATTEST_MAGIC {
+        return Err(AttestationError::QuoteParseFailed(format!(
+            "invalid TPM Attest magic: 0x{magic:08X}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_tpm_attest_magic(message: &[u8]) -> Result<()> {
+    read_tpm_attest_magic(&mut ByteReader::new(message))
+}
+
+fn parse_attest_header(message: &[u8]) -> Result<(AttestHeader<'_>, ByteReader<'_>)> {
+    let mut reader = ByteReader::new(message);
+    read_tpm_attest_magic(&mut reader)?;
+    let attest_type = reader.be_u16("attest type")?;
+    let _qualified_signer = reader.tpm2b("qualifiedSigner")?;
+    let extra_data = reader.tpm2b("extraData")?;
+    Ok((
+        AttestHeader {
+            attest_type,
+            extra_data,
+        },
+        reader,
+    ))
+}
+
+fn decode_pcr_bitmap(bitmap: &[u8]) -> Vec<usize> {
+    let mut selected = Vec::new();
+    for (byte_idx, &byte) in bitmap.iter().enumerate() {
+        for bit_idx in 0..8u8 {
+            if byte & (1 << bit_idx) != 0 {
+                selected.push(byte_idx * 8 + bit_idx as usize);
+            }
+        }
+    }
+    selected
 }
 
 // --- HCL report parsing ---
@@ -277,6 +377,8 @@ pub struct TpmQuote {
 /// report's variable data, either as JWK JSON (real Azure format) or
 /// as a TPM2B_PUBLIC structure (synthetic test data).
 pub fn verify_tpm_signature(signature: &[u8], message: &[u8], var_data: &[u8]) -> Result<()> {
+    check_tpm_attest_magic(message)?;
+
     // Extract the RSA public key: try JWK JSON first, fall back to TPM2B_PUBLIC
     let (modulus, exponent) = match extract_ak_pub_from_jwk_json(var_data) {
         Ok(result) => result,
@@ -436,35 +538,8 @@ pub fn extract_ak_pub_from_var_data(var_data: &[u8]) -> Result<(Vec<u8>, Vec<u8>
 ///
 /// On Azure vTPM platforms the user's custom report_data is embedded here.
 pub fn extract_tpm_nonce(message: &[u8]) -> Result<Vec<u8>> {
-    if message.len() < 10 {
-        return Err(AttestationError::QuoteParseFailed(
-            "TPM Attest message too short".to_string(),
-        ));
-    }
-
-    let magic = read_be_u32(message, 0, "TPM magic")?;
-    if magic != TPM_ATTEST_MAGIC {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "invalid TPM Attest magic: 0x{magic:08X}"
-        )));
-    }
-
-    // Skip magic(4) + type(2), then skip qualifiedSigner (TPM2B_NAME)
-    let mut offset = 6;
-    let signer_size = read_be_u16(message, offset, "qualifiedSigner size")? as usize;
-    offset += 2 + signer_size;
-
-    // extraData (TPM2B): 2-byte size + nonce bytes
-    let nonce_size = read_be_u16(message, offset, "extraData size")? as usize;
-    offset += 2;
-
-    if message.len() < offset + nonce_size {
-        return Err(AttestationError::QuoteParseFailed(
-            "TPM Attest truncated at nonce data".to_string(),
-        ));
-    }
-
-    Ok(message[offset..offset + nonce_size].to_vec())
+    let (header, _) = parse_attest_header(message)?;
+    Ok(header.extra_data.to_vec())
 }
 
 /// Whether the TPM nonce equals the expected report_data.
@@ -510,7 +585,6 @@ pub fn verify_tpm_pcrs(message: &[u8], pcrs: &[Vec<u8>]) -> Result<()> {
     let QuoteInfo {
         selected_pcrs,
         digest: expected_digest,
-        ..
     } = parse_quote_info(message)?;
 
     // Concatenate all selected PCR values and hash them
@@ -540,111 +614,49 @@ pub fn verify_tpm_pcrs(message: &[u8], pcrs: &[Vec<u8>]) -> Result<()> {
 /// Parse TPMS_QUOTE_INFO from a TPMS_ATTEST message to extract the PCR
 /// selection bitmap and the expected PCR digest.
 fn parse_quote_info(message: &[u8]) -> Result<QuoteInfo> {
-    if message.len() < 10 {
-        return Err(AttestationError::QuoteParseFailed(
-            "TPMS_ATTEST too short".to_string(),
-        ));
+    let (header, mut reader) = parse_attest_header(message)?;
+    if header.attest_type != TPM_ST_ATTEST_QUOTE {
+        return Err(AttestationError::QuoteParseFailed(format!(
+            "TPM Attest type 0x{:04X} is not TPM2_Quote",
+            header.attest_type
+        )));
     }
 
-    // Skip magic(4); read type(2)
-    let attest_type = read_be_u16(message, 4, "attest type")?;
-    let mut offset = 6;
+    reader.take(
+        TPM_CLOCK_INFO_SIZE + TPM_FIRMWARE_VERSION_SIZE,
+        "attest header",
+    )?;
 
-    // qualifiedSigner (TPM2B_NAME): size(2) + data
-    let signer_size = read_be_u16(message, offset, "qualifiedSigner size")? as usize;
-    offset += 2 + signer_size;
-
-    // extraData (TPM2B_DATA): size(2) + data
-    let extra_size = read_be_u16(message, offset, "extraData size")? as usize;
-    offset += 2 + extra_size;
-
-    // clockInfo (TPMS_CLOCK_INFO): clock(8) + resetCount(4) + restartCount(4) + safe(1) = 17
-    offset += 17;
-
-    // firmwareVersion: 8 bytes
-    offset += 8;
-
-    // Now we're at the TPMS_QUOTE_INFO (attested data)
-    // TPML_PCR_SELECTION: count(4) + selections
-    let pcr_selection_count = read_be_u32(message, offset, "PCR selection count")? as usize;
-    offset += 4;
-
-    let mut selected_pcrs = Vec::new();
-    let mut hash_algs = Vec::new();
-
-    for _ in 0..pcr_selection_count {
-        // TPMS_PCR_SELECTION: hash(2) + sizeofSelect(1) + pcrSelect(sizeofSelect)
-        hash_algs.push(read_be_u16(message, offset, "PCR hash alg")?);
-        offset += 2;
-
-        if offset >= message.len() {
-            return Err(AttestationError::QuoteParseFailed(
-                "truncated at PCR selection size".to_string(),
-            ));
-        }
-        let select_size = message[offset] as usize;
-        offset += 1;
-
-        if offset + select_size > message.len() {
-            return Err(AttestationError::QuoteParseFailed(
-                "truncated at PCR selection bitmap".to_string(),
-            ));
-        }
-
-        // Parse the bitmap to find selected PCR indices
-        for byte_idx in 0..select_size {
-            let byte = message[offset + byte_idx];
-            for bit_idx in 0..8u8 {
-                if byte & (1 << bit_idx) != 0 {
-                    selected_pcrs.push(byte_idx * 8 + bit_idx as usize);
-                }
-            }
-        }
-        offset += select_size;
+    let pcr_selection_count = reader.be_u32("PCR selection count")?;
+    if pcr_selection_count != 1 {
+        return Err(AttestationError::QuoteParseFailed(format!(
+            "expected 1 PCR selection in TPM quote, got {pcr_selection_count}"
+        )));
     }
 
-    // TPM2B_DIGEST (pcrDigest): size(2) + data
-    let digest_size = read_be_u16(message, offset, "PCR digest size")? as usize;
-    offset += 2;
-
-    if offset + digest_size > message.len() {
-        return Err(AttestationError::QuoteParseFailed(
-            "truncated at PCR digest data".to_string(),
-        ));
+    let hash_alg = reader.be_u16("PCR hash alg")?;
+    if hash_alg != TPM_ALG_SHA256 {
+        return Err(AttestationError::QuoteParseFailed(format!(
+            "TPM quote PCR bank 0x{hash_alg:04X} is not SHA-256"
+        )));
     }
 
-    let digest = message[offset..offset + digest_size].to_vec();
+    let select_size = reader.u8("PCR selection size")? as usize;
+    let bitmap = reader.take(select_size, "PCR selection bitmap")?;
+    let selected_pcrs = decode_pcr_bitmap(bitmap);
+    let digest = reader.tpm2b("PCR digest")?.to_vec();
+    reader.finish("TPM PCR digest")?;
 
-    let quote = QuoteInfo {
-        attest_type,
-        hash_algs,
+    Ok(QuoteInfo {
         selected_pcrs,
         digest,
-    };
-    if !quote.is_sha256_quote() {
-        return Err(AttestationError::QuoteParseFailed(
-            "TPMS_ATTEST is not a TPM2_Quote over one SHA-256 PCR selection".to_string(),
-        ));
-    }
-    Ok(quote)
+    })
 }
 
-/// The parts of a TPMS_ATTEST quote message the verifier reads.
+/// The parts of a SHA-256 `TPM2_Quote` message the verifier reads.
 struct QuoteInfo {
-    attest_type: u16,
-    /// The hash algorithm of each PCR selection, in order.
-    hash_algs: Vec<u16>,
-    /// PCR indices across all selections.
     selected_pcrs: Vec<usize>,
     digest: Vec<u8>,
-}
-
-impl QuoteInfo {
-    /// The quote is a `TPM2_Quote` over exactly one selection, in the SHA-256
-    /// bank: the only shape the PCR checks (digest, `PCR[8]`, pins) accept.
-    fn is_sha256_quote(&self) -> bool {
-        self.attest_type == TPM_ST_ATTEST_QUOTE && self.hash_algs == [TPM_ALG_SHA256]
-    }
 }
 
 const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
@@ -751,13 +763,7 @@ pub fn check_pcrs(
         return Ok(None);
     }
     check_pcr_pin_indexes(expected)?;
-    let quote = parse_quote_info(tpm_msg)?;
-    if !quote.is_sha256_quote() {
-        return Err(AttestationError::QuoteParseFailed(
-            "PCR pins need a TPM2_Quote over one SHA-256 PCR selection".to_string(),
-        ));
-    }
-    let selected_pcrs = quote.selected_pcrs;
+    let selected_pcrs = parse_quote_info(tpm_msg)?.selected_pcrs;
     let mut all_match = true;
     for (&index, want) in expected {
         let index = usize::from(index);
@@ -1757,6 +1763,144 @@ mod tests {
         for msg in [certify, sha1_bank] {
             assert!(matches!(
                 check_pcrs(&msg, &pcrs, &pin),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+        }
+    }
+
+    fn test_ak_signing_key() -> (rsa::pkcs1v15::SigningKey<sha2::Sha256>, Vec<u8>) {
+        let modulus = hex::decode(
+            "dc8ea72729c86171aa855be7005e4ea3970804d05e79f29a10301b3208d5e7dc\
+             54f4862caee037783640ffff543881bb9d9d02a243d6c627e232fee76503db3b\
+             7b872bbc1e198c22bba0e0fd80206f27f645adb7ede230925450190b8de54306\
+             0aeec8fdff9f2fe67b5fe0ee14e57e7136141497c1c38fe3d1f4e7ee0a474f67\
+             7d4ef3759253f38439a790c9348ba93e508794d927eae74f503c34ac44335e7a\
+             4c2f9bbf6042b05ea01aebb4e4e32ecb8649c3ba8253e5d5c45effd772446248\
+             891da6a96db3195c837f346b757d4e6149c4a69ce500f73f71c8c14f9b6ec854\
+             bc74e724a39db173dd233d8c1caca65c7fb69494759b7a500868c46c45f03395",
+        )
+        .unwrap();
+        let d = hex::decode(
+            "110762987f7d5d28ad85c666bb7c8c8dcce76d97b8f3a96b83bc731d15d98e21\
+             50dde04e2ae25ce6072a55999d230fc1309622d1ec72f4b1b7a1405515538ae5\
+             b8cfe2ec8f56619f7ce51af9f79e8976886930d476a574229827e70721598627\
+             3d48da73e1fca472232c6fed71e7962f9f814565c22c1b3bf7c5f4f24810e16c\
+             736ae891577e92f30e31dfee27f456d7358a4c063933d5e0095ebff03ff8f6ea\
+             a951420ce34ac37378f60516b5c4e5ff6ad08d3e556433300fd2f177cad1a9a9\
+             722ece4fa174c9fbb9b280fadf3de49e7e60870d29d55f4f8c02f7ea666822a7\
+             b01269ef198d803ec478e454ff34b6d1c76ab1f82b033c0ef2ce56c0de7e7d81",
+        )
+        .unwrap();
+        let p = hex::decode(
+            "ee91a6e72f8c2969ad2bd57d6bd8e8f7402d50a4ed1b32f5c64ebf656d8c0b1a\
+             cb37da4fe763a94bdb09f25b563c63aac9e9afa1c05192506f240ce5ce120473\
+             5056b72126aeedbe23bd3cf594c58cae7b0bd9c3d0e7aec3e8bce647f92b7a48\
+             b3a296f395939f7999780cf0ad5a9ddd95fc1d555edf05d22ac401a50c931109",
+        )
+        .unwrap();
+        let q = hex::decode(
+            "ecac1924233d7231280f5af732d12af34346270943d05bb7ae02d7e1dc0e6394\
+             eb03ba3e6e29c42d7644ad6c6f8191a36d3fe6032c540e181a30286f18e43a0e\
+             e7d0d3af24ff23b33c070ad18a78044256f7aa5bf7d7408b26f8a24beafd0739\
+             d5b7b37abe7a17d531acc4a5c777c631b2412cd4cb48236ebed167f41662cd2d",
+        )
+        .unwrap();
+        let key = rsa::RsaPrivateKey::from_components(
+            rsa::BigUint::from_bytes_be(&modulus),
+            rsa::BigUint::from_bytes_be(&RSA_DEFAULT_EXPONENT),
+            rsa::BigUint::from_bytes_be(&d),
+            vec![
+                rsa::BigUint::from_bytes_be(&p),
+                rsa::BigUint::from_bytes_be(&q),
+            ],
+        )
+        .unwrap();
+        (rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key), modulus)
+    }
+
+    const ALL_24_PCRS_SELECTION: &[u8] = &[3, 0xFF, 0xFF, 0xFF];
+
+    #[test]
+    fn test_bad_magic_rejected_by_quote_parsers() {
+        let pcrs = vec![vec![0x11u8; 32]; 24];
+        let digest = sha256(&pcrs.concat());
+        let valid = build_tpms_attest(&digest, ALL_24_PCRS_SELECTION, &digest);
+        let pin = BTreeMap::from([(0u8, [0x11u8; 32])]);
+
+        for bad_magic in [0x0000_0000u32, 0xFF54_4346u32] {
+            let mut forged = valid.clone();
+            forged[0..4].copy_from_slice(&bad_magic.to_be_bytes());
+            assert!(matches!(
+                extract_tpm_nonce(&forged),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+            assert!(matches!(
+                parse_quote_info(&forged),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+            assert!(matches!(
+                verify_tpm_pcrs(&forged, &pcrs),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+            assert!(matches!(
+                check_pcrs(&forged, &pcrs, &pin),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+            assert!(matches!(
+                check_init_data(&forged, &pcrs, Some(&[0x55u8; 32])),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+        }
+
+        let mut with_trailing = valid.clone();
+        with_trailing.push(0x00);
+        assert!(matches!(
+            parse_quote_info(&with_trailing),
+            Err(AttestationError::QuoteParseFailed(_))
+        ));
+
+        let count_offset = 4 + 2 + 2 + 2 + 32 + TPM_CLOCK_INFO_SIZE + TPM_FIRMWARE_VERSION_SIZE;
+        for bad_count in [0u32, 2u32] {
+            let mut bad_sel = valid.clone();
+            bad_sel[count_offset..count_offset + 4].copy_from_slice(&bad_count.to_be_bytes());
+            assert!(matches!(
+                parse_quote_info(&bad_sel),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_forged_magic_rsa_signed_quote_rejected() {
+        use rsa::signature::{SignatureEncoding, Signer};
+
+        let (signing_key, modulus) = test_ak_signing_key();
+        let jwk_var_data = serde_json::json!({
+            "keys": [{
+                "kid": "HCLAkPub",
+                "kty": "RSA",
+                "n": BASE64URL.encode(&modulus),
+                "e": BASE64URL.encode(RSA_DEFAULT_EXPONENT),
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let tpm2b_var_data = build_tpm2b_public_rsa(&modulus);
+
+        let pcrs = vec![vec![0x44u8; 32]; 24];
+        let digest = sha256(&pcrs.concat());
+        let valid_msg = build_tpms_attest(&digest, ALL_24_PCRS_SELECTION, &digest);
+        let valid_sig = signing_key.sign(&valid_msg).to_vec();
+        verify_tpm_pcrs(&valid_msg, &pcrs).unwrap();
+
+        let mut forged_msg = valid_msg.clone();
+        forged_msg[0..4].copy_from_slice(&0u32.to_be_bytes());
+        let forged_sig = signing_key.sign(&forged_msg).to_vec();
+
+        for var_data in [&jwk_var_data, &tpm2b_var_data] {
+            verify_tpm_signature(&valid_sig, &valid_msg, var_data).unwrap();
+            assert!(matches!(
+                verify_tpm_signature(&forged_sig, &forged_msg, var_data),
                 Err(AttestationError::QuoteParseFailed(_))
             ));
         }
