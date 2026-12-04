@@ -7,11 +7,12 @@ use crate::collateral::{Collateral, CollateralUsed, NrasJwks, Store};
 use crate::error::{AttestationError, Result};
 use crate::platforms::nvidia_gpu::provider::{Jwks, NrasEvidenceEntry, NrasRequest};
 use crate::platforms::nvidia_gpu::rules::{
-    arch_nonce, attests_group, check_device_report_nonce, check_submodule_nonce,
-    device_claims_from_submodule, device_policy_holds, gpu_result, group_by_arch, user_nonce,
+    arch_nonce, attested_device_claims, attests_group, check_submodule_nonce, device_policy_holds,
+    gpu_result, group_by_arch, user_nonce,
 };
 use crate::types::{
-    NvidiaGpuArch, NvidiaGpuClaims, NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult,
+    NvidiaDeviceKind, NvidiaGpuArch, NvidiaGpuClaims, NvidiaGpuEvidenceBundle, NvidiaGpuParams,
+    NvidiaGpuResult,
 };
 
 /// The GPU collateral set: NRAS's attestation for
@@ -223,6 +224,7 @@ pub(crate) fn verify_bundle(
         })?;
         let group = verify_arch_group(
             response,
+            arch.kind(),
             &arch_nonce(arch, user_nonce, bundle),
             params,
             &collateral.jwks.jwks,
@@ -255,9 +257,11 @@ struct ArchGroupResult {
 }
 
 /// JWS-verify NRAS's overall and per-submodule tokens for one architecture
-/// group, and check the eat_nonce binding against the derived SPDM nonce.
+/// group of `kind` devices, and check the eat_nonce binding against the
+/// derived SPDM nonce.
 fn verify_arch_group(
     response: &serde_json::Value,
+    kind: NvidiaDeviceKind,
     nonce_bytes: &[u8; 32],
     params: &NvidiaGpuParams,
     jwks: &Jwks,
@@ -302,8 +306,7 @@ fn verify_arch_group(
         // a submodule spliced from another session carries a different nonce and
         // is rejected here.
         check_submodule_nonce(&name, &sub_claims, nonce_bytes)?;
-        let dc = device_claims_from_submodule(&sub_claims);
-        check_device_report_nonce(&name, &dc)?;
+        let dc = attested_device_claims(&name, &sub_claims, kind)?;
         device_policy_met &= device_policy_holds(&name, &dc, &params.device_policy);
         device_claims.push(dc);
     }
