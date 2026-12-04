@@ -262,6 +262,16 @@ fn binding_reads_the_right_field() {
     );
 }
 
+// A guest that extended a raw reference instead of its digest must not bind,
+// even when the register holds exactly that chain.
+#[test]
+fn verify_binding_refuses_non_canonical_digests() {
+    let raw = ["nginx:latest".to_string()];
+    let claims = tdx_claims(&from_digests_seeded(&seed(ANCHOR), &raw));
+    let got = verify_binding_of(PlatformType::Tdx, &claims, ANCHOR, &raw);
+    assert!(matches!(got, Err(Error::Invalid(_))), "{got:?}");
+}
+
 #[test]
 fn verify_binding_resolves_the_family() {
     let digests = [d("ab")];

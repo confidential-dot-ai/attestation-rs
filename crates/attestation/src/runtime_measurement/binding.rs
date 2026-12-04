@@ -138,12 +138,27 @@ pub(super) fn verify_binding_of<S: AsRef<str>>(
     workload_digests: &[S],
 ) -> Result<()> {
     check_count(workload_digests.len())?;
+    check_canonical(workload_digests)?;
     let got = binding_of(platform, claims)?;
     let want = expected_binding(platform, anchor, workload_digests)?;
     if got != want {
         return Err(mismatch(platform, &got, &want));
     }
     Ok(())
+}
+
+fn check_canonical<S: AsRef<str>>(digests: &[S]) -> Result<()> {
+    match digests
+        .iter()
+        .enumerate()
+        .find(|(_, d)| !is_canonical(d.as_ref()))
+    {
+        Some((i, d)) => Err(Error::Invalid(format!(
+            "claimed extension {i} ({:?}) is not a canonical sha256 digest",
+            d.as_ref()
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn check_count(len: usize) -> Result<()> {
@@ -220,16 +235,7 @@ pub(super) fn match_prefix_of<S: AsRef<str>>(
     expected: impl FnOnce(PlatformType) -> Result<Vec<u8>>,
 ) -> Result<usize> {
     check_count(claimed.len())?;
-    if let Some((i, d)) = claimed
-        .iter()
-        .enumerate()
-        .find(|(_, d)| !is_canonical(d.as_ref()))
-    {
-        return Err(Error::Invalid(format!(
-            "claimed extension {i} ({:?}) is not a canonical sha256 digest",
-            d.as_ref()
-        )));
-    }
+    check_canonical(claimed)?;
     let got = binding_of(platform, claims)?;
     let want = expected(platform)?;
     if got == want {
