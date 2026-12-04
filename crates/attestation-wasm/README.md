@@ -32,11 +32,17 @@ digest lists are JSON arrays, and register values come back as hex:
   image digest or a `name@sha256:<hex>` reference.
 - `rtmr3_expected(anchor_b64, digests_json)` and `host_data(anchor_b64)`
   return the value a guest launched with that anchor carries.
+- `rtmr3_seed(anchor_b64)`, `rtmr3_event(digest)`, `rtmr3_extend(reg_hex, event_hex)`
+  and `rtmr3_from_digests_seeded(seed_hex, digests_json)` are the RTMR[3]
+  primitives, byte for byte as in attestation-go's `runtimemeasure`.
+- `launch_file_digest(platform, anchor_b64)` returns the digest a pin's
+  `anchor_digest` holds: SHA-384 on TDX flavours, SHA-256 on SNP ones.
 - `parse_journal(journal)` returns `{digests, skipped}` from a measurer's
   journal file.
-- `verify_binding(verified_json, anchor_b64, digests_json)` and
-  `match_binding_prefix(verified_json, anchor_b64, claimed_json)` check the
-  JSON `evaluate` returned. They do not verify it again, so pass only that
+- `verify_binding(verified_json, anchor_b64, digests_json)`,
+  `match_binding_prefix(verified_json, anchor_b64, claimed_json)` and
+  `match_launch_file_digest_prefix(verified_json, digest_hex, claimed_json)`
+  check the JSON `evaluate` returned. They do not verify it again, so pass only that
   JSON. A mismatch throws with `kind` set to `binding_mismatch`, and a result
   that did not pass throws with `not_passed`.
 

@@ -194,6 +194,90 @@ pub fn host_data(anchor_b64: String) -> Result<String, JsValue> {
     Ok(to_hex(&runtime_measurement::host_data(&anchor)))
 }
 
+/// Lowercase hex, the inverse of [`to_hex`].
+fn from_hex(name: &str, value: &str) -> Result<Vec<u8>, Failure> {
+    if !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Failure::bad_request(format!("{name} is not lowercase hex")));
+    }
+    Ok((0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).expect("checked hex"))
+        .collect())
+}
+
+fn decode_register(name: &str, value: &str) -> Result<[u8; runtime_measurement::SIZE], Failure> {
+    from_hex(name, value)?.try_into().map_err(|_| {
+        Failure::bad_request(format!(
+            "{name} must be {} bytes",
+            runtime_measurement::SIZE
+        ))
+    })
+}
+
+/// `seed(anchor)`: RTMR[3] (hex) on a TDX guest launched with `anchor_b64`
+/// and nothing measured yet.
+#[wasm_bindgen]
+pub fn rtmr3_seed(anchor_b64: String) -> Result<String, JsValue> {
+    let anchor = decode_b64("anchor", &anchor_b64)?;
+    Ok(to_hex(&runtime_measurement::seed(&anchor)))
+}
+
+/// `event(digest)`: the event (hex) a measurer extends for one workload,
+/// SHA-384 of the canonical digest string as given.
+#[wasm_bindgen]
+pub fn rtmr3_event(canonical_digest: String) -> String {
+    to_hex(&runtime_measurement::event(&canonical_digest))
+}
+
+/// `extend(reg, event)`: the register (hex) after one extend. Both inputs
+/// are 48 bytes of hex.
+#[wasm_bindgen]
+pub fn rtmr3_extend(reg_hex: String, event_hex: String) -> Result<String, JsValue> {
+    let reg = decode_register("reg", &reg_hex)?;
+    let event = decode_register("event", &event_hex)?;
+    Ok(to_hex(&runtime_measurement::extend(&reg, &event)))
+}
+
+/// `from_digests_seeded(seed, digests)`: the register (hex) after measuring
+/// `digests_json` (a JSON array of canonical digests) in order from
+/// `seed_hex`.
+#[wasm_bindgen]
+pub fn rtmr3_from_digests_seeded(
+    seed_hex: String,
+    digests_json: String,
+) -> Result<String, JsValue> {
+    let seed = decode_register("seed", &seed_hex)?;
+    let digests: Vec<String> = parse_json("digests", &digests_json)?;
+    Ok(to_hex(&runtime_measurement::from_digests_seeded(
+        &seed, &digests,
+    )))
+}
+
+fn family(platform: &str) -> Result<runtime_measurement::Family, Failure> {
+    let platform: PlatformType = serde_json::from_value(platform.into())
+        .map_err(|e| Failure::bad_request(format!("platform: {e}")))?;
+    Ok(runtime_measurement::Family::of(platform)?)
+}
+
+/// The digest (hex) `platform`'s binding commits for the launch file
+/// `anchor_b64`: SHA-384 on TDX flavours, SHA-256 (HOSTDATA) on SNP ones.
+#[wasm_bindgen]
+pub fn launch_file_digest(platform: String, anchor_b64: String) -> Result<String, JsValue> {
+    Ok(launch_file_digest_impl(&platform, &anchor_b64)?)
+}
+
+fn launch_file_digest_impl(platform: &str, anchor_b64: &str) -> Result<String, Failure> {
+    let anchor = decode_b64("anchor", anchor_b64)?;
+    Ok(to_hex(&runtime_measurement::launch_file_digest(
+        family(platform)?,
+        &anchor,
+    )?))
+}
+
 /// Parse a runtime-measurement journal file: `{ digests, skipped }`, the
 /// canonical digests in extend order and the malformed lines skipped.
 #[wasm_bindgen]
@@ -260,6 +344,33 @@ fn match_binding_prefix_impl(
     let anchor = decode_b64("anchor", anchor_b64)?;
     let claimed: Vec<String> = parse_json("claimed", claimed_json)?;
     let k = runtime_measurement::match_binding_prefix(&verified, &anchor, &claimed)?;
+    Ok(k as u32)
+}
+
+/// [`match_binding_prefix`] for a guest pinned by its anchor's
+/// [`launch_file_digest`] (hex) rather than the anchor.
+#[wasm_bindgen]
+pub fn match_launch_file_digest_prefix(
+    verified_json: String,
+    digest_hex: String,
+    claimed_json: String,
+) -> Result<u32, JsValue> {
+    Ok(match_launch_file_digest_prefix_impl(
+        &verified_json,
+        &digest_hex,
+        &claimed_json,
+    )?)
+}
+
+fn match_launch_file_digest_prefix_impl(
+    verified_json: &str,
+    digest_hex: &str,
+    claimed_json: &str,
+) -> Result<u32, Failure> {
+    let verified: Verified = parse_json("verified", verified_json)?;
+    let digest = from_hex("digest", digest_hex)?;
+    let claimed: Vec<String> = parse_json("claimed", claimed_json)?;
+    let k = runtime_measurement::match_launch_file_digest_prefix(&verified, &digest, &claimed)?;
     Ok(k as u32)
 }
 
@@ -627,6 +738,66 @@ mod tests {
                 lines("digests.txt")[0]
             );
             assert_eq!(host_data(BASE64.encode("anchor bytes")).unwrap().len(), 64);
+        }
+
+        #[test]
+        fn the_primitives_fold_to_the_quoted_register() {
+            let seed = rtmr3_seed(anchor()).unwrap();
+            let digests = lines("digests.txt");
+            let folded = digests.iter().fold(seed.clone(), |reg, d| {
+                rtmr3_extend(reg, rtmr3_event(d.clone())).unwrap()
+            });
+            assert_eq!(folded, EXPECTED);
+            let digests_json = serde_json::to_string(&digests).unwrap();
+            assert_eq!(
+                rtmr3_from_digests_seeded(seed, digests_json).unwrap(),
+                EXPECTED
+            );
+            for (name, reg, event) in [
+                ("short register", "00".repeat(47), "00".repeat(48)),
+                ("uppercase event", "00".repeat(48), "AA".repeat(48)),
+                ("odd length", "0".repeat(95), "00".repeat(48)),
+            ] {
+                let err = decode_register("reg", &reg)
+                    .and_then(|_| decode_register("event", &event))
+                    .unwrap_err();
+                assert_eq!(err.kind, "bad_request", "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_launch_file_digest_pins_like_its_anchor() {
+            let digest = launch_file_digest_impl("tdx", &anchor()).unwrap();
+            assert_eq!(digest.len(), 96);
+            assert_eq!(
+                launch_file_digest_impl("gcp-snp", &anchor()).unwrap().len(),
+                64
+            );
+            for (name, platform, anchor) in [
+                ("dstack has no convention", "dstack", anchor()),
+                ("unknown platform", "sgx", anchor()),
+                ("empty anchor", "tdx", String::new()),
+            ] {
+                let err = launch_file_digest_impl(platform, &anchor).unwrap_err();
+                assert_eq!(err.kind, "bad_request", "{name}");
+            }
+
+            let verified = evaluate(None).await.to_string();
+            let journal = serde_json::to_string(&lines("journal.txt")).unwrap();
+            assert_eq!(
+                match_launch_file_digest_prefix_impl(&verified, &digest, &journal).unwrap(),
+                4
+            );
+            let snp_width = launch_file_digest_impl("snp", &anchor()).unwrap();
+            for (name, digest, kind) in [
+                ("wrong width", snp_width.as_str(), "bad_request"),
+                ("not hex", "zz", "bad_request"),
+                ("other anchor", &"ab".repeat(48), "binding_mismatch"),
+            ] {
+                let err =
+                    match_launch_file_digest_prefix_impl(&verified, digest, &journal).unwrap_err();
+                assert_eq!(err.kind, kind, "{name}: {err:?}");
+            }
         }
     }
 
