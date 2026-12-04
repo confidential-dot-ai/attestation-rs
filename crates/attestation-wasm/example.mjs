@@ -52,22 +52,22 @@ for (const url of needed) {
 }
 
 // policies: the attestation-api `/verify` `policies` shape, bytes in base64.
-const evaluate = async (reportData) => {
+const verify = async (reportData) => {
   const policies = { snp: { report_data: Buffer.from(reportData).toString('base64') } };
   return JSON.parse(
-    await wasm.evaluate(envelope, JSON.stringify(policies), JSON.stringify(collateral))
+    await wasm.verify(envelope, JSON.stringify(policies), JSON.stringify(collateral))
   );
 };
 
-const result = await evaluate(nonce);
+const result = await verify(nonce);
 console.log(JSON.stringify(result, null, 2));
-const mismatch = await evaluate('wrong-nonce');
-
 if (result.passed !== true || result.report_data_match !== true) {
   console.error('FAILED: evidence did not pass');
   process.exit(1);
 }
-if (mismatch.report_data_match !== false || mismatch.passed !== false) {
+
+const mismatch = await verify('wrong-nonce').catch((e) => e);
+if (mismatch.kind !== 'policy_rejected' || !mismatch.failures.includes('report_data_match')) {
   console.error('FAILED: wrong nonce was not rejected');
   process.exit(1);
 }

@@ -53,7 +53,7 @@ fn bench_roundtrip(c: &mut Criterion) {
                     .unwrap();
             let envelope = serde_json::json!({ "platform": "az-snp", "evidence": evidence });
             let result = verifier
-                .verify(black_box(envelope.to_string().as_bytes()), &policies)
+                .evaluate(black_box(envelope.to_string().as_bytes()), &policies)
                 .await
                 .unwrap();
             black_box(&result);

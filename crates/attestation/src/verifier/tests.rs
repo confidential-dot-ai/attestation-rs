@@ -30,6 +30,14 @@ fn verifier() -> Verifier {
     Verifier::new(crate::testing::context(crate::testing::intel()))
 }
 
+/// The verdict and failures of a [`AttestationError::PolicyRejected`].
+fn rejected(result: Result<Verified>) -> (Verified, Vec<String>) {
+    match result {
+        Err(AttestationError::PolicyRejected { verified, failures }) => (*verified, failures),
+        other => panic!("not a policy rejection: {other:?}"),
+    }
+}
+
 async fn verify_at_site(
     proof: &[u8],
     policies: &Policies,
@@ -37,7 +45,7 @@ async fn verify_at_site(
     prepared_at: i64,
 ) -> Result<Verified> {
     let selection = SiteSelection::new(objects, prepared_at)?;
-    verify_with_site_selection(proof, policies, &selection).await
+    evaluate_with_site_selection(proof, policies, &selection).await
 }
 
 #[tokio::test]
@@ -114,8 +122,10 @@ async fn one_selection_serves_every_verification_alike() {
     for _ in 0..2 {
         let good = verify_with_site_selection(&tdx_envelope(), &policy, &selection).await;
         assert!(good.unwrap().passed());
-        let refused = verify_with_site_selection(&tdx_envelope(), &mismatched, &selection).await;
+        let refused = evaluate_with_site_selection(&tdx_envelope(), &mismatched, &selection).await;
         assert!(!refused.unwrap().passed());
+        let refused = verify_with_site_selection(&tdx_envelope(), &mismatched, &selection).await;
+        assert_eq!(rejected(refused).1, ["report_data_match"]);
         assert!(verify_with_site_selection(&garbled, &policy, &selection)
             .await
             .is_err());
@@ -327,14 +337,19 @@ async fn the_result_lists_its_collateral_and_expired_collateral_does_not_pass() 
         .with_held(crate::testing::intel())
         .at(1_796_083_200)
         .unwrap();
-    let verified = Verifier::new(late)
-        .verify(&tdx_envelope(), &Policies::all())
+    let late = Verifier::new(late);
+    let verified = late
+        .evaluate(&tdx_envelope(), &Policies::all())
         .await
         .expect("expired collateral is a value");
     assert!(verified.platform.passed());
     let expired = verified.collateral.iter().filter(|c| !c.current);
     assert_eq!(expired.count(), 3);
     assert!(!verified.passed());
+
+    let (_, failures) = rejected(late.verify(&tdx_envelope(), &Policies::all()).await);
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    assert!(failures.iter().all(|f| f.starts_with("collateral ")));
 }
 
 #[tokio::test]
@@ -348,7 +363,7 @@ async fn pure_verify_gives_the_same_answer_every_time() {
     let (collateral, _) = Tdx::gather(&evidence, ctx.store(), now).await.unwrap();
     let answer = || {
         serde_json::to_value(
-            Tdx::verify(&evidence, &TdxParams::default(), &collateral, now).unwrap(),
+            Tdx::evaluate(&evidence, &TdxParams::default(), &collateral, now).unwrap(),
         )
         .unwrap()
     };
@@ -366,7 +381,7 @@ async fn evidence_for_a_platform_without_policy_is_refused() {
 }
 
 #[tokio::test]
-async fn verified_passes_only_when_every_rule_holds() {
+async fn verify_rejects_a_broken_rule_that_evaluate_answers() {
     let verifier = verifier();
     let mrtd = platforms::tdx::verify::parse_tdx_quote(V5_QUOTE)
         .unwrap()
@@ -386,17 +401,29 @@ async fn verified_passes_only_when_every_rule_holds() {
     assert_eq!(verified.platform.platform(), PlatformType::Tdx);
     assert!(verified.passed());
 
+    let wrong = tdx_policies(TdxParams {
+        mrtd: Some(vec![[0; 48]]),
+        ..Default::default()
+    });
     let verified = verifier
-        .verify(
-            &tdx_envelope(),
-            &tdx_policies(TdxParams {
-                mrtd: Some(vec![[0; 48]]),
-                ..Default::default()
-            }),
-        )
+        .evaluate(&tdx_envelope(), &wrong)
         .await
-        .expect("a pin mismatch is a value, not an error");
+        .expect("a pin mismatch is a value to evaluate");
     assert!(!verified.passed());
+    assert_eq!(verified.failures(), ["mrtd_match"]);
+
+    let (rejected_online, failures) = rejected(verifier.verify(&tdx_envelope(), &wrong).await);
+    assert_eq!(failures, ["mrtd_match"]);
+    assert_eq!(
+        serde_json::to_value(rejected_online).unwrap(),
+        serde_json::to_value(&verified).unwrap()
+    );
+
+    let envelope = tdx_envelope();
+    let offline = verifier.evaluate_offline(&envelope, &wrong, false);
+    assert_eq!(offline.await.unwrap().failures(), ["mrtd_match"]);
+    let offline = verifier.verify_offline(&envelope, &wrong, false);
+    assert_eq!(rejected(offline.await).1, ["mrtd_match"]);
 }
 
 #[tokio::test]
@@ -419,14 +446,14 @@ async fn all_accepts_any_platform_and_with_report_data_pins_the_nonce() {
         .unwrap();
     assert!(verified.passed());
 
+    let other = Policies::all().with_report_data(b"another nonce");
     let verified = verifier
-        .verify(
-            &tdx_envelope(),
-            &Policies::all().with_report_data(b"another nonce"),
-        )
+        .evaluate(&tdx_envelope(), &other)
         .await
-        .expect("a nonce mismatch is a value, not an error");
+        .expect("a nonce mismatch is a value to evaluate");
     assert!(!verified.passed());
+    let (_, failures) = rejected(verifier.verify(&tdx_envelope(), &other).await);
+    assert_eq!(failures, ["report_data_match"]);
 }
 
 #[cfg(feature = "nvidia-gpu")]
@@ -548,4 +575,125 @@ fn with_report_data_reaches_the_cloud_platforms() {
         policies.az_tdx.unwrap().tdx.report_data.as_deref(),
         Some(&b"nonce"[..])
     );
+}
+
+#[tokio::test]
+async fn each_broken_rule_is_named_by_its_result_field() {
+    let evidence = platforms::tdx::evidence::TdxEvidence {
+        quote: base64::engine::general_purpose::STANDARD.encode(V5_QUOTE),
+        cc_eventlog: None,
+    };
+    let ctx = crate::testing::context(crate::testing::intel());
+    let now = crate::testing::NOW;
+    let (collateral, used) = Tdx::gather(&evidence, ctx.store(), now).await.unwrap();
+    let good = Tdx::evaluate(&evidence, &TdxParams::default(), &collateral, now).unwrap();
+    assert!(good.failures().is_empty());
+
+    type BreakRule = fn(&mut TdxResult);
+    let cases: [(&str, BreakRule); 10] = [
+        ("report_data_match", |r| r.report_data_match = Some(false)),
+        ("init_data_match", |r| r.init_data_match = Some(false)),
+        ("mrtd_match", |r| r.mrtd_match = Some(false)),
+        ("rtmr_match[0]", |r| r.rtmr_match[0] = Some(false)),
+        ("rtmr_match[1]", |r| r.rtmr_match[1] = Some(false)),
+        ("rtmr_match[2]", |r| r.rtmr_match[2] = Some(false)),
+        ("rtmr_match[3]", |r| r.rtmr_match[3] = Some(false)),
+        ("crl_ok", |r| r.crl_ok = Some(false)),
+        ("tcb_status_accepted", |r| {
+            r.tcb_status_accepted = Some(false)
+        }),
+        ("debug", |r| (r.debug, r.allow_debug) = (true, false)),
+    ];
+    for (rule, break_rule) in cases {
+        let mut broken = good.clone();
+        break_rule(&mut broken);
+        assert_eq!(broken.failures(), [rule]);
+        assert!(!broken.passed(), "{rule}");
+        let verified = Verified::new(broken.into(), used.clone());
+        assert_eq!(verified.failures(), [rule]);
+    }
+
+    #[cfg(feature = "az-tdx")]
+    {
+        let az = AzTdxResult {
+            tdx: good.clone(),
+            pcrs_match: Some(false),
+        };
+        assert_eq!(az.failures(), ["pcrs_match"]);
+    }
+    #[cfg(feature = "gcp-tdx")]
+    {
+        let gcp = GcpTdxResult {
+            tdx: good.clone(),
+            endorsement_match: Some(false),
+        };
+        assert_eq!(gcp.failures(), ["endorsement_match"]);
+    }
+    #[cfg(feature = "nvidia-gpu")]
+    {
+        let gpu = NvidiaGpuResult {
+            claims: NvidiaGpuClaims::default(),
+            archs_allowed: Some(false),
+            device_count_match: false,
+            device_policy_met: false,
+        };
+        let all = [
+            "claims.overall_ok",
+            "archs_allowed",
+            "device_count_match",
+            "device_policy_met",
+        ];
+        assert_eq!(gpu.failures(), all);
+        let mut verified = Verified::new(good.clone().into(), used.clone());
+        verified.gpu = Some(gpu);
+        let prefixed: Vec<_> = all.iter().map(|f| format!("gpu.{f}")).collect();
+        assert_eq!(verified.failures(), prefixed);
+    }
+    let mut stale = used.clone();
+    stale[0].current = false;
+    let verified = Verified::new(good.into(), stale);
+    assert_eq!(
+        verified.failures(),
+        [format!("collateral {}", used[0].name)]
+    );
+}
+
+#[tokio::test]
+async fn a_platforms_gather_and_verify_rejects_what_it_evaluates() {
+    let evidence = platforms::tdx::evidence::TdxEvidence {
+        quote: base64::engine::general_purpose::STANDARD.encode(V5_QUOTE),
+        cc_eventlog: None,
+    };
+    let ctx = crate::testing::context(crate::testing::intel());
+    let (store, now) = (ctx.store(), crate::testing::NOW);
+    let wrong = TdxParams {
+        mrtd: Some(vec![[0; 48]]),
+        ..Default::default()
+    };
+    let (evaluated, _) = Tdx::gather_and_evaluate(&evidence, &wrong, store, now)
+        .await
+        .unwrap();
+    assert_eq!(evaluated.mrtd_match, Some(false));
+    let verified = Tdx::gather_and_verify(&evidence, &wrong, store, now).await;
+    let (_, failures) = rejected(verified.map(|(r, used)| Verified::new(r.into(), used)));
+    assert_eq!(failures, ["mrtd_match"]);
+    let good = TdxParams::default();
+    assert!(Tdx::gather_and_verify(&evidence, &good, store, now)
+        .await
+        .is_ok());
+
+    // 2026-12-01: past the nextUpdate of all but the Root CA CRL.
+    let late = Context::offline()
+        .with_held(crate::testing::intel())
+        .at(1_796_083_200)
+        .unwrap();
+    let (store, at) = (late.store(), late.now());
+    let (evaluated, used) = Tdx::gather_and_evaluate(&evidence, &good, store, at)
+        .await
+        .unwrap();
+    assert!(evaluated.passed());
+    assert_eq!(used.iter().filter(|c| !c.current).count(), 3);
+    let verified = Tdx::gather_and_verify(&evidence, &good, store, at).await;
+    let (_, failures) = rejected(verified.map(|(r, used)| Verified::new(r.into(), used)));
+    assert_eq!(failures.len(), 3, "{failures:?}");
 }

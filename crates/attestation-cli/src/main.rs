@@ -643,10 +643,12 @@ async fn cmd_verify(args: VerifyArgs) {
     eprintln!("Verifying evidence...");
 
     let t0 = Instant::now();
-    let verified = verifier
-        .verify(&evidence_json, &policies)
-        .await
-        .unwrap_or_else(|e| exit_for_error(&e));
+    // A rejected verdict is still printed in full before exiting 1.
+    let verified = match verifier.verify(&evidence_json, &policies).await {
+        Ok(verified) => verified,
+        Err(attestation::AttestationError::PolicyRejected { verified, .. }) => *verified,
+        Err(e) => exit_for_error(&e),
+    };
     let elapsed = t0.elapsed();
     let passed = verified.passed();
 

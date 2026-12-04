@@ -184,7 +184,7 @@ impl Site {
         let runtime = tokio::runtime::Handle::current();
         let verified = admission
             .run(move || {
-                runtime.block_on(attestation::verify_with_site_selection(
+                runtime.block_on(attestation::evaluate_with_site_selection(
                     &request.evidence,
                     &request.policies,
                     &self.selection,
@@ -194,8 +194,9 @@ impl Site {
         Ok(VerifyResponse::without_token(verified))
     }
 
-    /// Verify `evidence` against the loaded generation at its preparation time,
-    /// enforcing the same local GPU verification gate as `/verify`.
+    /// Evaluate `evidence` against the loaded generation at its preparation
+    /// time, enforcing the same local GPU verification gate as `/verify`. A
+    /// verdict that broke a rule is `Ok`: read `passed()`.
     pub async fn verify_evidence(
         &self,
         evidence: &[u8],
@@ -211,7 +212,7 @@ impl Site {
                 ));
             }
         }
-        attestation::verify_with_site_selection(evidence, policies, &self.selection).await
+        attestation::evaluate_with_site_selection(evidence, policies, &self.selection).await
     }
 }
 

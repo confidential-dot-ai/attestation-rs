@@ -15,17 +15,17 @@ mod tests;
 use envelope::parse_envelope;
 pub use envelope::MAX_EVIDENCE_SIZE;
 #[cfg(any(feature = "tdx", feature = "snp"))]
-pub use site::{verify_with_site_selection, SiteSelection};
+pub use site::{evaluate_with_site_selection, verify_with_site_selection, SiteSelection};
 
 #[cfg(doc)]
 use crate::{AttestationError, AttestationEvidence, Platform};
 use crate::{Context, Policies, Result, Verified};
 
 /// Reusable verifier: reads the envelope's platform, takes that platform's
-/// params from [`Policies`], and runs its [`Platform::verify`].
+/// params from [`Policies`], and runs its [`Platform::evaluate`].
 ///
 /// Construct once (e.g. at service startup), store, and call `.verify()`
-/// for each request.
+/// for each request: it answers `Ok` only for evidence that passed.
 ///
 /// ```rust,ignore
 /// let verifier = Verifier::new(Context::new());
@@ -47,7 +47,8 @@ impl Verifier {
         &self.ctx
     }
 
-    /// Verify attestation evidence from a self-describing JSON envelope.
+    /// Verify attestation evidence from a self-describing JSON envelope, and
+    /// accept it only if it passed every rule in `policies`.
     ///
     /// The evidence JSON must be an [`AttestationEvidence`] envelope. Its
     /// `platform` picks the verifier, and only platforms with params in
@@ -55,10 +56,24 @@ impl Verifier {
     ///
     /// # Errors
     ///
+    /// [`AttestationError::PolicyRejected`] for genuine evidence that broke a
+    /// rule, with the whole answer and the rules it broke; and every error of
+    /// [`Self::evaluate`].
+    pub async fn verify(&self, evidence_json: &[u8], policies: &Policies) -> Result<Verified> {
+        self.evaluate(evidence_json, policies).await?.accept()
+    }
+
+    /// Verify the evidence and evaluate every rule in `policies`, as
+    /// [`Self::verify`] does, but answer `Ok` for genuine evidence whatever
+    /// the rules said. For reports: `Ok` here is not an acceptance decision;
+    /// read [`Verified::passed`], or use [`Self::verify`].
+    ///
+    /// # Errors
+    ///
     /// Evidence too large or malformed, a platform not compiled in or not in
     /// `policies`, invalid params, evidence that is not genuine, or
     /// collateral that could not be fetched.
-    pub async fn verify(&self, evidence_json: &[u8], policies: &Policies) -> Result<Verified> {
+    pub async fn evaluate(&self, evidence_json: &[u8], policies: &Policies) -> Result<Verified> {
         let envelope = parse_envelope(evidence_json)?;
         let store = self
             .ctx
@@ -73,6 +88,17 @@ impl Verifier {
     /// [`Self::attach_all_collateral`]: as [`Self::verify`] when a refetch
     /// found nothing better).
     pub async fn verify_offline(
+        &self,
+        evidence_json: &[u8],
+        policies: &Policies,
+        keep_failing: bool,
+    ) -> Result<Verified> {
+        let verified = self.evaluate_offline(evidence_json, policies, keep_failing);
+        verified.await?.accept()
+    }
+
+    /// As [`Self::verify_offline`], answering as [`Self::evaluate`] does.
+    pub async fn evaluate_offline(
         &self,
         evidence_json: &[u8],
         policies: &Policies,

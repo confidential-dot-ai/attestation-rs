@@ -3,10 +3,12 @@
 //!
 //! Error rule: an `Err` means the library could not do its job (malformed
 //! evidence, invalid params, platform not compiled in or not allowed,
-//! collateral unavailable) or the evidence is not genuine (bad signature, cert
-//! chain, QE binding, event log, GPU nonce binding). A genuine answer the
-//! caller may not like — a measurement mismatch, debug enabled, a low TCB — is
-//! a value in the result, and `passed()` says whether every rule held.
+//! collateral unavailable), the evidence is not genuine (bad signature, cert
+//! chain, QE binding, event log, GPU nonce binding), or, from a `verify`
+//! function, genuine evidence broke a rule
+//! ([`AttestationError::PolicyRejected`]). The `evaluate` functions return
+//! that last answer as a value instead, with `passed()` false, for callers
+//! that report on evidence rather than accept it.
 
 use std::future::Future;
 
@@ -40,7 +42,7 @@ pub trait Platform {
     const KIND: PlatformType;
     type Evidence: DeserializeOwned + Sync;
     type Params: Default + Sync;
-    type Result: Serialize;
+    type Result: Serialize + Clone + Into<PlatformResult>;
     type CollateralSet: Send + Sync;
 
     /// Reject params that cannot be applied. Runs before any collateral is
@@ -59,18 +61,19 @@ pub trait Platform {
     /// Verify `evidence` and evaluate every rule in `params`, at `now` (Unix
     /// seconds). Pure: no network, no cache, no clock.
     ///
-    /// `Ok` means the evidence is genuine; whether it satisfied the params is
-    /// in the result (`passed()`).
-    fn verify(
+    /// `Ok` means the evidence is genuine, not that it is accepted: whether
+    /// it satisfied the params is in the result (`passed()`), and collateral
+    /// freshness is not judged here. [`Self::gather_and_verify`] decides.
+    fn evaluate(
         evidence: &Self::Evidence,
         params: &Self::Params,
         collateral: &Self::CollateralSet,
         now: i64,
     ) -> Result<Self::Result>;
 
-    /// [`Self::gather`] then [`Self::verify`]; overridden to check the
+    /// [`Self::gather`] then [`Self::evaluate`]; overridden to check the
     /// evidence's signature once.
-    fn gather_and_verify(
+    fn gather_and_evaluate(
         evidence: &Self::Evidence,
         params: &Self::Params,
         store: &Store,
@@ -78,7 +81,28 @@ pub trait Platform {
     ) -> impl Future<Output = Result<(Self::Result, Vec<CollateralUsed>)>> + Send {
         async move {
             let (collateral, used) = Self::gather(evidence, store, now).await?;
-            Ok((Self::verify(evidence, params, &collateral, now)?, used))
+            Ok((Self::evaluate(evidence, params, &collateral, now)?, used))
+        }
+    }
+
+    /// [`Self::gather_and_evaluate`], with a result that broke a rule or
+    /// used unacceptable collateral refused as
+    /// [`AttestationError::PolicyRejected`].
+    // Without a CPU platform feature, `PlatformResult` has no variant.
+    #[cfg_attr(
+        not(any(feature = "tdx", feature = "snp")),
+        allow(unreachable_code, unused_variables)
+    )]
+    fn gather_and_verify(
+        evidence: &Self::Evidence,
+        params: &Self::Params,
+        store: &Store,
+        now: i64,
+    ) -> impl Future<Output = Result<(Self::Result, Vec<CollateralUsed>)>> + Send {
+        async move {
+            let (result, used) = Self::gather_and_evaluate(evidence, params, store, now).await?;
+            let verified = Verified::new(result.clone().into(), used).accept()?;
+            Ok((result, verified.collateral))
         }
     }
 }
@@ -342,26 +366,54 @@ impl PlatformResult {
 
     /// True when the evidence satisfied every rule in the platform's params.
     pub fn passed(&self) -> bool {
+        self.failures().is_empty()
+    }
+
+    /// The rules in the platform's params the evidence broke, named by their
+    /// result field.
+    pub fn failures(&self) -> Vec<String> {
         match *self {
             #[cfg(feature = "tdx")]
-            PlatformResult::Tdx(ref r) => r.passed(),
+            PlatformResult::Tdx(ref r) => r.failures(),
             #[cfg(feature = "snp")]
-            PlatformResult::Snp(ref r) => r.passed(),
+            PlatformResult::Snp(ref r) => r.failures(),
             #[cfg(feature = "az-tdx")]
-            PlatformResult::AzTdx(ref r) => r.passed(),
+            PlatformResult::AzTdx(ref r) => r.failures(),
             #[cfg(feature = "az-snp")]
-            PlatformResult::AzSnp(ref r) => r.passed(),
+            PlatformResult::AzSnp(ref r) => r.failures(),
             #[cfg(feature = "gcp-tdx")]
-            PlatformResult::GcpTdx(ref r) => r.passed(),
+            PlatformResult::GcpTdx(ref r) => r.failures(),
             #[cfg(feature = "gcp-snp")]
-            PlatformResult::GcpSnp(ref r) => r.passed(),
+            PlatformResult::GcpSnp(ref r) => r.failures(),
             #[cfg(feature = "dstack")]
-            PlatformResult::Dstack(ref r) => r.passed(),
+            PlatformResult::Dstack(ref r) => r.failures(),
         }
     }
 }
 
-/// What [`Verifier::verify`](crate::Verifier::verify) returns: the platform
+macro_rules! platform_result_from {
+    ($($feature:literal, $variant:ident, $result:ty;)*) => {$(
+        #[cfg(feature = $feature)]
+        impl From<$result> for PlatformResult {
+            fn from(result: $result) -> Self {
+                PlatformResult::$variant(result)
+            }
+        }
+    )*};
+}
+
+platform_result_from! {
+    "tdx", Tdx, TdxResult;
+    "snp", Snp, SnpResult;
+    "az-tdx", AzTdx, AzTdxResult;
+    "az-snp", AzSnp, AzSnpResult;
+    "gcp-tdx", GcpTdx, GcpTdxResult;
+    "gcp-snp", GcpSnp, GcpSnpResult;
+    "dstack", Dstack, DstackResult;
+}
+
+/// What [`Verifier::evaluate`](crate::Verifier::evaluate) returns, and
+/// [`Verifier::verify`](crate::Verifier::verify) when it passed: the platform
 /// result and, when the evidence carried one, the GPU result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
@@ -377,22 +429,57 @@ pub struct Verified {
 }
 
 impl Verified {
+    /// A verdict without a GPU result.
+    pub(crate) fn new(platform: PlatformResult, collateral: Vec<CollateralUsed>) -> Self {
+        Self {
+            platform,
+            #[cfg(feature = "nvidia-gpu")]
+            gpu: None,
+            collateral,
+        }
+    }
+
     /// True when the platform result and the GPU result (if any) both
     /// passed, and every piece of collateral was current (or stale, inside
     /// the grace period) and not below its version floor.
     pub fn passed(&self) -> bool {
+        self.failures().is_empty()
+    }
+
+    /// Every rule behind a `passed()` of false: the platform's, then the
+    /// GPU's (prefixed `gpu.`), then `collateral <name>` for each piece that
+    /// is expired or below its version floor.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = self.platform.failures();
         #[cfg(feature = "nvidia-gpu")]
-        if self.gpu.as_ref().is_some_and(|gpu| !gpu.passed()) {
-            return false;
+        if let Some(gpu) = &self.gpu {
+            failures.extend(gpu.failures().into_iter().map(|f| format!("gpu.{f}")));
         }
-        self.platform.passed() && self.collateral.iter().all(CollateralUsed::acceptable)
+        let unacceptable = self.collateral.iter().filter(|c| !c.acceptable());
+        failures.extend(unacceptable.map(|c| format!("collateral {}", c.name)));
+        failures
+    }
+
+    /// The acceptance decision: `Ok(self)` when it passed, else
+    /// [`AttestationError::PolicyRejected`] carrying it and its failures.
+    pub fn accept(self) -> Result<Self> {
+        let failures = self.failures();
+        if failures.is_empty() {
+            return Ok(self);
+        }
+        Err(AttestationError::PolicyRejected {
+            verified: Box::new(self),
+            failures,
+        })
     }
 }
 
-/// True unless a requested check came back `Some(false)`.
-#[cfg(any(feature = "snp", feature = "tdx"))]
-pub(crate) fn all_held(checks: &[Option<bool>]) -> bool {
-    checks.iter().all(|c| *c != Some(false))
+/// The names of the checks that came back `Some(false)`; `None` is a check
+/// the params did not ask for.
+#[cfg(any(feature = "snp", feature = "tdx", feature = "nvidia-gpu"))]
+pub(crate) fn failed(checks: &[(&str, Option<bool>)]) -> Vec<String> {
+    let broken = checks.iter().filter(|(_, held)| *held == Some(false));
+    broken.map(|(name, _)| (*name).to_string()).collect()
 }
 
 #[cfg(all(test, feature = "az-tdx", feature = "az-snp"))]

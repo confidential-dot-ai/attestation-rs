@@ -3,15 +3,16 @@
 
 #![cfg(all(feature = "attest", target_os = "linux"))]
 
-/// Verify the captured evidence as `platform` and print the verdict.
+/// Evaluate the captured evidence as `platform` and print the verdict.
 async fn verify(platform: &str, evidence: &impl serde::Serialize) {
     let envelope = serde_json::json!({ "platform": platform, "evidence": evidence });
-    let verified = attestation::verify(
-        envelope.to_string().as_bytes(),
-        &attestation::Policies::all(),
-    )
-    .await
-    .expect("verify failed");
+    let verified = attestation::Verifier::default()
+        .evaluate(
+            envelope.to_string().as_bytes(),
+            &attestation::Policies::all(),
+        )
+        .await
+        .expect("verify failed");
     eprintln!("Verified: passed={}", verified.passed());
     eprintln!(
         "Launch digest: {}",

@@ -91,8 +91,21 @@ impl SiteSelection {
 ///   VMPL 0 and no debug; and its reported, committed and launch TCB each at
 ///   or above the site's floor for its family and the caller's `min_tcb`.
 ///
-/// Evidence the generation does not cover is an error.
+/// Evidence the generation does not cover is an error, and so is evidence
+/// that broke a rule ([`AttestationError::PolicyRejected`]).
 pub async fn verify_with_site_selection(
+    evidence_json: &[u8],
+    policies: &Policies,
+    selection: &SiteSelection,
+) -> Result<Verified> {
+    evaluate_with_site_selection(evidence_json, policies, selection)
+        .await?
+        .accept()
+}
+
+/// As [`verify_with_site_selection`], but genuine evidence that broke a rule
+/// is `Ok` with `passed()` false: not an acceptance decision.
+pub async fn evaluate_with_site_selection(
     evidence_json: &[u8],
     policies: &Policies,
     selection: &SiteSelection,

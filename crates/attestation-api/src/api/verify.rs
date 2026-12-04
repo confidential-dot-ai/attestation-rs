@@ -285,7 +285,7 @@ async fn verify(
     issue_token: bool,
     fetched: bool,
 ) -> Result<VerifyResponse, ApiError> {
-    let result = verifier.verify_offline(evidence, policies, fetched);
+    let result = verifier.evaluate_offline(evidence, policies, fetched);
     let result = result.await?;
     let passed = PassedVerification::new(&result);
 

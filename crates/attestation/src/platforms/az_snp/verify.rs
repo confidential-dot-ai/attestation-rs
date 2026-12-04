@@ -56,7 +56,14 @@ pub struct AzSnpResult {
 impl AzSnpResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        self.snp.passed() && self.pcrs_match != Some(false)
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = self.snp.failures();
+        failures.extend(crate::platform::failed(&[("pcrs_match", self.pcrs_match)]));
+        failures
     }
 }
 
@@ -106,7 +113,7 @@ impl Platform for AzSnp {
         Ok((AzSnpCollateralSet { crl }, vec![used]))
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &AzSnpEvidence,
         params: &AzSnpParams,
         collateral: &AzSnpCollateralSet,
@@ -129,7 +136,7 @@ impl Platform for AzSnp {
 /// Performs the TPM quote signature check, AK-to-TEE binding, VCEK certificate
 /// chain validation and SNP report signature, then evaluates the params
 /// (nonce, init data, launch digest, VMPL, debug, TCB). Revocation needs the
-/// AMD CRL, so it is left to [`AzSnp::verify`]; the matched generation and
+/// AMD CRL, so it is left to [`AzSnp::evaluate`]; the matched generation and
 /// VCEK returned here name that CRL. `now` is the evaluation time in Unix
 /// seconds.
 pub fn verify_report(
@@ -534,7 +541,7 @@ mod tests {
             verify_genoa(&params).matched_gen,
             ProcessorGeneration::Genoa
         );
-        let result = crate::testing::verify::<AzSnp>(
+        let result = crate::testing::evaluate::<AzSnp>(
             &load_az_snp_evidence(GENOA_V5_FIXTURE),
             &params,
             vec![crate::testing::amd_crl(ProcessorGeneration::Genoa)],
@@ -555,7 +562,7 @@ mod tests {
             .await
             .unwrap();
         let mut params = params_with_nonce(&nonce);
-        let r = AzSnp::verify(&evidence, &params, &collateral, crate::testing::NOW).unwrap();
+        let r = AzSnp::evaluate(&evidence, &params, &collateral, crate::testing::NOW).unwrap();
         assert!(r.passed());
 
         params.snp.report_data = Some([nonce, vec![0; 16]].concat());
@@ -563,7 +570,7 @@ mod tests {
         params.snp.measurement_registers = Some(vec![]);
         params.snp.validate().unwrap();
         assert!(params.validate().is_err());
-        let err = AzSnp::verify(&evidence, &params, &collateral, crate::testing::NOW)
+        let err = AzSnp::evaluate(&evidence, &params, &collateral, crate::testing::NOW)
             .err()
             .unwrap();
         assert!(matches!(err, AttestationError::InvalidParams(_)), "{err}");
@@ -575,7 +582,7 @@ mod tests {
             vec![],
             vec![crate::testing::amd_crl(ProcessorGeneration::Milan)],
         ] {
-            let err = crate::testing::verify::<AzSnp>(
+            let err = crate::testing::evaluate::<AzSnp>(
                 &load_az_snp_evidence(GENOA_V5_FIXTURE),
                 &AzSnpParams::default(),
                 held,

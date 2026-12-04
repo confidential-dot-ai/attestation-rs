@@ -570,10 +570,17 @@ impl NvidiaGpuResult {
     /// True when NRAS's overall result is true and every rule in the params
     /// held.
     pub fn passed(&self) -> bool {
-        self.claims.overall_ok
-            && self.archs_allowed != Some(false)
-            && self.device_count_match
-            && self.device_policy_met
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        crate::platform::failed(&[
+            ("claims.overall_ok", Some(self.claims.overall_ok)),
+            ("archs_allowed", self.archs_allowed),
+            ("device_count_match", Some(self.device_count_match)),
+            ("device_policy_met", Some(self.device_policy_met)),
+        ])
     }
 }
 

@@ -4,7 +4,7 @@
 #![cfg(feature = "tdx")]
 
 use attestation::platforms::tdx::verify::parse_tdx_quote;
-use attestation::{Context, PlatformResult, Policies, TdxParams, Verifier};
+use attestation::{Context, PlatformResult, Policies, TdxParams, TdxTcbStatus, Verifier};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
 const V4_QUOTE: &[u8] = include_bytes!("../test_data/tdx_quote_4.dat");
@@ -29,6 +29,8 @@ async fn quotes_verify_with_live_pcs_collateral() {
         policies.tdx = Some(TdxParams {
             report_data: Some(parsed.body.report_data.to_vec()),
             allow_debug,
+            // Intel regrades these platforms over time.
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         });
         let verified = verifier

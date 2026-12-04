@@ -10,8 +10,8 @@ use crate::platforms::snp::verify::{parse_report, snp_tcb};
 use crate::testing::{self, NOW};
 use crate::types::{ProcessorGeneration, SnpTcb};
 use crate::{
-    verify_with_site_selection, AttestationError, HeldResponse, PlatformResult, Policies, Result,
-    SiteSelection, SnpParams, SnpResult, SnpSiteFloors, Verified,
+    evaluate_with_site_selection, verify_with_site_selection, AttestationError, HeldResponse,
+    PlatformResult, Policies, Result, SiteSelection, SnpParams, SnpResult, SnpSiteFloors, Verified,
 };
 
 const COVERED: &[u8] = include_bytes!("../../../../test_data/snp/kmr-full-report.bin");
@@ -96,7 +96,7 @@ fn bound_to(report: &[u8]) -> SnpParams {
     }
 }
 
-async fn verify_at(
+async fn evaluate_at(
     envelope: &Value,
     policies: &Policies,
     objects: Vec<HeldResponse>,
@@ -104,12 +104,12 @@ async fn verify_at(
     prepared_at: i64,
 ) -> Result<Verified> {
     let selection = SiteSelection::snp(objects, prepared_at, site_floors)?;
-    verify_with_site_selection(envelope.to_string().as_bytes(), policies, &selection).await
+    evaluate_with_site_selection(envelope.to_string().as_bytes(), policies, &selection).await
 }
 
-async fn verify(envelope: &Value, policies: &Policies) -> Result<Verified> {
+async fn evaluate(envelope: &Value, policies: &Policies) -> Result<Verified> {
     let site_floors = floors("Genoa", COVERED_TCB);
-    verify_at(envelope, policies, generation(), site_floors, NOW).await
+    evaluate_at(envelope, policies, generation(), site_floors, NOW).await
 }
 
 fn snp(verified: &Verified) -> &SnpResult {
@@ -129,7 +129,9 @@ fn is_final(error: &AttestationError) -> bool {
 async fn a_covered_report_passes_on_the_held_vcek_with_or_without_a_certificate_of_its_own() {
     let policies = policies(bound_to(COVERED));
     for inline in [None, Some(&covered_vcek()[..]), Some(OTHER_TCB_VCEK)] {
-        let verified = verify(&envelope(COVERED, inline), &policies).await.unwrap();
+        let verified = evaluate(&envelope(COVERED, inline), &policies)
+            .await
+            .unwrap();
         assert!(
             verified.passed(),
             "inline certificate {:?}",
@@ -158,15 +160,26 @@ async fn a_covered_report_must_still_match_the_challenge_and_launch_digest() {
     wrong_challenge.report_data = Some(vec![0xaa; 64]);
     let mut wrong_launch = bound_to(COVERED);
     wrong_launch.launch_digest = Some(vec![[0xbb; 48]]);
-    for params in [wrong_challenge, wrong_launch] {
-        let verified = verify(&envelope(COVERED, None), &policies(params))
+    let selection = SiteSelection::snp(generation(), NOW, floors("Genoa", COVERED_TCB)).unwrap();
+    let evidence = envelope(COVERED, None).to_string();
+    for (params, rule) in [
+        (wrong_challenge, "report_data_match"),
+        (wrong_launch, "launch_digest_match"),
+    ] {
+        let verified = evaluate(&envelope(COVERED, None), &policies(params.clone()))
             .await
             .unwrap();
         assert!(!verified.passed());
+        let policies = policies(params);
+        let error = verify_with_site_selection(evidence.as_bytes(), &policies, &selection).await;
+        match error.unwrap_err() {
+            AttestationError::PolicyRejected { failures, .. } => assert_eq!(failures, [rule]),
+            other => panic!("not a policy rejection: {other}"),
+        }
     }
     let mut tampered = COVERED.to_vec();
     tampered[0x50] ^= 1;
-    let error = verify(&envelope(&tampered, None), &policies(SnpParams::default()))
+    let error = evaluate(&envelope(&tampered, None), &policies(SnpParams::default()))
         .await
         .unwrap_err();
     assert!(!error.is_retryable(), "{error}");
@@ -185,14 +198,14 @@ async fn a_report_at_a_tcb_the_generation_does_not_hold_fails_even_with_its_own_
         )
     };
     for inline in [None, Some(OTHER_TCB_VCEK)] {
-        let error = verify(&envelope(OTHER_TCB, inline), &policies)
+        let error = evaluate(&envelope(OTHER_TCB, inline), &policies)
             .await
             .unwrap_err();
         assert!(is_final(&error), "{error}");
     }
     let mut both = generation();
     both.push(held_vcek(OTHER_TCB, OTHER_TCB_VCEK.to_vec()));
-    let verified = verify_at(
+    let verified = evaluate_at(
         &envelope(OTHER_TCB, None),
         &policies,
         both,
@@ -221,7 +234,7 @@ async fn a_report_from_a_chip_the_generation_does_not_hold_fails_even_with_its_o
         testing::amd_crl(ProcessorGeneration::Genoa),
     ];
     for inline in [None, Some(&covered_vcek()[..])] {
-        let error = verify_at(
+        let error = evaluate_at(
             &envelope(COVERED, inline),
             &policies,
             other_only.clone(),
@@ -244,7 +257,7 @@ async fn every_tcb_component_must_reach_the_site_floor_and_the_request_cannot_lo
         });
         let envelope = envelope.clone();
         async move {
-            let verified = verify_at(
+            let verified = evaluate_at(
                 &envelope,
                 &policies,
                 generation(),
@@ -315,7 +328,7 @@ async fn a_request_fmc_floor_fails_a_genoa_report_which_has_no_fmc() {
         }),
         ..Default::default()
     });
-    let verified = verify(&envelope(COVERED, None), &policies).await.unwrap();
+    let verified = evaluate(&envelope(COVERED, None), &policies).await.unwrap();
     assert_eq!(snp(&verified).min_tcb_met, Some(false));
     assert!(!verified.passed());
 }
@@ -333,7 +346,7 @@ async fn site_mode_takes_production_guests_at_vmpl_0() {
         },
     ];
     for params in refused {
-        let error = verify(&envelope(COVERED, None), &policies(params))
+        let error = evaluate(&envelope(COVERED, None), &policies(params))
             .await
             .unwrap_err();
         assert!(
@@ -341,7 +354,7 @@ async fn site_mode_takes_production_guests_at_vmpl_0() {
             "{error}"
         );
     }
-    let verified = verify(
+    let verified = evaluate(
         &envelope(COVERED_AT_VMPL1, None),
         &policies(SnpParams::default()),
     )
@@ -362,7 +375,7 @@ async fn site_mode_takes_only_supported_reports_that_a_vcek_signed_for_a_named_c
         (&vlek_selected[..], "signed by a VCEK"),
         (&masked[..], "name their chip"),
     ] {
-        let error = verify(&envelope(report, None), &policies)
+        let error = evaluate(&envelope(report, None), &policies)
             .await
             .unwrap_err();
         assert!(
@@ -370,7 +383,7 @@ async fn site_mode_takes_only_supported_reports_that_a_vcek_signed_for_a_named_c
             "{error}"
         );
     }
-    let error = verify(&envelope(VERSION_2, None), &policies)
+    let error = evaluate(&envelope(VERSION_2, None), &policies)
         .await
         .unwrap_err();
     assert!(
@@ -385,14 +398,14 @@ async fn a_report_from_a_family_without_a_site_floor_fails() {
     let milan_only = floors("Milan", COVERED_TCB);
     let mut turin = COVERED.to_vec();
     (turin[0x188], turin[0x189]) = (0x1a, 0x00);
-    let error = verify(&envelope(&turin, None), &policies)
+    let error = evaluate(&envelope(&turin, None), &policies)
         .await
         .unwrap_err();
     assert!(
         is_final(&error) && error.to_string().contains("Turin"),
         "{error}"
     );
-    let error = verify_at(
+    let error = evaluate_at(
         &envelope(COVERED, None),
         &policies,
         generation(),
@@ -413,7 +426,7 @@ async fn the_generation_is_judged_at_its_preparation_time_without_grace() {
     let policies = policies(SnpParams::default());
     let at = |prepared_at| {
         let site_floors = floors("Genoa", COVERED_TCB);
-        verify_at(&envelope, &policies, generation(), site_floors, prepared_at)
+        evaluate_at(&envelope, &policies, generation(), site_floors, prepared_at)
     };
     assert!(at(VCEK_NOT_BEFORE).await.unwrap().passed());
     assert!(at(CRL_NEXT_UPDATE).await.unwrap().passed());
@@ -427,10 +440,10 @@ async fn the_crl_must_meet_its_version_floor_which_a_request_cannot_lower() {
     let envelope = envelope(COVERED, None);
     let mut raised = policies(SnpParams::default());
     raised.floors.amd_crl_genoa = VersionFloors::default().amd_crl_genoa + 1;
-    assert!(verify(&envelope, &raised).await.is_err());
+    assert!(evaluate(&envelope, &raised).await.is_err());
     let mut lowered = policies(SnpParams::default());
     lowered.floors.amd_crl_genoa -= 1;
-    let error = verify(&envelope, &lowered).await.unwrap_err();
+    let error = evaluate(&envelope, &lowered).await.unwrap_err();
     assert!(
         matches!(error, AttestationError::InvalidParams(_)),
         "{error}"
@@ -443,19 +456,19 @@ async fn site_mode_refuses_attached_collateral_and_other_platforms() {
     let mut attached = envelope(COVERED, None);
     let (url, body, _) = &generation()[0];
     attached["collateral"] = json!([{ "url": url, "body": BASE64.encode(body) }]);
-    let error = verify(&attached, &policies).await.unwrap_err();
+    let error = evaluate(&attached, &policies).await.unwrap_err();
     assert!(
         matches!(error, AttestationError::InvalidParams(_)),
         "{error}"
     );
     let mut azure = envelope(COVERED, None);
     azure["platform"] = "az-snp".into();
-    let error = verify(&azure, &policies).await.unwrap_err();
+    let error = evaluate(&azure, &policies).await.unwrap_err();
     assert!(
         matches!(error, AttestationError::PlatformNotAllowed(_)),
         "{error}"
     );
-    let error = verify(&envelope(COVERED, None), &Policies::default())
+    let error = evaluate(&envelope(COVERED, None), &Policies::default())
         .await
         .unwrap_err();
     assert!(
@@ -487,7 +500,7 @@ async fn a_required_gpu_does_not_pass_on_cpu_evidence_alone() {
         required: true,
         ..Default::default()
     });
-    let error = verify(&envelope(COVERED, None), &policies)
+    let error = evaluate(&envelope(COVERED, None), &policies)
         .await
         .unwrap_err();
     assert!(

@@ -745,7 +745,7 @@ async fn the_answer_is_the_librarys() {
         ..Default::default()
     };
     let lib = held_verifier(GCP_ENDORSEMENT)
-        .verify(envelope.to_string().as_bytes(), &policies)
+        .evaluate(envelope.to_string().as_bytes(), &policies)
         .await
         .unwrap();
     assert_eq!(json["result"], serde_json::to_value(&lib).unwrap());
