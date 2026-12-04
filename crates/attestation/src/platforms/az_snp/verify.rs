@@ -36,6 +36,11 @@ impl AzSnpParams {
                 "measurement registers are bare-metal SNP only".into(),
             ));
         }
+        if self.snp.host_data_binding.is_some() {
+            return Err(AttestationError::InvalidParams(
+                "host_data_binding does not apply to az-snp: the paravisor owns HOSTDATA".into(),
+            ));
+        }
         tpm_common::check_init_data_len(self.snp.host_data.as_deref())?;
         tpm_common::check_pcr_pin_indexes(&self.pcrs)
     }

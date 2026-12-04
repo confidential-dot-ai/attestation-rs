@@ -34,7 +34,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 
 use crate::collateral::{CollateralUsed, Store};
-use crate::error::Result;
+use crate::error::{AttestationError, Result};
 use crate::platform::Platform;
 use crate::platforms::tdx::verify::TdxCollateralSet;
 use crate::platforms::tdx::{Tdx, TdxParams, TdxResult};
@@ -73,6 +73,19 @@ pub struct DstackParams {
     pub tdx: TdxParams,
 }
 
+impl DstackParams {
+    /// Reject params that cannot be applied, before any I/O.
+    pub fn validate(&self) -> Result<()> {
+        if self.tdx.rtmr3_binding.is_some() {
+            return Err(AttestationError::InvalidParams(
+                "rtmr3_binding does not apply to dstack: its RTMR[3] holds dstack's own events"
+                    .into(),
+            ));
+        }
+        self.tdx.validate()
+    }
+}
+
 /// The answer for genuine dstack evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
@@ -100,7 +113,7 @@ impl Platform for Dstack {
     type CollateralSet = TdxCollateralSet;
 
     fn validate(params: &DstackParams) -> Result<()> {
-        params.tdx.validate()
+        params.validate()
     }
 
     async fn gather(
@@ -117,6 +130,7 @@ impl Platform for Dstack {
         collateral: &TdxCollateralSet,
         now: i64,
     ) -> Result<DstackResult> {
+        params.validate()?;
         let tdx = Tdx::verify(&tdx_evidence(evidence)?, &params.tdx, collateral, now)?;
         Ok(DstackResult { tdx })
     }

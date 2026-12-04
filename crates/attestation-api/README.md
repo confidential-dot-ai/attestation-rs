@@ -136,6 +136,12 @@ issued only on a passing result. Tokens use ES256 and include `result` and the
 serialized policy as `policy`. Default duration is 5 minutes; an empty key path
 uses an ephemeral key, so configure persistence if keys must survive restart.
 
+To pin a guest's launch anchor, add `rtmr3_binding` to a TDX policy or
+`host_data_binding` to an SNP policy
+([semantics](../attestation/README.md#runtime-measurement-bindings)). Pin the
+guest image beside it (`mrtd` and the boot RTMRs, or `launch_digest`): the
+binding proves the anchor only for an image that enforces it.
+
 For SNP measurement registers, add `measurement_registers` to the `snp`
 policy ([semantics](../attestation/README.md#snp-kernel-measurement-registers));
 `report_data` is then the requester's 64 bytes. The token's
