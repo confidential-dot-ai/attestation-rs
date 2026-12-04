@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     canonical_digest, event, from_digests_seeded, parse_journal, Error, Family, Result,
-    MAX_LOG_LEN, SIZE, ZERO,
+    MAX_EXTENDS, MAX_LOG_LEN, SIZE, ZERO,
 };
 use crate::types::PlatformType;
 
@@ -74,12 +74,7 @@ impl Register for Rtmr3Register {
             .write(true)
             .open(&self.path)
             .map_err(|e| self.io("extend", e))?;
-        // sysfs runs the extend inside write(), so its error comes back here.
-        match node.write(event) {
-            Ok(SIZE) => Ok(()),
-            Ok(n) => Err(self.io("extend", format!("short write of {n} bytes"))),
-            Err(e) => Err(self.io("extend", e)),
-        }
+        write_event(&mut node, event).map_err(|e| self.io("extend", e))
     }
 
     fn read(&self) -> Result<[u8; SIZE]> {
@@ -88,6 +83,15 @@ impl Register for Rtmr3Register {
         bytes
             .try_into()
             .map_err(|_| self.io("read", format!("got {len} bytes, want {SIZE}")))
+    }
+}
+
+/// One write of the whole event: sysfs runs the extend inside write(), so
+/// its error comes back here, and a short write extended nothing whole.
+pub(super) fn write_event(node: &mut impl Write, event: &[u8; SIZE]) -> std::io::Result<()> {
+    match node.write(event)? {
+        SIZE => Ok(()),
+        n => Err(std::io::Error::other(format!("short write of {n} bytes"))),
     }
 }
 
@@ -195,7 +199,9 @@ impl<R: Register> Journal<R> {
     /// and report whether it extended. `reference` is canonicalized first, so
     /// two spellings of one image measure once. A failed extend rolls the
     /// record back so a later call retries. Refuses with
-    /// [`Error::RegisterDiverged`] once the register is known diverged.
+    /// [`Error::RegisterDiverged`] once the register is known diverged, and
+    /// with [`Error::TooLarge`] a digest past [`MAX_EXTENDS`] or
+    /// [`MAX_LOG_LEN`], which [`parse_journal`] would refuse on the next open.
     pub fn measure_once(&mut self, reference: &str) -> Result<bool> {
         let digest = canonical_digest(reference)?;
         if self.diverged {
@@ -206,8 +212,14 @@ impl<R: Register> Journal<R> {
         if self.measured.contains(&digest) {
             return Ok(false);
         }
-        self.record(&digest)
-            .map_err(|e| Error::Io(format!("record {digest} before extending: {e}")))?;
+        if self.order.len() >= MAX_EXTENDS {
+            return Err(Error::TooLarge {
+                what: "journal digest count",
+                len: self.order.len() + 1,
+                max: MAX_EXTENDS,
+            });
+        }
+        self.record(&digest)?;
         if let Err(e) = self.reg.extend(&event(&digest)) {
             let rollback = self
                 .unrecord_last(&digest)
@@ -227,23 +239,34 @@ impl<R: Register> Journal<R> {
 
     /// Append and sync one digest before its extend: a record only in the
     /// page cache could vanish after the extend landed, which nothing repairs.
-    fn record(&mut self, digest: &str) -> std::io::Result<()> {
+    fn record(&mut self, digest: &str) -> Result<()> {
+        let io = |e: std::io::Error| Error::Io(format!("record {digest} before extending: {e}"));
         let mut file = fs::OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(&self.path)?;
+            .open(&self.path)
+            .map_err(io)?;
         // A partial last line from an interrupted append would swallow this
         // digest, and the next open could no longer explain the register.
-        let len = file.metadata()?.len();
+        let len = file.metadata().map_err(io)?.len();
         let mut last = *b"\n";
         if len > 0 {
-            file.read_exact_at(&mut last, len - 1)?;
+            file.read_exact_at(&mut last, len - 1).map_err(io)?;
         }
         let separator = if last[0] == b'\n' { "" } else { "\n" };
-        file.write_all(format!("{separator}{digest}\n").as_bytes())?;
-        file.sync_all()?;
+        let line = format!("{separator}{digest}\n");
+        let new_len = len.saturating_add(line.len() as u64);
+        if new_len > MAX_LOG_LEN as u64 {
+            return Err(Error::TooLarge {
+                what: "journal length",
+                len: usize::try_from(new_len).unwrap_or(usize::MAX),
+                max: MAX_LOG_LEN,
+            });
+        }
+        file.write_all(line.as_bytes()).map_err(io)?;
+        file.sync_all().map_err(io)?;
         self.order.push(digest.to_owned());
         Ok(())
     }

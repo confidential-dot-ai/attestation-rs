@@ -339,3 +339,105 @@ fn the_hardware_journal_reopens_against_its_register() {
     assert!(!journal.measure_once(digests[4]).unwrap());
     assert_eq!(node.extends.get(), 0);
 }
+
+/// The writer refuses what its own reader would refuse on the next open.
+#[test]
+fn a_full_journal_refuses_a_new_digest_and_keeps_working() {
+    let (_dir, node_path, journal_path) = paths();
+    let digests: Vec<String> = (0..MAX_EXTENDS)
+        .map(|i| format!("sha256:{i:064x}"))
+        .collect();
+    let node = FoldingNode::new(&node_path, from_digests(&digests));
+    write_journal(&journal_path, &(digests.join("\n") + "\n"));
+    let before = std::fs::read(&journal_path).unwrap();
+    let mut journal = open_clean(&journal_path, &node);
+
+    assert!(matches!(
+        journal.measure_once(DIGEST_A),
+        Err(Error::TooLarge { .. })
+    ));
+    assert!(!journal.measure_once(&digests[7]).unwrap());
+    assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+    assert_eq!(node.extends.get(), 0);
+    assert_eq!(
+        open_clean(&journal_path, &node).digests().len(),
+        MAX_EXTENDS
+    );
+}
+
+#[test]
+fn an_append_past_the_byte_cap_is_refused() {
+    let line = DIGEST_A.len() + 1;
+    for (name, junk, want_measured) in [
+        ("lands on the cap", MAX_LOG_LEN - line, true),
+        ("one byte past the cap", MAX_LOG_LEN - line + 1, false),
+    ] {
+        let (_dir, node_path, journal_path) = paths();
+        let node = FoldingNode::new(&node_path, ZERO);
+        // A long malformed line, newline-terminated, fills the file.
+        write_journal(&journal_path, &format!("{}\n", "x".repeat(junk - 1)));
+        let before = std::fs::read(&journal_path).unwrap();
+        let (mut journal, _) = Journal::open(&journal_path, &node).unwrap();
+        let got = journal.measure_once(DIGEST_A);
+        if want_measured {
+            assert!(got.unwrap(), "{name}");
+            assert_eq!(
+                std::fs::metadata(&journal_path).unwrap().len() as usize,
+                MAX_LOG_LEN
+            );
+            let (reopened, _) = Journal::open(&journal_path, &node).unwrap();
+            assert_eq!(reopened.digests(), [DIGEST_A], "{name}");
+        } else {
+            assert!(
+                matches!(got, Err(Error::TooLarge { .. })),
+                "{name}: {got:?}"
+            );
+            assert_eq!(std::fs::read(&journal_path).unwrap(), before, "{name}");
+            assert_eq!(node.extends.get(), 0, "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_extend_is_one_whole_write() {
+    /// Takes at most `accept` bytes per write, or fails.
+    struct Node {
+        accept: Option<usize>,
+    }
+    impl std::io::Write for Node {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.accept
+                .map(|n| n.min(buf.len()))
+                .ok_or_else(|| std::io::Error::other("EINVAL"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    use crate::runtime_measurement::guest::write_event;
+    for (name, accept, ok) in [
+        ("whole", Some(SIZE), true),
+        ("short", Some(SIZE - 1), false),
+        ("none", Some(0), false),
+        ("error", None, false),
+    ] {
+        let got = write_event(&mut Node { accept }, &ZERO);
+        assert_eq!(got.is_ok(), ok, "{name}: {got:?}");
+    }
+}
+
+#[test]
+fn an_unusable_journal_path_is_an_io_error() {
+    let (dir, node_path, _) = paths();
+    let node = FoldingNode::new(&node_path, ZERO);
+    let under_a_file = node_path.join("measured");
+    let a_directory = dir.path().to_path_buf();
+    for (name, path) in [
+        ("parent is a file", &under_a_file),
+        ("a directory", &a_directory),
+    ] {
+        let got = Journal::open(path, &node).map(|_| ());
+        assert!(matches!(got, Err(Error::Io(_))), "{name}: {got:?}");
+    }
+    assert!(matches!(read_journal(&a_directory), Err(Error::Io(_))));
+}

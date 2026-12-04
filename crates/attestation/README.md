@@ -160,7 +160,9 @@ RTMR[3], SNP HOSTDATA, SNP KMR) are in the same module.
 
 The `attest` feature adds the in-guest side: `Rtmr3Register` over
 `/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384` (Linux 6.16 or
-later) and `Journal`, which writes attestation-go's journal file format.
+later) and `Journal`, which writes attestation-go's journal file format. A journal
+holds at most 4096 digests and 1 MiB, the limits its readers enforce, so
+`measure_once` refuses a new digest past either one before extending.
 
 ### SNP kernel measurement registers
 
