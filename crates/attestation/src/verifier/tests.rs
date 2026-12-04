@@ -590,7 +590,7 @@ async fn each_broken_rule_is_named_by_its_result_field() {
     assert!(good.failures().is_empty());
 
     type BreakRule = fn(&mut TdxResult);
-    let cases: [(&str, BreakRule); 10] = [
+    let cases: [(&str, BreakRule); 11] = [
         ("report_data_match", |r| r.report_data_match = Some(false)),
         ("init_data_match", |r| r.init_data_match = Some(false)),
         ("mrtd_match", |r| r.mrtd_match = Some(false)),
@@ -603,6 +603,7 @@ async fn each_broken_rule_is_named_by_its_result_field() {
             r.tcb_status_accepted = Some(false)
         }),
         ("debug", |r| (r.debug, r.allow_debug) = (true, false)),
+        ("migratable", |r| r.migratable = true),
     ];
     for (rule, break_rule) in cases {
         let mut broken = good.clone();

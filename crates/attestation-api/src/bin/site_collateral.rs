@@ -24,7 +24,6 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 
-const TDX_DEBUG_ATTR_BIT: u8 = 0x01;
 const MAX_QUOTE_BASE64_BYTES: usize = 1 << 20;
 
 #[derive(Parser)]
@@ -115,8 +114,12 @@ impl EnrolledEvidence {
         let quote = parse_tdx_quote(&quote_bytes).context("parsing enrolled TDX quote")?;
         let challenge = extract_challenge(&quote)?;
         ensure!(
-            quote.body.td_attributes[0] & TDX_DEBUG_ATTR_BIT == 0,
+            !quote.body.is_debug(),
             "enrolled TDX quote has debug enabled"
+        );
+        ensure!(
+            !quote.body.is_migratable(),
+            "enrolled TDX quote allows migration"
         );
         Ok(Self {
             raw,
@@ -415,13 +418,30 @@ mod tests {
             v["evidence"]["quote"] = json!(STANDARD.encode(&q));
             serde_json::to_vec(&v).unwrap()
         };
+        const V4_TD_ATTRIBUTES_OFFSET: usize = 48 + 120;
+        const DEBUG_BIT_0: u64 = 1 << 0;
+        const MIGRATABLE_BIT_29: u64 = 1 << 29;
+        fn set_td_attr(q: &mut [u8], mask: u64) {
+            let range = V4_TD_ATTRIBUTES_OFFSET..V4_TD_ATTRIBUTES_OFFSET + 8;
+            let attrs = u64::from_le_bytes(q[range.clone()].try_into().unwrap()) | mask;
+            q[range].copy_from_slice(&attrs.to_le_bytes());
+        }
         for f in [
             (|q: &mut [u8]| q[48 + 520 + 63] = 1) as fn(&mut [u8]),
             |q| q[48 + 520..48 + 520 + 32].fill(0),
-            |q| q[48 + 120] |= TDX_DEBUG_ATTR_BIT,
         ] {
             assert!(EnrolledEvidence::parse(mutate_quote(f)).is_err());
         }
+        let debug_err = EnrolledEvidence::parse(mutate_quote(|q| set_td_attr(q, DEBUG_BIT_0)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(debug_err.contains("debug"), "{debug_err}");
+        let mig_err = EnrolledEvidence::parse(mutate_quote(|q| set_td_attr(q, MIGRATABLE_BIT_29)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(mig_err.contains("migration"), "{mig_err}");
         let tampered = EnrolledEvidence::parse(mutate_quote(|q| q[48 + 520] ^= 0x01)).unwrap();
         assert!(tampered.verify_genuine_quote(at).is_err());
     }
