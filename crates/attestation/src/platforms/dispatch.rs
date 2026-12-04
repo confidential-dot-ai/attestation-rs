@@ -88,5 +88,5 @@ async fn run<P: Platform>(
     let evidence: P::Evidence = serde_json::from_value(evidence)
         .map_err(|e| AttestationError::EvidenceDeserialize(e.to_string()))?;
     P::validate(params)?;
-    P::gather_and_verify(&evidence, params, store, now).await
+    P::gather_and_evaluate(&evidence, params, store, now).await
 }

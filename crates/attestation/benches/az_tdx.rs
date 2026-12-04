@@ -36,7 +36,7 @@ fn bench_full_pipeline(c: &mut Criterion) {
     c.bench_function("az_tdx/full_pipeline", |b| {
         b.to_async(&rt).iter(|| async {
             let result = verifier
-                .verify(black_box(AZ_TDX_EVIDENCE_JSON.as_bytes()), &policies)
+                .evaluate(black_box(AZ_TDX_EVIDENCE_JSON.as_bytes()), &policies)
                 .await
                 .unwrap();
             black_box(&result);

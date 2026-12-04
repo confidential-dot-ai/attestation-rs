@@ -109,8 +109,8 @@ pub(crate) fn context(responses: Vec<HeldResponse>) -> Context {
     Context::held(responses).at(NOW).unwrap()
 }
 
-/// Validate, gather from `responses` and verify, at [`NOW`].
-pub(crate) async fn verify<P: Platform>(
+/// Validate, gather from `responses` and evaluate, at [`NOW`].
+pub(crate) async fn evaluate<P: Platform>(
     evidence: &P::Evidence,
     params: &P::Params,
     responses: Vec<HeldResponse>,
@@ -118,5 +118,5 @@ pub(crate) async fn verify<P: Platform>(
     P::validate(params)?;
     let ctx = context(responses);
     let (collateral, _) = P::gather(evidence, ctx.store(), NOW).await?;
-    P::verify(evidence, params, &collateral, NOW)
+    P::evaluate(evidence, params, &collateral, NOW)
 }

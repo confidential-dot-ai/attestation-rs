@@ -48,7 +48,8 @@ async fn main() {
         }),
         ..Default::default()
     };
-    let verified = attestation::verify(&envelope, &policies)
+    let verified = attestation::Verifier::default()
+        .evaluate(&envelope, &policies)
         .await
         .expect("verify failed");
 

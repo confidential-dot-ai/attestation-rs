@@ -51,7 +51,7 @@ fn gcp_snp() -> Vec<u8> {
 /// `envelope` asks for.
 async fn vendor_for(envelope: &[u8]) -> Vec<HeldResponse> {
     let probe = Verifier::new(testing::context(testing::intel()));
-    let _ = probe.verify(envelope, &Policies::all()).await;
+    let _ = probe.evaluate(envelope, &Policies::all()).await;
     let mut held = testing::intel();
     for url in probe.context().store().missing() {
         let body = if url.ends_with("/Genoa/crl") {
@@ -84,7 +84,7 @@ fn roots_only(at: i64) -> Verifier {
 
 async fn verify_at(envelope: &[u8], policies: &Policies, at: i64) -> crate::Result<Verified> {
     let verifier = roots_only(at);
-    let verified = verifier.verify(envelope, policies).await;
+    let verified = verifier.evaluate(envelope, policies).await;
     // A piece that does not pass is listed for the caller to fetch.
     let passed = verified.as_ref().map_or(true, |v| v.passed());
     assert_eq!(verifier.context().store().missing().is_empty(), passed);
@@ -198,7 +198,7 @@ async fn an_older_valid_copy_passes_only_at_or_above_the_floor() {
     };
     let verifier = roots_only(NOW);
     let verified = verifier
-        .verify(&older, &raised)
+        .evaluate(&older, &raised)
         .await
         .expect("below the floor is a value");
     assert_eq!(qe_identity(&verified).version, Some(21));

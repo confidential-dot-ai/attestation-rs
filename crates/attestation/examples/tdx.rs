@@ -34,7 +34,8 @@ async fn main() {
         }),
         ..Default::default()
     };
-    let verified = attestation::verify(&evidence_json, &policies)
+    let verified = attestation::Verifier::default()
+        .evaluate(&evidence_json, &policies)
         .await
         .expect("verification failed");
 

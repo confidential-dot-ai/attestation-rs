@@ -244,7 +244,7 @@ async fn run_check(generation: PathBuf, evidence_path: &Path) -> anyhow::Result<
     })
     .await?;
     let verified = site
-        .verify_evidence(&enrolled.raw, &enrolled.site_policies())
+        .evaluate_evidence(&enrolled.raw, &enrolled.site_policies())
         .await
         .context("verifying enrolled evidence against the generation")?;
     if !verified.passed() {
@@ -454,7 +454,7 @@ mod tests {
         .unwrap();
         let enrolled = EnrolledEvidence::parse(ev.clone()).unwrap();
         assert!(cpu_only
-            .verify_evidence(&enrolled.raw, &enrolled.site_policies())
+            .evaluate_evidence(&enrolled.raw, &enrolled.site_policies())
             .await
             .is_err());
 

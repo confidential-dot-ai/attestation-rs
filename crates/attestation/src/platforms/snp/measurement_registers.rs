@@ -409,7 +409,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Measurement-register mode through `Snp::verify`
+    // Measurement-register mode through `Snp::evaluate`
     // ---------------------------------------------------------------
 
     use super::super::evidence::{SnpCertChain, SnpEvidence};
@@ -436,7 +436,7 @@ mod tests {
 
     /// Verify the live Genoa report (no measurement-register kernel).
     async fn verify_live(params: &SnpParams) -> Result<SnpResult> {
-        testing::verify::<Snp>(
+        testing::evaluate::<Snp>(
             &evidence(LIVE_REPORT_V5, LIVE_VCEK_GENOA),
             params,
             vec![testing::amd_crl(ProcessorGeneration::Genoa)],
@@ -623,7 +623,7 @@ mod tests {
             .at(AT)
             .unwrap();
         let (collateral, _) = Snp::gather(&evidence, ctx.store(), AT).await.unwrap();
-        Snp::verify(&evidence, params, &collateral, AT)
+        Snp::evaluate(&evidence, params, &collateral, AT)
     }
 
     #[tokio::test]

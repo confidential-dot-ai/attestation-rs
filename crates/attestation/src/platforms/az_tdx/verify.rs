@@ -52,7 +52,14 @@ pub struct AzTdxResult {
 impl AzTdxResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        self.tdx.passed() && self.pcrs_match != Some(false)
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = self.tdx.failures();
+        failures.extend(crate::platform::failed(&[("pcrs_match", self.pcrs_match)]));
+        failures
     }
 }
 
@@ -80,7 +87,7 @@ impl Platform for AzTdx {
         TdxCollateralSet::gather(&quote_bytes, &quote, store, now).await
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &AzTdxEvidence,
         params: &AzTdxParams,
         collateral: &TdxCollateralSet,
@@ -406,7 +413,7 @@ mod tests {
             };
             let evidence = evidence.clone();
             async move {
-                crate::testing::verify::<AzTdx>(&evidence, &params, crate::testing::intel())
+                crate::testing::evaluate::<AzTdx>(&evidence, &params, crate::testing::intel())
                     .await
                     .unwrap()
             }
@@ -435,7 +442,7 @@ mod tests {
             };
             let evidence = evidence.clone();
             async move {
-                crate::testing::verify::<AzTdx>(&evidence, &params, crate::testing::intel())
+                crate::testing::evaluate::<AzTdx>(&evidence, &params, crate::testing::intel())
                     .await
                     .unwrap()
             }

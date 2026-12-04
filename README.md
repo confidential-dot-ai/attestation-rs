@@ -47,6 +47,11 @@ evidence only. See the
 
 ## Verify evidence in Rust
 
+Breaking in 0.10.0: `verify` fails closed, returning
+`Err(PolicyRejected)` for genuine evidence that breaks a rule, and TDX accepts
+only an `UpToDate` TCB unless the policy lists more. The
+[Rust guide](crates/attestation/README.md) lists the changes.
+
 For an application next to this checkout, add to `Cargo.toml` (adjust the path
 to your clone):
 
@@ -58,7 +63,7 @@ attestation = { path = "../attestation-rs/crates/attestation" }
 The verifier takes an evidence envelope and a policy chosen by the relying
 party. This concrete example accepts Intel TDX, requires the verifier's fresh
 challenge, and pins a trusted workload measurement. Other platforms use their
-own params with the same `verify` / `passed()` flow.
+own params with the same `verify` flow.
 
 ```rust
 use attestation::{Policies, TdxParams};
@@ -67,7 +72,7 @@ async fn verify_tdx(
     evidence_json: &[u8],
     challenge: &[u8],
     expected_mrtd: [u8; 48],
-) -> attestation::Result<bool> {
+) -> attestation::Result<attestation::Verified> {
     let policies = Policies {
         tdx: Some(TdxParams {
             report_data: Some(challenge.to_vec()),
@@ -76,20 +81,20 @@ async fn verify_tdx(
         }),
         ..Default::default()
     };
-    let verified = attestation::verify(evidence_json, &policies).await?;
-    Ok(verified.passed())
+    attestation::verify(evidence_json, &policies).await
 }
 ```
 
 Supply the UTF-8 JSON envelope as bytes, a fresh challenge of at most 64 bytes,
 and a 48-byte MRTD from your trusted build/deployment policy, not from the
-received evidence. **Accept only `Ok(true)`**: `Ok(false)` means a policy or
-freshness check failed; `Err` means evidence could not be verified or required
-collateral was unavailable. Errors propagate to the caller.
+received evidence. `Ok` is acceptance. `Err(PolicyRejected)` means a policy or
+freshness check failed and carries the verdict and the rules it broke; any
+other `Err` means evidence could not be verified or required collateral was
+unavailable. `Verifier::evaluate` answers the same verdict as a value, for
+reports. Errors propagate to the caller.
 
 `Policies::default()` accepts no platforms. The policy above accepts TDX only;
-its defaults disallow debug but accept several non-revoked TCB statuses, not
-only `UpToDate`. [Policies](crates/attestation/README.md#policies) explains
+its defaults disallow debug and accept only an `UpToDate` TCB. [Policies](crates/attestation/README.md#policies) explains
 measurement allowlists, Azure PCR pins, TCB choices and collateral floors.
 
 ## Generate evidence in a guest

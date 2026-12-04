@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use attestation::{PlatformType, Policies, SnpParams, TdxParams};
+use attestation::{PlatformType, Policies, SnpParams, TdxParams, TdxTcbStatus};
 
 #[cfg(all(feature = "test-vendor", not(debug_assertions)))]
 compile_error!("the test-vendor feature is for debug builds only");
@@ -140,6 +140,13 @@ struct VerifyArgs {
     /// Allowed `RTMR[3]`, as for --expected-rtmr0.
     #[arg(long)]
     expected_rtmr3: Vec<String>,
+
+    /// Also accept this TDX TCB status (UpToDate always is): SWHardeningNeeded,
+    /// ConfigurationNeeded, ConfigurationAndSWHardeningNeeded, OutOfDate,
+    /// OutOfDateConfigurationNeeded, Revoked or NoMatchingLevel. TDX-only.
+    /// Repeatable.
+    #[arg(long, value_name = "STATUS")]
+    accept_tcb_status: Vec<String>,
 
     /// File holding the exact anchor bytes the TDX guest seeded RTMR[3] with.
     /// RTMR[3] must then equal that seed extended with every --rtmr3-extends,
@@ -445,6 +452,12 @@ fn accepted_platforms(args: &VerifyArgs) -> Vec<PlatformType> {
     if !args.expected_mrtd.is_empty() || rtmr_pinned {
         pins.push(("--expected-mrtd/--expected-rtmrN", &TDX_PLATFORMS));
     }
+    // It relaxes a TDX default rather than pinning a value, so it only needs
+    // one accepted TDX platform; without --platform it selects them.
+    let accepts_tcb_status = !args.accept_tcb_status.is_empty();
+    if accepts_tcb_status && args.platform.is_empty() {
+        pins.push(("--accept-tcb-status", &TDX_PLATFORMS));
+    }
     if !args.expected_launch_digest.is_empty() {
         pins.push(("--expected-launch-digest", &SNP_PLATFORMS));
     }
@@ -484,6 +497,9 @@ fn accepted_platforms(args: &VerifyArgs) -> Vec<PlatformType> {
     if platforms.is_empty() {
         usage_error("the pins given do not all apply to any one platform");
     }
+    if accepts_tcb_status && !platforms.iter().any(|p| TDX_PLATFORMS.contains(p)) {
+        usage_error("--accept-tcb-status needs a TDX platform");
+    }
     for platform in &platforms {
         for (flag, applies) in &pins {
             if !applies.contains(platform) {
@@ -516,6 +532,18 @@ fn build_policies(args: &VerifyArgs) -> Policies {
     let rtmr2 = digests(&args.expected_rtmr2, "expected-rtmr2");
     let rtmr3 = digests(&args.expected_rtmr3, "expected-rtmr3");
     let launch_digest = digests(&args.expected_launch_digest, "expected-launch-digest");
+    let mut accepted_tcb_statuses = vec![TdxTcbStatus::UpToDate];
+    for status in &args.accept_tcb_status {
+        let status = serde_json::from_value(status.as_str().into()).unwrap_or_else(|_| {
+            usage_error(&format!(
+                "unknown TDX TCB status for --accept-tcb-status: {status} \
+                 (see --help for the statuses)"
+            ))
+        });
+        if !accepted_tcb_statuses.contains(&status) {
+            accepted_tcb_statuses.push(status);
+        }
+    }
     let pcrs = parse_index_pins::<32>(&args.expected_pcr, "expected-pcr", 23);
     // Unlisted registers below the highest pinned one are zero; the library
     // requires every register past the list to be zero.
@@ -591,6 +619,7 @@ fn build_policies(args: &VerifyArgs) -> Policies {
         rtmr1: rtmr1.clone(),
         rtmr2: rtmr2.clone(),
         rtmr3: rtmr3.clone(),
+        accepted_tcb_statuses: accepted_tcb_statuses.clone(),
         rtmr3_binding: rtmr3_binding.clone(),
         ..Default::default()
     };
@@ -702,10 +731,12 @@ async fn cmd_verify(args: VerifyArgs) {
     eprintln!("Verifying evidence...");
 
     let t0 = Instant::now();
-    let verified = verifier
-        .verify(&evidence_json, &policies)
-        .await
-        .unwrap_or_else(|e| exit_for_error(&e));
+    // A rejected verdict is still printed in full before exiting 1.
+    let verified = match verifier.verify(&evidence_json, &policies).await {
+        Ok(verified) => verified,
+        Err(attestation::AttestationError::PolicyRejected { verified, .. }) => *verified,
+        Err(e) => exit_for_error(&e),
+    };
     let elapsed = t0.elapsed();
     let passed = verified.passed();
 

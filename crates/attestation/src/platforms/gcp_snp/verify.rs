@@ -57,7 +57,17 @@ pub struct GcpSnpResult {
 impl GcpSnpResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        self.snp.passed() && self.endorsement_match != Some(false)
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = self.snp.failures();
+        failures.extend(crate::platform::failed(&[(
+            "endorsement_match",
+            self.endorsement_match,
+        )]));
+        failures
     }
 }
 
@@ -113,14 +123,14 @@ impl Platform for GcpSnp {
         Ok((GcpSnpCollateralSet { snp, endorsement }, used))
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &SnpEvidence,
         params: &GcpSnpParams,
         collateral: &GcpSnpCollateralSet,
         now: i64,
     ) -> Result<GcpSnpResult> {
         Self::validate(params)?;
-        let snp = Snp::verify(evidence, &params.snp, &collateral.snp, now)?;
+        let snp = Snp::evaluate(evidence, &params.snp, &collateral.snp, now)?;
         let report = gcp_endorsement::snp_report(evidence)?;
         let measurement = report.measurement.to_vec();
         let endorsement_match = collateral.endorsement.as_ref().is_some_and(|e| {
@@ -164,7 +174,7 @@ mod tests {
                 .0,
             endorsement: None,
         };
-        GcpSnp::verify(evidence, params, &collateral, testing::NOW).unwrap()
+        GcpSnp::evaluate(evidence, params, &collateral, testing::NOW).unwrap()
     }
 
     fn make_snp_evidence(report: &[u8], vcek_der: &[u8]) -> SnpEvidence {
@@ -196,10 +206,10 @@ mod tests {
                 .0,
             endorsement: None,
         };
-        assert!(Snp::verify(&evidence, &snp, &collateral.snp, testing::NOW).is_ok());
+        assert!(Snp::evaluate(&evidence, &snp, &collateral.snp, testing::NOW).is_ok());
         let params = GcpSnpParams { snp };
         assert!(GcpSnp::validate(&params).is_err());
-        let err = GcpSnp::verify(&evidence, &params, &collateral, testing::NOW)
+        let err = GcpSnp::evaluate(&evidence, &params, &collateral, testing::NOW)
             .err()
             .unwrap();
         assert!(matches!(err, AttestationError::InvalidParams(_)), "{err}");
@@ -250,7 +260,7 @@ mod tests {
             report.measurement.to_vec(),
         ));
         let held = (url, endorsement.to_vec(), None);
-        testing::verify::<GcpSnp>(
+        testing::evaluate::<GcpSnp>(
             &evidence,
             params,
             vec![testing::amd_crl(ProcessorGeneration::Milan), held],

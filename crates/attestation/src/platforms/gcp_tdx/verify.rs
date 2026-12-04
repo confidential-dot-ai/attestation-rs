@@ -56,7 +56,17 @@ pub struct GcpTdxResult {
 impl GcpTdxResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        self.tdx.passed() && self.endorsement_match != Some(false)
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = self.tdx.failures();
+        failures.extend(crate::platform::failed(&[(
+            "endorsement_match",
+            self.endorsement_match,
+        )]));
+        failures
     }
 }
 
@@ -104,13 +114,13 @@ impl Platform for GcpTdx {
         Ok((GcpTdxCollateralSet { tdx, endorsement }, used))
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &TdxEvidence,
         params: &GcpTdxParams,
         collateral: &GcpTdxCollateralSet,
         now: i64,
     ) -> Result<GcpTdxResult> {
-        let tdx = Tdx::verify(evidence, &params.tdx, &collateral.tdx, now)?;
+        let tdx = Tdx::evaluate(evidence, &params.tdx, &collateral.tdx, now)?;
 
         let measurement = gcp_endorsement::tdx_mrtd(evidence)?.to_vec();
         let endorsement_match = collateral
@@ -163,7 +173,7 @@ mod tests {
         ));
         let mut held = testing::intel();
         held.push((url, endorsement.to_vec(), None));
-        testing::verify::<GcpTdx>(&evidence(), params, held).await
+        testing::evaluate::<GcpTdx>(&evidence(), params, held).await
     }
 
     #[tokio::test]
@@ -225,7 +235,7 @@ mod tests {
                 .0,
             endorsement: None,
         };
-        let r = GcpTdx::verify(
+        let r = GcpTdx::evaluate(
             &evidence(),
             &GcpTdxParams::default(),
             &collateral,

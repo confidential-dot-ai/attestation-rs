@@ -97,7 +97,12 @@ pub struct DstackResult {
 impl DstackResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        self.tdx.passed()
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        self.tdx.failures()
     }
 }
 
@@ -124,14 +129,14 @@ impl Platform for Dstack {
         Tdx::gather(&tdx_evidence(evidence)?, store, now).await
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &DstackEvidence,
         params: &DstackParams,
         collateral: &TdxCollateralSet,
         now: i64,
     ) -> Result<DstackResult> {
         params.validate()?;
-        let tdx = Tdx::verify(&tdx_evidence(evidence)?, &params.tdx, collateral, now)?;
+        let tdx = Tdx::evaluate(&tdx_evidence(evidence)?, &params.tdx, collateral, now)?;
         Ok(DstackResult { tdx })
     }
 }

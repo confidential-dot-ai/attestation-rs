@@ -30,12 +30,13 @@ fn lines(file: &str) -> Vec<String> {
         .collect()
 }
 
-/// Verify `evidence` offline at the capture time, with the collateral
-/// recorded then as the cache.
-async fn verify(evidence: &[u8], params: TdxParams) -> crate::Result<Verified> {
+/// A verifier offline at the capture time, with the collateral recorded then
+/// as the cache, and `params` pinned to the quote's nonce.
+fn verifier(params: TdxParams) -> (Verifier, Policies) {
     let ctx = Context::offline()
         .with_cache_dir(format!("{DIR}collateral/rs-cache/attestation"))
-        .at(CAPTURED)?;
+        .at(CAPTURED)
+        .unwrap();
     let policies = Policies {
         tdx: Some(TdxParams {
             report_data: Some(read("nonce.bin")),
@@ -44,7 +45,25 @@ async fn verify(evidence: &[u8], params: TdxParams) -> crate::Result<Verified> {
         }),
         ..Default::default()
     };
-    Verifier::new(ctx).verify(evidence, &policies).await
+    (Verifier::new(ctx), policies)
+}
+
+async fn verify(evidence: &[u8], params: TdxParams) -> crate::Result<Verified> {
+    let (verifier, policies) = verifier(params);
+    verifier.verify(evidence, &policies).await
+}
+
+async fn evaluate(evidence: &[u8], params: TdxParams) -> crate::Result<Verified> {
+    let (verifier, policies) = verifier(params);
+    verifier.evaluate(evidence, &policies).await
+}
+
+/// The rules `verify` refused the evidence for.
+async fn rejected(evidence: &[u8], params: TdxParams) -> Vec<String> {
+    match verify(evidence, params).await {
+        Err(AttestationError::PolicyRejected { failures, .. }) => failures,
+        other => panic!("want PolicyRejected, got {other:?}"),
+    }
 }
 
 #[test]
@@ -122,15 +141,13 @@ async fn the_quote_verifies_and_binds_its_anchor_and_four_workloads() {
 /// A genuine quote that failed its policy proves nothing about RTMR[3].
 #[tokio::test]
 async fn a_result_that_did_not_pass_binds_nothing() {
-    let verified = verify(
-        &read("evidence.json"),
-        TdxParams {
-            mrtd: Some(vec![[0; SIZE]]),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let wrong_mrtd = || TdxParams {
+        mrtd: Some(vec![[0; SIZE]]),
+        ..Default::default()
+    };
+    let evidence = read("evidence.json");
+    assert_eq!(rejected(&evidence, wrong_mrtd()).await, ["mrtd_match"]);
+    let verified = evaluate(&evidence, wrong_mrtd()).await.unwrap();
     assert!(!verified.passed());
     let result = &verified;
     let anchor = read("anchor.pem");
@@ -199,12 +216,22 @@ async fn the_rtmr3_binding_pin_is_a_rule() {
             false,
         ),
     ];
+    let evidence = read("evidence.json");
     for (name, params, want) in cases {
-        let verified = verify(&read("evidence.json"), params).await.unwrap();
+        let verified = evaluate(&evidence, params.clone()).await.unwrap();
         let json = serde_json::to_value(&verified).unwrap();
         assert_eq!(json["platform"], "tdx", "{name}");
         assert_eq!(json["rtmr3_binding_match"], want, "{name}");
         assert_eq!(verified.passed(), want, "{name}");
+        if want {
+            assert!(verify(&evidence, params).await.unwrap().passed(), "{name}");
+        } else {
+            assert_eq!(
+                rejected(&evidence, params).await,
+                ["rtmr3_binding_match"],
+                "{name}"
+            );
+        }
     }
 }
 

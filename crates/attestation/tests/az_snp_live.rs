@@ -20,7 +20,7 @@ use attestation::{
     AzSnpParams, AzSnpResult, Context, PlatformResult, Policies, SnpParams, Verifier,
 };
 
-/// Verify as az-snp through the public verifier, collateral from the vendors.
+/// Evaluate as az-snp through the public verifier, collateral from the vendors.
 async fn verify(
     evidence: &attestation::platforms::az_snp::evidence::AzSnpEvidence,
     params: &AzSnpParams,
@@ -31,7 +31,7 @@ async fn verify(
         ..Policies::default()
     };
     let verified = Verifier::new(Context::new())
-        .verify(envelope.to_string().as_bytes(), &policies)
+        .evaluate(envelope.to_string().as_bytes(), &policies)
         .await?;
     match verified.platform {
         PlatformResult::AzSnp(r) => Ok(r),

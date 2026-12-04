@@ -17,7 +17,7 @@ impl Verifier {
     ///
     /// # Errors
     ///
-    /// As [`Self::verify`] (with `Policies::all()` for the CPU evidence),
+    /// As [`Self::evaluate`] (with `Policies::all()` for the CPU evidence),
     /// except that unavailable collateral is not an error.
     pub async fn attach_collateral(
         &self,
