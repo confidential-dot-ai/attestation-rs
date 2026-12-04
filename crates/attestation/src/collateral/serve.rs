@@ -101,7 +101,7 @@ impl Store {
     }
 
     async fn raw<C: Collateral>(&self, id: &C::Id, now: i64, shared: bool) -> Served {
-        let view = self.view(Vec::new(), &Default::default(), true);
+        let view = self.recording_view(&Default::default());
         match view.lookup::<C>(id, now).await {
             Ok((_, used)) => match view.used().pop() {
                 Some(piece) => Served::Piece(piece, shared, used.from),

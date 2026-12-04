@@ -447,10 +447,18 @@ mod tests {
         assert!(refusal.contains(&cert_ids()[0]));
 
         let nothing_held = Context::held([]);
-        let attached_only =
-            nothing_held
-                .store()
-                .view(selection(), &VersionFloors::default(), false);
+        let attached: Vec<_> = selection()
+            .into_iter()
+            .map(|(url, body, issuer_chain)| crate::AttachedCollateral {
+                url,
+                body,
+                issuer_chain,
+            })
+            .collect();
+        let attached_only = nothing_held
+            .store()
+            .view_with_attached(&attached, &VersionFloors::default())
+            .unwrap();
         let record = record_after(&attached_only, CAPTURED, |base| async move {
             assert_eq!(ask_status(&base, &cert_ids()[0]).await.0, 404);
             assert_eq!(get(&base, &format!("{RIM_PATH}{}", RIMS[0])).await.0, 404);
