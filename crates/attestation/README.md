@@ -15,6 +15,7 @@ for the old answer. TDX accepts only an `UpToDate` TCB unless
 `accepted_tcb_statuses` lists more. `Platform::verify` is now
 `Platform::evaluate`; `Platform::gather_and_verify` rejects, and
 `gather_and_evaluate` answers as `evaluate` does.
+`az_snp::verify::verify_report` is now `evaluate_report`.
 
 ## Rust verification
 

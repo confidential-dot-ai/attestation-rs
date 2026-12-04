@@ -197,7 +197,7 @@ impl Site {
     /// Evaluate `evidence` against the loaded generation at its preparation
     /// time, enforcing the same local GPU verification gate as `/verify`. A
     /// verdict that broke a rule is `Ok`: read `passed()`.
-    pub async fn verify_evidence(
+    pub async fn evaluate_evidence(
         &self,
         evidence: &[u8],
         policies: &attestation::Policies,
