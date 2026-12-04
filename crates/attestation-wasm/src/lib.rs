@@ -214,6 +214,8 @@ impl From<runtime_measurement::Error> for Failure {
         Self {
             kind,
             message: e.to_string(),
+            failures: Vec::new(),
+            result: None,
         }
     }
 }
