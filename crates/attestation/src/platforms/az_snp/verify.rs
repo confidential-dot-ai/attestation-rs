@@ -36,13 +36,18 @@ impl AzSnpParams {
                 "measurement registers are bare-metal SNP only".into(),
             ));
         }
+        if self.snp.host_data_binding.is_some() {
+            return Err(AttestationError::InvalidParams(
+                "host_data_binding does not apply to az-snp: the paravisor owns HOSTDATA".into(),
+            ));
+        }
         tpm_common::check_init_data_len(self.snp.host_data.as_deref())?;
         tpm_common::check_pcr_pin_indexes(&self.pcrs)
     }
 }
 
-/// The answer for genuine Azure SEV-SNP evidence. The vTPM PCRs and nonce are
-/// in `snp.claims.platform_data.tpm`.
+/// The answer for genuine Azure SEV-SNP evidence. The vTPM PCRs in the quote's
+/// signed selection, and the nonce, are in `snp.claims.platform_data.tpm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
 pub struct AzSnpResult {

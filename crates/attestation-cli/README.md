@@ -51,10 +51,27 @@ and `RTMR1` are trusted 96-character hex values:
 attestation-cli verify --platform tdx --expected-report-data "$NONCE_HEX" --expected-mrtd "$MRTD" --expected-rtmr1 "$RTMR1" < evidence.json
 ```
 
+To check a TDX guest's RTMR[3] against the anchor it was launched with and the
+workload images it measured, pass the anchor file and each image digest in
+measurement order. Pin the guest image too: RTMR[3] proves the anchor only
+for an image whose initrd seeds it.
+
+```sh
+attestation-cli verify --expected-report-data "$NONCE_HEX" --expected-mrtd "$MRTD" \
+  --expected-rtmr1 "$RTMR1" --expected-rtmr2 "$RTMR2" --rtmr3-anchor anchor.pem \
+  --rtmr3-extends "sha256:$IMAGE1" --rtmr3-extends "sha256:$IMAGE2" < evidence.json
+```
+
+`--rtmr3-anchor-digest HEX` takes the anchor's SHA-384 instead of the file.
+`--host-data-anchor FILE` (or `--host-data-anchor-digest HEX`, its SHA-256)
+checks SNP HOSTDATA the same way, beside `--expected-launch-digest`. See
+[runtime measurement bindings](../attestation/README.md#runtime-measurement-bindings).
+
 `--platform` takes `snp`, `tdx`, `az-snp`, `az-tdx`, `gcp-snp` or `gcp-tdx`
 and is repeatable. Without it, platform-specific pins determine the
-accepted intersection: MRTD/RTMR pins and `--accept-tcb-status` accept TDX
-variants, launch-digest pins accept SNP variants, PCR pins accept Azure
+accepted intersection: MRTD/RTMR, `--rtmr3-anchor` and `--accept-tcb-status`
+pins accept TDX variants, launch-digest pins accept SNP variants,
+`--host-data-anchor` accepts bare-metal and GCP SNP, PCR pins accept Azure
 variants, and `--expected-mr` accepts bare-metal SNP. No platform and no
 platform-specific pins is exit 2; the evidence tag never chooses your policy.
 A pin irrelevant to an explicitly accepted platform is also exit 2.

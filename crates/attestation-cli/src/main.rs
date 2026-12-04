@@ -90,9 +90,10 @@ struct VerifyArgs {
     evidence: Option<PathBuf>,
 
     /// Platform to accept; repeat to accept several. Without it, the
-    /// platform-specific flags decide (--expected-mrtd/--expected-rtmrN: the
-    /// TDX platforms, --expected-launch-digest: the SNP platforms,
-    /// --expected-mr: bare-metal SNP). Evidence
+    /// platform-specific flags decide (--expected-mrtd/--expected-rtmrN and
+    /// --rtmr3-anchor: the TDX platforms, --expected-launch-digest: the SNP
+    /// platforms, --host-data-anchor: bare-metal and GCP SNP, --expected-mr:
+    /// bare-metal SNP). Evidence
     /// for any other platform is refused.
     #[arg(short, long)]
     platform: Vec<PlatformArg>,
@@ -146,6 +147,32 @@ struct VerifyArgs {
     /// Repeatable.
     #[arg(long, value_name = "STATUS")]
     accept_tcb_status: Vec<String>,
+
+    /// File holding the exact anchor bytes the TDX guest seeded RTMR[3] with.
+    /// RTMR[3] must then equal that seed extended with every --rtmr3-extends,
+    /// in order (attestation-go's runtimemeasure convention). TDX-only.
+    #[arg(long, value_name = "FILE", conflicts_with = "rtmr3_anchor_digest")]
+    rtmr3_anchor: Option<PathBuf>,
+
+    /// The RTMR[3] anchor as its SHA-384 (hex-encoded, 48 bytes), instead of
+    /// --rtmr3-anchor.
+    #[arg(long, value_name = "HEX")]
+    rtmr3_anchor_digest: Option<String>,
+
+    /// Image digest measured into RTMR[3] after the anchor ("sha256:<hex>" or
+    /// "name@sha256:<hex>"). Repeat in extend order. Needs an anchor.
+    #[arg(long, value_name = "DIGEST")]
+    rtmr3_extends: Vec<String>,
+
+    /// File holding the exact anchor bytes whose SHA-256 the launcher
+    /// committed as HOST_DATA. Bare-metal and GCP SNP.
+    #[arg(long, value_name = "FILE", conflicts_with = "host_data_anchor_digest")]
+    host_data_anchor: Option<PathBuf>,
+
+    /// The HOST_DATA anchor as its SHA-256 (hex-encoded, 32 bytes), instead
+    /// of --host-data-anchor.
+    #[arg(long, value_name = "HEX")]
+    host_data_anchor_digest: Option<String>,
 
     /// Allowed SNP launch digest (hex-encoded, 48 bytes). SNP-only.
     /// Repeatable, as for --expected-mrtd.
@@ -440,6 +467,18 @@ fn accepted_platforms(args: &VerifyArgs) -> Vec<PlatformType> {
     if !args.expected_mr.is_empty() {
         pins.push(("--expected-mr", &[PlatformType::Snp]));
     }
+    if args.rtmr3_anchor.is_some()
+        || args.rtmr3_anchor_digest.is_some()
+        || !args.rtmr3_extends.is_empty()
+    {
+        pins.push(("--rtmr3-anchor/--rtmr3-extends", &TDX_PLATFORMS));
+    }
+    if args.host_data_anchor.is_some() || args.host_data_anchor_digest.is_some() {
+        pins.push((
+            "--host-data-anchor",
+            &[PlatformType::Snp, PlatformType::GcpSnp],
+        ));
+    }
 
     let platforms: Vec<PlatformType> = if args.platform.is_empty() {
         if pins.is_empty() {
@@ -516,6 +555,19 @@ fn build_policies(args: &VerifyArgs) -> Policies {
             .collect()
     });
 
+    let rtmr3_binding = binding_pin(
+        args.rtmr3_anchor.as_deref(),
+        args.rtmr3_anchor_digest.as_deref(),
+        &args.rtmr3_extends,
+        "rtmr3-anchor",
+    );
+    let host_data_binding = binding_pin(
+        args.host_data_anchor.as_deref(),
+        args.host_data_anchor_digest.as_deref(),
+        &[],
+        "host-data-anchor",
+    );
+
     #[allow(unused_mut)]
     let mut policies = Policies::default();
 
@@ -568,6 +620,7 @@ fn build_policies(args: &VerifyArgs) -> Policies {
         rtmr2: rtmr2.clone(),
         rtmr3: rtmr3.clone(),
         accepted_tcb_statuses: accepted_tcb_statuses.clone(),
+        rtmr3_binding: rtmr3_binding.clone(),
         ..Default::default()
     };
     let snp = || SnpParams {
@@ -575,6 +628,7 @@ fn build_policies(args: &VerifyArgs) -> Policies {
         host_data: init_data.clone(),
         launch_digest: launch_digest.clone(),
         measurement_registers: measurement_registers.clone(),
+        host_data_binding: host_data_binding.clone(),
         ..Default::default()
     };
     for platform in platforms {
@@ -604,6 +658,40 @@ fn build_policies(args: &VerifyArgs) -> Policies {
         }
     }
     policies
+}
+
+/// The binding pin `--{flag}` and its `-digest` form describe, `None` when
+/// neither is given. Extends are canonicalized; the library refuses the rest.
+fn binding_pin(
+    anchor: Option<&std::path::Path>,
+    digest: Option<&str>,
+    extends: &[String],
+    flag: &str,
+) -> Option<attestation::runtime_measurement::BindingPin> {
+    if anchor.is_none() && digest.is_none() {
+        if !extends.is_empty() {
+            usage_error(&format!(
+                "--rtmr3-extends needs --{flag} or --{flag}-digest"
+            ));
+        }
+        return None;
+    }
+    let anchor = anchor.map(|path| {
+        std::fs::read(path)
+            .unwrap_or_else(|e| usage_error(&format!("failed to read {}: {e}", path.display())))
+    });
+    let extends = extends
+        .iter()
+        .map(|d| {
+            attestation::runtime_measurement::canonical_digest(d)
+                .unwrap_or_else(|e| usage_error(&format!("invalid --rtmr3-extends: {e}")))
+        })
+        .collect();
+    Some(attestation::runtime_measurement::BindingPin {
+        anchor,
+        anchor_digest: digest.map(|h| parse_hex(h, &format!("{flag}-digest"))),
+        extends,
+    })
 }
 
 /// Exit for a verification error: 2 for invalid params, 3 when retrying may

@@ -69,6 +69,9 @@ or grace flags. [CLI guide](../crates/attestation-cli/README.md).
   evidence and `collateral`; do not nest the full envelope under `evidence`.
 - Read top-level `passed`; GPU results are under `result.gpu`, collateral under
   `result.collateral`. HTTP 200 alone is not acceptance.
+- Azure results and tokens, in both request shapes, list a
+  `claims.platform_data.tpm.pcrNN` value only for a PCR in the quote's signed
+  selection.
 - Retry 502 `collateral_unavailable` and 503 `overloaded` with bounded
   backoff and `Retry-After`; 400/422 are not transient collateral failures.
 - Delete `[certs]` configuration. Move NRAS URL overrides to `[nras]` as
@@ -109,6 +112,14 @@ Dstack is enabled in this harness, NVIDIA is not.
   consumers must gate on `passed()`, never on `report_data_match` alone.
 - Upgrade verifiers (library, API, WASM, CLI) before deploying provider images:
   older verifiers reject evidence that carries `event_log`.
+
+## Runtime measurement bindings
+
+New, optional: `TdxParams.rtmr3_binding` and `SnpParams.host_data_binding`
+pin a guest's [runtime measurement binding](../crates/attestation/README.md#runtime-measurement-bindings)
+(CLI `--rtmr3-anchor`, `--rtmr3-extends`, `--host-data-anchor`). Pin the guest
+image beside them. Params refuse unknown fields, so upgrade verifiers before
+sending these pins.
 
 ## TDX behavior changes
 

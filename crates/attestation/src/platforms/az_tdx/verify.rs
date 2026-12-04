@@ -37,8 +37,8 @@ impl AzTdxParams {
     }
 }
 
-/// The answer for genuine Azure TDX evidence. The vTPM PCRs and nonce are in
-/// `tdx.claims.platform_data.tpm`.
+/// The answer for genuine Azure TDX evidence. The vTPM PCRs in the quote's
+/// signed selection, and the nonce, are in `tdx.claims.platform_data.tpm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
 pub struct AzTdxResult {
@@ -426,6 +426,36 @@ mod tests {
         pcrs.get_mut(&9).unwrap()[0] ^= 1;
         let r = verify(pcrs).await;
         assert_eq!(r.pcrs_match, Some(false));
+        assert!(!r.passed());
+    }
+
+    #[tokio::test]
+    async fn the_rtmr3_binding_pin_is_a_rule() {
+        let evidence: AzTdxEvidence = serde_json::from_str(CONFOS_EVIDENCE).unwrap();
+        let verify = |rtmr3_binding| {
+            let params = AzTdxParams {
+                tdx: TdxParams {
+                    rtmr3_binding,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let evidence = evidence.clone();
+            async move {
+                crate::testing::evaluate::<AzTdx>(&evidence, &params, crate::testing::intel())
+                    .await
+                    .unwrap()
+            }
+        };
+        let r = verify(None).await;
+        assert_eq!(r.tdx.rtmr3_binding_match, None);
+        assert!(r.passed());
+        let r = verify(Some(crate::runtime_measurement::BindingPin {
+            anchor: Some(b"wrong anchor".to_vec()),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(r.tdx.rtmr3_binding_match, Some(false));
         assert!(!r.passed());
     }
 }

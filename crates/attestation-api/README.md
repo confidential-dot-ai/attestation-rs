@@ -134,8 +134,16 @@ The server additionally refuses these policies with 400:
 For JWT issuance, enable `[token]`, then request `issue_token: true`. The policy
 for the evidence's platform must contain nonempty `report_data`. A token is
 issued only on a passing result. Tokens use ES256 and include `result` and the
-serialized policy as `policy`. Default duration is 5 minutes; an empty key path
+serialized policy as `policy`. For Azure, `result.claims.platform_data.tpm`
+lists only the PCRs in the quote's signed selection; pin PCRs with
+`policies.<az-*>.pcrs`. Default duration is 5 minutes; an empty key path
 uses an ephemeral key, so configure persistence if keys must survive restart.
+
+To pin a guest's launch anchor, add `rtmr3_binding` to a TDX policy or
+`host_data_binding` to an SNP policy
+([semantics](../attestation/README.md#runtime-measurement-bindings)). Pin the
+guest image beside it (`mrtd` and the boot RTMRs, or `launch_digest`): the
+binding proves the anchor only for an image that enforces it.
 
 For SNP measurement registers, add `measurement_registers` to the `snp`
 policy ([semantics](../attestation/README.md#snp-kernel-measurement-registers));

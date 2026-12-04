@@ -387,6 +387,13 @@ pub struct TdxParams {
     /// Default: `UpToDate` only; list any other status to accept it. Must
     /// not be empty.
     pub accepted_tcb_statuses: Vec<TdxTcbStatus>,
+    /// RTMR[3] must be the anchor's seed extended with exactly these
+    /// workloads (attestation-go's `runtimemeasure` convention). Result in
+    /// [`TdxResult::rtmr3_binding_match`]. Refused on dstack, whose RTMR[3]
+    /// holds dstack's own events. RTMR[3] is guest-extendable, so pin `mrtd`
+    /// and the boot RTMRs of an image whose initrd seeds it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtmr3_binding: Option<crate::runtime_measurement::BindingPin>,
 }
 
 impl Default for TdxParams {
@@ -400,6 +407,7 @@ impl Default for TdxParams {
             rtmr2: None,
             rtmr3: None,
             allow_debug: false,
+            rtmr3_binding: None,
             accepted_tcb_statuses: vec![TdxTcbStatus::UpToDate],
         }
     }
@@ -427,6 +435,10 @@ impl TdxParams {
         for (i, rtmr) in rtmrs.into_iter().enumerate() {
             crate::utils::check_allowed_set(&format!("rtmr{i}"), rtmr.as_deref())?;
         }
+        if let Some(pin) = &self.rtmr3_binding {
+            pin.expected(PlatformType::Tdx)
+                .map_err(|e| AttestationError::InvalidParams(format!("rtmr3_binding: {e}")))?;
+        }
         Ok(())
     }
 }
@@ -453,6 +465,9 @@ pub struct TdxResult {
     /// The TCB status and any current TCB status are in `accepted_tcb_statuses`
     /// (`None` when not evaluated).
     pub tcb_status_accepted: Option<bool>,
+    /// RTMR[3] is what `rtmr3_binding` requires (`None` when not pinned).
+    #[serde(default)]
+    pub rtmr3_binding_match: Option<bool>,
 }
 
 impl TdxResult {
@@ -474,6 +489,7 @@ impl TdxResult {
             ("rtmr_match[3]", r3),
             ("crl_ok", self.crl_ok),
             ("tcb_status_accepted", self.tcb_status_accepted),
+            ("rtmr3_binding_match", self.rtmr3_binding_match),
             ("debug", Some(!self.debug || self.allow_debug)),
         ])
     }
@@ -783,6 +799,10 @@ fn quote_rules(quote: &TdxQuote, params: &TdxParams) -> TdxResult {
         crl_ok: None,
         tcb_status: None,
         tcb_status_accepted: None,
+        rtmr3_binding_match: params
+            .rtmr3_binding
+            .as_ref()
+            .map(|pin| pin.matches(PlatformType::Tdx, &body.rtmr_3)),
     }
 }
 

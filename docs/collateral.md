@@ -157,8 +157,8 @@ and quote-generation services provision material needed to make a TDX quote;
 SNP checks the VEK issuing ASK/ASVK against AMD's CRL. TDX checks the PCK chain
 against Intel CRLs, and grades the platform, the TDX module, the QE and, for a
 TDX 1.5 quote, the current platform against TCB Info and QE Identity. Azure additionally
-checks its vTPM evidence; PCR pins count only in the signed SHA-256 selection
-of a TPM2_Quote. GCP checks the measured firmware against Google's launch
+checks its vTPM evidence; PCR pins count, and results list PCR values, only in
+the signed SHA-256 selection of a TPM2_Quote. GCP checks the measured firmware against Google's launch
 endorsement; this identifies endorsed firmware, not a Google-hosted machine.
 None of these checks alone selects an approved application: pin measurements
 and bind the challenge using a policy from the relying party, not the attester.

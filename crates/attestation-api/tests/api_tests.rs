@@ -324,11 +324,39 @@ async fn policies_accept_only_an_up_to_date_tcb_unless_listed() {
 }
 
 #[tokio::test]
+async fn verify_applies_the_rtmr3_binding_pin() {
+    let (status, json) = post_verify(
+        offline_state_with(|c| c.attestation.allow_debug = true),
+        serde_json::json!({
+            "platform": "tdx",
+            "evidence": tdx_v4_evidence(),
+            "policies": { "tdx": {
+                "allow_debug": true,
+                "accepted_tcb_statuses": ["UpToDate", "OutOfDate"],
+                "report_data": tdx_v4_report_data(),
+                "rtmr3_binding": { "anchor": BASE64.encode("anchor bytes\n") },
+            } }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["result"]["tcb_status_accepted"], true, "{json}");
+    assert_eq!(json["result"]["rtmr3_binding_match"], false, "{json}");
+    assert_eq!(json["passed"], false);
+}
+
+#[tokio::test]
 async fn verify_returns_400_on_invalid_params() {
     let state = offline_state_with(|c| c.attestation.allow_debug = true);
     for tdx in [
         serde_json::json!({ "allow_debug": true, "accepted_tcb_statuses": [] }),
         serde_json::json!({ "allow_debug": true, "report_data": BASE64.encode([0u8; 65]) }),
+        serde_json::json!({ "allow_debug": true, "rtmr3_binding": { "anchor": "" } }),
+        serde_json::json!({
+            "allow_debug": true,
+            "rtmr3_binding": { "anchor": "AQI=", "extends": ["nginx:latest"] },
+        }),
     ] {
         let (status, json) = post_verify(
             state.clone(),
