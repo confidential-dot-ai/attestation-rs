@@ -80,6 +80,8 @@ Minimal JSON (illustrative challenge only; use a fresh random challenge):
 | --- | --- |
 | `tdx`, `gcp-tdx`, `az-tdx`, `dstack` | `report_data`, `init_data`, `mrtd`, `rtmr0`–`rtmr3`, `allow_debug`, `accepted_tcb_statuses` |
 | `snp`, `gcp-snp`, `az-snp` | `report_data`, `host_data`, `launch_digest`, `allow_debug`, `min_tcb`, `max_vmpl` |
+| `tdx`, `gcp-tdx`, `az-tdx` additionally | `rtmr3_binding`: [RTMR[3] anchor and workloads](#runtime-measurement-bindings) |
+| `snp`, `gcp-snp` additionally | `host_data_binding`: [HOSTDATA anchor](#runtime-measurement-bindings) |
 | `snp` additionally | `measurement_registers`: [guest kernel measurement registers](#snp-kernel-measurement-registers) |
 | `az-tdx`, `az-snp` additionally | `pcrs`: map of index 0–23 to 32-byte SHA-256 value; duplicate indices refused |
 | `nvidia_gpu` (Rust field `gpu`) | `user_nonce`, `required`, `expected_archs`, `expected_ueids`, `allowed_bindings`, `device_policy` |
@@ -108,6 +110,49 @@ optional `fmc`; on every SNP platform the reported, committed and launch TCB
 must each meet it, component by component (not an aggregate version).
 See generated rustdocs for exact field types. API adds
 [server-side policy restrictions](../attestation-api/README.md#verification-and-tokens).
+
+### Runtime measurement bindings
+
+`runtime_measurement` ports attestation-go's `runtimemeasure` conventions byte
+for byte, so either library verifies what the other's guests measure:
+
+- On TDX, the measured initrd seeds RTMR[3] with `SHA384(anchor)`
+  (`seed(anchor)` = `SHA384(0x00*48 || SHA384(anchor))`). A measurer then
+  extends one event per workload image, `SHA384("sha256:<hex>")`, and records
+  each digest in a journal first, so every image is measured exactly once.
+- On SNP, the launcher commits `SHA256(anchor)` as HOSTDATA. There are no
+  runtime extends.
+
+The anchor is the exact bytes the guest committed. A re-encoded anchor or a
+stripped trailing newline is a different anchor.
+
+Pin the binding in a policy with `rtmr3_binding` (TDX) or `host_data_binding`
+(SNP). Each takes an object with these fields:
+
+- `anchor`: the anchor bytes, base64. Set this or `anchor_digest`.
+- `anchor_digest`: SHA-384 on TDX or SHA-256 on SNP, base64.
+- `extends`: the canonical digests measured after the seed, in order. TDX
+  only, at most 4096.
+
+The pin passes only when the signed register equals that exact chain. The
+result reports it as `rtmr3_binding_match` or `host_data_binding_match`. The
+following pins are refused as `InvalidParams`:
+
+- an empty anchor;
+- an all-zero digest or the digest of the empty file;
+- a non-canonical extend;
+- extends on SNP;
+- `rtmr3_binding` on dstack, whose RTMR[3] holds dstack's own events;
+- `host_data_binding` on az-snp, whose paravisor owns HOSTDATA.
+
+A guest's journal can run ahead of its quote. To find the prefix the quote
+proves, call `runtime_measurement::match_binding_prefix` on a verified result.
+`verify_binding`, `parse_journal` and the per-mechanism `Backend`s (TDX
+RTMR[3], SNP HOSTDATA, SNP KMR) are in the same module.
+
+The `attest` feature adds the in-guest side: `Rtmr3Register` over
+`/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384` (Linux 6.16 or
+later) and `Journal`, which writes attestation-go's journal file format.
 
 ### SNP kernel measurement registers
 

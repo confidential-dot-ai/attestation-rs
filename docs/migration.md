@@ -116,6 +116,10 @@ Dstack is enabled in this harness, NVIDIA is not.
 - A TDX 1.5 quote's current platform is graded too and must also have an
   accepted status.
 - Verification requires TCB Info version 3 and QE Identity version 2.
+- New, optional: `TdxParams.rtmr3_binding` and `SnpParams.host_data_binding`
+  pin a guest's [runtime measurement binding](../crates/attestation/README.md#runtime-measurement-bindings)
+  (CLI `--rtmr3-anchor`, `--rtmr3-extends`, `--host-data-anchor`). Params
+  refuse unknown fields, so upgrade verifiers before sending these pins.
 
 ## Evidence transport and cache rollout
 

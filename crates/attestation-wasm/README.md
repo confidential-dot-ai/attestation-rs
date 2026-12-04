@@ -23,6 +23,22 @@ not `file://`. The module exports two async functions returning JSON strings:
   plus `passed`. The third argument is an array of `{url, body, issuer_chain}`
   encoded as JSON, or `"[]"` when nothing else is needed.
 
+Policies take the `rtmr3_binding` and `host_data_binding` pins
+([runtime measurement bindings](../attestation/README.md#runtime-measurement-bindings)).
+These synchronous helpers follow the same conventions. Anchors are base64,
+digest lists are JSON arrays, and register values come back as hex:
+
+- `canonical_digest(reference)` returns the `"sha256:<hex>"` form of an
+  image digest or a `name@sha256:<hex>` reference.
+- `rtmr3_expected(anchor_b64, digests_json)` and `host_data(anchor_b64)`
+  return the value a guest launched with that anchor carries.
+- `parse_journal(journal)` returns `{digests, skipped}` from a measurer's
+  journal file.
+- `verify_binding(verified_json, anchor_b64, digests_json)` and
+  `match_binding_prefix(verified_json, anchor_b64, claimed_json)` check the
+  JSON `evaluate` returned. They do not verify it again, so pass only that
+  JSON. A mismatch throws with `kind` set to `binding_mismatch`.
+
 The discovery call uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;
 a stale/low-floor verdict is not automatically a thrown error.
