@@ -94,6 +94,7 @@ own request controls; do not let untrusted evidence authorize arbitrary fetches.
 
 Verifier exceptions have a stable `kind`: `bad_request`,
 `platform_not_allowed`, `verification_failed`, or `collateral_unavailable`.
+The binding helpers add `binding_mismatch` and `not_passed`.
 Only the last indicates missing/unavailable collateral. A resolved promise is
 not acceptance: mismatches and expired/below-floor collateral are values with
 `passed: false`.

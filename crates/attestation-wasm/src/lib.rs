@@ -230,9 +230,7 @@ fn verify_binding_impl(
     let anchor = decode_b64("anchor", anchor_b64)?;
     let digests: Vec<String> = parse_json("digests", digests_json)?;
     Ok(runtime_measurement::verify_binding(
-        &verified.platform,
-        &anchor,
-        &digests,
+        &verified, &anchor, &digests,
     )?)
 }
 
@@ -261,7 +259,7 @@ fn match_binding_prefix_impl(
     let verified: Verified = parse_json("verified", verified_json)?;
     let anchor = decode_b64("anchor", anchor_b64)?;
     let claimed: Vec<String> = parse_json("claimed", claimed_json)?;
-    let k = runtime_measurement::match_binding_prefix(&verified.platform, &anchor, &claimed)?;
+    let k = runtime_measurement::match_binding_prefix(&verified, &anchor, &claimed)?;
     Ok(k as u32)
 }
 
@@ -601,6 +599,12 @@ mod tests {
             let mut failed: serde_json::Value = serde_json::from_str(&verified).unwrap();
             failed["report_data_match"] = false.into();
             let err = verify_binding_impl(&failed.to_string(), &anchor(), &digests).unwrap_err();
+            assert_eq!(err.kind, "not_passed", "{err:?}");
+            let mut stale: serde_json::Value = serde_json::from_str(&verified).unwrap();
+            stale["collateral"][0]["current"] = false.into();
+            stale["collateral"][0]["stale"] = false.into();
+            let err =
+                match_binding_prefix_impl(&stale.to_string(), &anchor(), &journal).unwrap_err();
             assert_eq!(err.kind, "not_passed", "{err:?}");
             // A journal holds canonical digests only.
             let err =

@@ -5,7 +5,7 @@ use super::binding::{binding_of, check_passed};
 use super::{
     event, extend, is_canonical, seed, Error, Family, Result, HOST_DATA_SIZE, MAX_EXTENDS, SIZE,
 };
-use crate::platform::PlatformResult;
+use crate::platform::Verified;
 use crate::types::PlatformType;
 
 /// How the anchor reaches the binding.
@@ -71,7 +71,7 @@ pub trait Backend: Sync {
     /// The binding a verified result carries. Only a result from a verifier
     /// is hardware-signed, and only a passing one is accepted
     /// ([`Error::NotPassed`]).
-    fn binding(&self, result: &PlatformResult) -> Result<Binding>;
+    fn binding(&self, result: &Verified) -> Result<Binding>;
 
     /// The binding a guest launched with `anchor` reaches after `extends`.
     fn expect(&self, anchor: Option<&[u8]>, extends: &[Extension]) -> Result<Binding>;
@@ -123,12 +123,12 @@ fn require_anchor(anchor: Option<&[u8]>) -> Result<&[u8]> {
 }
 
 /// A passing result of `family`'s evidence.
-fn require_family(result: &PlatformResult, family: Family) -> Result<()> {
+fn require_family(result: &Verified, family: Family) -> Result<()> {
     check_passed(result)?;
-    if Family::of(result.platform())? != family {
+    if Family::of(result.platform.platform())? != family {
         return Err(Error::Invalid(format!(
             "{} evidence has no {family} binding",
-            result.platform()
+            result.platform.platform()
         )));
     }
     Ok(())
@@ -146,9 +146,9 @@ impl Backend for TdxRtmr3 {
         }
     }
 
-    fn binding(&self, result: &PlatformResult) -> Result<Binding> {
+    fn binding(&self, result: &Verified) -> Result<Binding> {
         require_family(result, Family::Tdx)?;
-        let value = binding_of(result.platform(), result.claims())?;
+        let value = binding_of(result.platform.platform(), result.platform.claims())?;
         Ok(Binding::Rtmr3(value.try_into().expect("RTMR[3] width")))
     }
 
@@ -174,9 +174,9 @@ impl Backend for SnpHostData {
         }
     }
 
-    fn binding(&self, result: &PlatformResult) -> Result<Binding> {
+    fn binding(&self, result: &Verified) -> Result<Binding> {
         require_family(result, Family::Snp)?;
-        let value = binding_of(result.platform(), result.claims())?;
+        let value = binding_of(result.platform.platform(), result.platform.claims())?;
         Ok(Binding::HostData(value.try_into().expect("HOSTDATA width")))
     }
 
@@ -210,11 +210,11 @@ impl Backend for SnpKmr {
 
     /// The registers `REPORT_DATA` commits to. Only a bare-metal SNP result
     /// verified in measurement-register mode, and passing, carries them.
-    fn binding(&self, result: &PlatformResult) -> Result<Binding> {
+    fn binding(&self, result: &Verified) -> Result<Binding> {
         check_passed(result)?;
         #[allow(unreachable_patterns)]
-        match result {
-            PlatformResult::Snp(r) => r
+        match &result.platform {
+            crate::platform::PlatformResult::Snp(r) => r
                 .measurement_registers
                 .as_ref()
                 .map(|m| Binding::Registers(m.registers.clone()))

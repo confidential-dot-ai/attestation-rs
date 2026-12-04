@@ -933,7 +933,7 @@ fn backends_expect_the_free_function_values() {
 #[cfg(feature = "snp")]
 mod kmr {
     use super::*;
-    use crate::platform::{Platform, PlatformResult};
+    use crate::platform::{Platform, PlatformResult, Verified};
     use crate::platforms::snp::{evidence::SnpEvidence, Snp, SnpParams};
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
@@ -949,11 +949,11 @@ mod kmr {
 
     /// The kernel fixture verified in measurement-register mode, at a time
     /// inside its VCEK's window.
-    async fn verified(expected: Vec<[u8; SIZE]>) -> PlatformResult {
+    async fn verified(expected: Vec<[u8; SIZE]>) -> Verified {
         verified_with(Some(expected)).await
     }
 
-    async fn verified_with(expected: Option<Vec<[u8; SIZE]>>) -> PlatformResult {
+    async fn verified_with(expected: Option<Vec<[u8; SIZE]>>) -> Verified {
         const AT: i64 = 1_792_454_400;
         let report = read("kmr-full-report.bin");
         let evidence: SnpEvidence = serde_json::from_value(serde_json::json!({
@@ -974,7 +974,14 @@ mod kmr {
         )];
         let ctx = crate::context::Context::held(responses).at(AT).unwrap();
         let (collateral, _) = Snp::gather(&evidence, ctx.store(), AT).await.unwrap();
-        PlatformResult::Snp(Snp::verify(&evidence, &params, &collateral, AT).unwrap())
+        Verified {
+            platform: PlatformResult::Snp(
+                Snp::verify(&evidence, &params, &collateral, AT).unwrap(),
+            ),
+            #[cfg(feature = "nvidia-gpu")]
+            gpu: None,
+            collateral: vec![],
+        }
     }
 
     #[tokio::test]

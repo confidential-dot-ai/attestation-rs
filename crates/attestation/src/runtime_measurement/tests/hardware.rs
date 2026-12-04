@@ -70,8 +70,11 @@ async fn the_quote_verifies_and_binds_its_anchor_and_four_workloads() {
         .await
         .unwrap();
     assert!(verified.passed());
-    let result = &verified.platform;
-    assert_eq!(result.claims().platform_data["rtmr_3"], EXPECTED_RTMR3);
+    let result = &verified;
+    assert_eq!(
+        result.platform.claims().platform_data["rtmr_3"],
+        EXPECTED_RTMR3
+    );
 
     let anchor = read("anchor.pem");
     let digests = lines("digests.txt");
@@ -123,7 +126,7 @@ async fn a_result_that_did_not_pass_binds_nothing() {
     .await
     .unwrap();
     assert!(!verified.passed());
-    let result = &verified.platform;
+    let result = &verified;
     let anchor = read("anchor.pem");
     let digests = lines("digests.txt");
     let none: &[String] = &[];
@@ -137,6 +140,19 @@ async fn a_result_that_did_not_pass_binds_nothing() {
     ] {
         assert!(matches!(got, Err(Error::NotPassed)), "{got:?}");
     }
+
+    // Collateral past its grace period fails the verdict, not the platform rules.
+    let mut stale = verify(&read("evidence.json"), TdxParams::default())
+        .await
+        .unwrap();
+    assert!(stale.passed());
+    stale.collateral[0].current = false;
+    stale.collateral[0].stale = false;
+    assert!(stale.platform.passed() && !stale.passed());
+    assert!(matches!(
+        verify_binding(&stale, &anchor, &digests),
+        Err(Error::NotPassed)
+    ));
 }
 
 #[tokio::test]
