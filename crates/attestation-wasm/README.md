@@ -27,6 +27,30 @@ not `file://`. The module exports three async functions returning JSON strings:
   arguments and returns the result whether or not it passed, for reports. It
   is not an acceptance decision: read `passed`.
 
+Policies take the `rtmr3_binding` and `host_data_binding` pins
+([runtime measurement bindings](../attestation/README.md#runtime-measurement-bindings)).
+These synchronous helpers follow the same conventions. Anchors are base64,
+digest lists are JSON arrays, and register values come back as hex:
+
+- `canonical_digest(reference)` returns the `"sha256:<hex>"` form of an
+  image digest or a `name@sha256:<hex>` reference.
+- `rtmr3_expected(anchor_b64, digests_json)` and `host_data(anchor_b64)`
+  return the value a guest launched with that anchor carries.
+- `rtmr3_seed(anchor_b64)`, `rtmr3_event(digest)`, `rtmr3_extend(reg_hex, event_hex)`
+  and `rtmr3_from_digests_seeded(seed_hex, digests_json)` are the RTMR[3]
+  primitives, byte for byte as in attestation-go's `runtimemeasure`.
+- `launch_file_digest(platform, anchor_b64)` returns, in hex, the digest a
+  pin's `anchor_digest` holds in base64: SHA-384 on TDX flavours, SHA-256 on
+  SNP ones.
+- `parse_journal(journal)` returns `{digests, skipped}` from a measurer's
+  journal file.
+- `verify_binding(verified_json, anchor_b64, digests_json)`,
+  `match_binding_prefix(verified_json, anchor_b64, claimed_json)` and
+  `match_launch_file_digest_prefix(verified_json, digest_hex, claimed_json)`
+  check the JSON `verify` or `evaluate` returned. They do not verify it again,
+  so pass only that JSON. A mismatch throws with `kind` set to `binding_mismatch`, and a result
+  that did not pass throws with `not_passed`.
+
 The discovery call uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;
 a stale or below-floor piece is not `collateral_unavailable`: `verify` throws
@@ -82,9 +106,11 @@ Verifier exceptions have a stable `kind`: `bad_request`,
 `platform_not_allowed`, `policy_rejected`, `verification_failed`, or
 `collateral_unavailable`. Only the last indicates missing/unavailable
 collateral. `policy_rejected` is genuine evidence that broke a rule
-(mismatches, a TDX TCB status not accepted, expired/below-floor collateral):
-the Error carries `failures`, the rules it broke, and `result`, the whole
-verdict. `evaluate` returns that verdict instead, with `passed: false`.
+(mismatches, including a failed `rtmr3_binding` or `host_data_binding` pin, a
+TDX TCB status not accepted, expired/below-floor collateral): the Error carries
+`failures`, the rules it broke, and `result`, the whole verdict. `evaluate`
+returns that verdict instead, with `passed: false`. The binding helpers add
+`binding_mismatch` and `not_passed`.
 
 TDX accepts only an `UpToDate` TCB unless `accepted_tcb_statuses` lists more.
 

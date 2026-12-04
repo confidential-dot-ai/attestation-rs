@@ -7,7 +7,11 @@
 
 use wasm_bindgen::prelude::*;
 
-use attestation::{AttachedCollateral, AttestationError, Context, Policies, Verified, Verifier};
+use attestation::{
+    runtime_measurement, AttachedCollateral, AttestationError, Context, PlatformType, Policies,
+    Verified, Verifier,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
 /// Why a call failed. Thrown as a JS `Error` with this `kind`, named like
 /// the API's error keys:
@@ -19,6 +23,8 @@ use attestation::{AttachedCollateral, AttestationError, Context, Policies, Verif
 ///   Error also has `failures`, the rules it broke, and `result`, the whole
 ///   verdict as [`evaluate`] returns it.
 /// - `verification_failed`: the evidence, or its collateral, is not genuine.
+/// - `binding_mismatch`: a runtime-measurement binding is not the expected one.
+/// - `not_passed`: a binding was asked of a result that did not pass.
 #[derive(Debug)]
 struct Failure {
     kind: &'static str,
@@ -198,13 +204,253 @@ fn verdict(verified: &Verified) -> String {
     serde_json::to_string_pretty(&json).expect("JSON serializes")
 }
 
+impl From<runtime_measurement::Error> for Failure {
+    fn from(e: runtime_measurement::Error) -> Self {
+        let kind = match e {
+            runtime_measurement::Error::Mismatch(_) => "binding_mismatch",
+            runtime_measurement::Error::NotPassed => "not_passed",
+            _ => "bad_request",
+        };
+        Self {
+            kind,
+            message: e.to_string(),
+        }
+    }
+}
+
+fn decode_b64(name: &str, value: &str) -> Result<Vec<u8>, Failure> {
+    BASE64
+        .decode(value)
+        .map_err(|e| Failure::bad_request(format!("{name} base64: {e}")))
+}
+
+/// Lowercase hex, as claims carry register values.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(name: &str, json: &str) -> Result<T, Failure> {
+    serde_json::from_str(json).map_err(|e| Failure::bad_request(format!("{name}: {e}")))
+}
+
+/// The canonical `"sha256:<hex>"` form of an image digest or a digest-pinned
+/// reference (`name@sha256:<hex>`). Throws (`bad_request`) on a tag,
+/// uppercase hex or another algorithm.
+#[wasm_bindgen]
+pub fn canonical_digest(reference: String) -> Result<String, JsValue> {
+    Ok(runtime_measurement::canonical_digest(&reference).map_err(Failure::from)?)
+}
+
+/// The RTMR[3] value (hex) of a TDX guest launched with `anchor_b64` (the
+/// exact anchor bytes, base64) that measured `digests_json` (a JSON array of
+/// canonical digests) in order.
+#[wasm_bindgen]
+pub fn rtmr3_expected(anchor_b64: String, digests_json: String) -> Result<String, JsValue> {
+    Ok(rtmr3_expected_impl(&anchor_b64, &digests_json)?)
+}
+
+fn rtmr3_expected_impl(anchor_b64: &str, digests_json: &str) -> Result<String, Failure> {
+    let pin = runtime_measurement::BindingPin {
+        anchor: Some(decode_b64("anchor", anchor_b64)?),
+        extends: parse_json("digests", digests_json)?,
+        ..Default::default()
+    };
+    Ok(to_hex(&pin.expected(PlatformType::Tdx)?))
+}
+
+/// The SEV-SNP HOSTDATA (hex) a launcher commits for `anchor_b64`.
+#[wasm_bindgen]
+pub fn host_data(anchor_b64: String) -> Result<String, JsValue> {
+    let anchor = decode_b64("anchor", &anchor_b64)?;
+    Ok(to_hex(&runtime_measurement::host_data(&anchor)))
+}
+
+/// Lowercase hex, the inverse of [`to_hex`].
+fn from_hex(name: &str, value: &str) -> Result<Vec<u8>, Failure> {
+    if !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Failure::bad_request(format!("{name} is not lowercase hex")));
+    }
+    Ok((0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).expect("checked hex"))
+        .collect())
+}
+
+fn decode_register(name: &str, value: &str) -> Result<[u8; runtime_measurement::SIZE], Failure> {
+    from_hex(name, value)?.try_into().map_err(|_| {
+        Failure::bad_request(format!(
+            "{name} must be {} bytes",
+            runtime_measurement::SIZE
+        ))
+    })
+}
+
+/// `seed(anchor)`: RTMR[3] (hex) on a TDX guest launched with `anchor_b64`
+/// and nothing measured yet.
+#[wasm_bindgen]
+pub fn rtmr3_seed(anchor_b64: String) -> Result<String, JsValue> {
+    let anchor = decode_b64("anchor", &anchor_b64)?;
+    Ok(to_hex(&runtime_measurement::seed(&anchor)))
+}
+
+/// `event(digest)`: the event (hex) a measurer extends for one workload,
+/// SHA-384 of the canonical digest string as given.
+#[wasm_bindgen]
+pub fn rtmr3_event(canonical_digest: String) -> String {
+    to_hex(&runtime_measurement::event(&canonical_digest))
+}
+
+/// `extend(reg, event)`: the register (hex) after one extend. Both inputs
+/// are 48 bytes of hex.
+#[wasm_bindgen]
+pub fn rtmr3_extend(reg_hex: String, event_hex: String) -> Result<String, JsValue> {
+    let reg = decode_register("reg", &reg_hex)?;
+    let event = decode_register("event", &event_hex)?;
+    Ok(to_hex(&runtime_measurement::extend(&reg, &event)))
+}
+
+/// `from_digests_seeded(seed, digests)`: the register (hex) after measuring
+/// `digests_json` (a JSON array of canonical digests) in order from
+/// `seed_hex`.
+#[wasm_bindgen]
+pub fn rtmr3_from_digests_seeded(
+    seed_hex: String,
+    digests_json: String,
+) -> Result<String, JsValue> {
+    let seed = decode_register("seed", &seed_hex)?;
+    let digests: Vec<String> = parse_json("digests", &digests_json)?;
+    Ok(to_hex(&runtime_measurement::from_digests_seeded(
+        &seed, &digests,
+    )))
+}
+
+fn family(platform: &str) -> Result<runtime_measurement::Family, Failure> {
+    let platform: PlatformType = serde_json::from_value(platform.into())
+        .map_err(|e| Failure::bad_request(format!("platform: {e}")))?;
+    Ok(runtime_measurement::Family::of(platform)?)
+}
+
+/// The digest (hex) `platform`'s binding commits for the launch file
+/// `anchor_b64`: SHA-384 on TDX flavours, SHA-256 (HOSTDATA) on SNP ones.
+#[wasm_bindgen]
+pub fn launch_file_digest(platform: String, anchor_b64: String) -> Result<String, JsValue> {
+    Ok(launch_file_digest_impl(&platform, &anchor_b64)?)
+}
+
+fn launch_file_digest_impl(platform: &str, anchor_b64: &str) -> Result<String, Failure> {
+    let anchor = decode_b64("anchor", anchor_b64)?;
+    Ok(to_hex(&runtime_measurement::launch_file_digest(
+        family(platform)?,
+        &anchor,
+    )?))
+}
+
+/// Parse a runtime-measurement journal file: `{ digests, skipped }`, the
+/// canonical digests in extend order and the malformed lines skipped.
+#[wasm_bindgen]
+pub fn parse_journal(journal: String) -> Result<String, JsValue> {
+    let parsed = runtime_measurement::parse_journal(journal.as_bytes()).map_err(Failure::from)?;
+    Ok(serde_json::json!({ "digests": parsed.digests, "skipped": parsed.skipped }).to_string())
+}
+
+/// Check that the guest behind `verified_json` (what [`verify`] or
+/// [`evaluate`] returned) was launched with `anchor_b64` and measured exactly
+/// `digests_json`. Throws `binding_mismatch` when it was not. The result is
+/// read as given, not verified again: pass only what `verify` or `evaluate`
+/// returned. Prefer the `rtmr3_binding` and `host_data_binding` policy pins,
+/// which check the same thing inside `verify`.
+#[wasm_bindgen]
+pub fn verify_binding(
+    verified_json: String,
+    anchor_b64: String,
+    digests_json: String,
+) -> Result<(), JsValue> {
+    Ok(verify_binding_impl(
+        &verified_json,
+        &anchor_b64,
+        &digests_json,
+    )?)
+}
+
+fn verify_binding_impl(
+    verified_json: &str,
+    anchor_b64: &str,
+    digests_json: &str,
+) -> Result<(), Failure> {
+    let verified: Verified = parse_json("verified", verified_json)?;
+    let anchor = decode_b64("anchor", anchor_b64)?;
+    let digests: Vec<String> = parse_json("digests", digests_json)?;
+    Ok(runtime_measurement::verify_binding(
+        &verified, &anchor, &digests,
+    )?)
+}
+
+/// How many entries of `claimed_json` (the guest's journal, which may run
+/// ahead of the quote) the binding in `verified_json` proves. Throws
+/// `binding_mismatch` when no prefix matches. As for [`verify_binding`],
+/// pass only what `verify` or `evaluate` returned.
+#[wasm_bindgen]
+pub fn match_binding_prefix(
+    verified_json: String,
+    anchor_b64: String,
+    claimed_json: String,
+) -> Result<u32, JsValue> {
+    Ok(match_binding_prefix_impl(
+        &verified_json,
+        &anchor_b64,
+        &claimed_json,
+    )?)
+}
+
+fn match_binding_prefix_impl(
+    verified_json: &str,
+    anchor_b64: &str,
+    claimed_json: &str,
+) -> Result<u32, Failure> {
+    let verified: Verified = parse_json("verified", verified_json)?;
+    let anchor = decode_b64("anchor", anchor_b64)?;
+    let claimed: Vec<String> = parse_json("claimed", claimed_json)?;
+    let k = runtime_measurement::match_binding_prefix(&verified, &anchor, &claimed)?;
+    Ok(k as u32)
+}
+
+/// [`match_binding_prefix`] for a guest pinned by its anchor's
+/// [`launch_file_digest`] (hex) rather than the anchor.
+#[wasm_bindgen]
+pub fn match_launch_file_digest_prefix(
+    verified_json: String,
+    digest_hex: String,
+    claimed_json: String,
+) -> Result<u32, JsValue> {
+    Ok(match_launch_file_digest_prefix_impl(
+        &verified_json,
+        &digest_hex,
+        &claimed_json,
+    )?)
+}
+
+fn match_launch_file_digest_prefix_impl(
+    verified_json: &str,
+    digest_hex: &str,
+    claimed_json: &str,
+) -> Result<u32, Failure> {
+    let verified: Verified = parse_json("verified", verified_json)?;
+    let digest = from_hex("digest", digest_hex)?;
+    let claimed: Vec<String> = parse_json("claimed", claimed_json)?;
+    let k = runtime_measurement::match_launch_file_digest_prefix(&verified, &digest, &claimed)?;
+    Ok(k as u32)
+}
+
 // Native tests for the entry points (`cargo test -p attestation-wasm`): each
 // entry point's body lives in an `_impl` function because JsError exposes no
 // readable message off-wasm.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
     const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../attestation/test_data/");
     /// 2026-10-16T00:00:00Z: the fixture collateral is current.
@@ -462,6 +708,185 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&wasm).unwrap(),
                 lib_json
             );
+        }
+    }
+
+    /// The shared TDX RTMR[3] hardware vector, with the collateral recorded
+    /// at its capture time.
+    mod rtmr3 {
+        use super::*;
+
+        const HW: &str = "tdx-rtmr3-hw/";
+        /// 2026-12-04T09:15:19Z, the capture time.
+        const CAPTURED: i64 = 1_796_375_719;
+        const EXPECTED: &str = "7026a45a1a338edb2fdcb89baefa136bc60707d5b8088332308110b56afcaa13211079090fc49fd762359b0c4f932852";
+
+        fn lines(file: &str) -> Vec<String> {
+            String::from_utf8(read(&format!("{HW}{file}")))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn anchor() -> String {
+            BASE64.encode(read(&format!("{HW}anchor.pem")))
+        }
+
+        /// The cache files are `{ url, body, issuer_chain }`, the shape
+        /// `evaluate` takes.
+        fn collateral() -> String {
+            let dir = format!("{DATA}{HW}collateral/rs-cache/attestation");
+            let held: Vec<serde_json::Value> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    serde_json::from_slice(&std::fs::read(e.unwrap().path()).unwrap()).unwrap()
+                })
+                .collect();
+            serde_json::Value::from(held).to_string()
+        }
+
+        async fn evaluate(binding: Option<Vec<String>>) -> serde_json::Value {
+            let mut tdx = serde_json::json!({
+                "report_data": BASE64.encode(read(&format!("{HW}nonce.bin"))),
+            });
+            if let Some(extends) = binding {
+                tdx["rtmr3_binding"] =
+                    serde_json::json!({ "anchor": anchor(), "extends": extends });
+            }
+            let policies = serde_json::json!({ "tdx": tdx }).to_string();
+            let envelope = String::from_utf8(read(&format!("{HW}evidence.json"))).unwrap();
+            let json = evaluate_impl(&envelope, &policies, &collateral(), Some(CAPTURED))
+                .await
+                .unwrap();
+            serde_json::from_str(&json).unwrap()
+        }
+
+        #[tokio::test]
+        async fn the_rtmr3_binding_pin_is_a_rule() {
+            let r = evaluate(Some(lines("digests.txt"))).await;
+            assert_eq!(r["rtmr3_binding_match"], true);
+            assert_eq!(r["passed"], true);
+            let r = evaluate(Some(lines("journal.txt"))).await;
+            assert_eq!(r["rtmr3_binding_match"], false);
+            assert_eq!(r["passed"], false);
+        }
+
+        #[tokio::test]
+        async fn bindings_are_checked_on_an_evaluated_result() {
+            let verified = evaluate(None).await.to_string();
+            let digests = serde_json::to_string(&lines("digests.txt")).unwrap();
+            let journal = serde_json::to_string(&lines("journal.txt")).unwrap();
+            verify_binding_impl(&verified, &anchor(), &digests).unwrap();
+            let err = verify_binding_impl(&verified, &anchor(), &journal).unwrap_err();
+            assert_eq!(err.kind, "binding_mismatch", "{err:?}");
+            assert_eq!(
+                match_binding_prefix_impl(&verified, &anchor(), &journal).unwrap(),
+                4
+            );
+            let err = match_binding_prefix_impl(&verified, &BASE64.encode("other"), &journal)
+                .unwrap_err();
+            assert_eq!(err.kind, "binding_mismatch", "{err:?}");
+            for (verified, anchor, list) in [
+                ("{", anchor(), digests.clone()),
+                (verified.as_str(), "!".into(), digests.clone()),
+                (verified.as_str(), String::new(), digests.clone()),
+            ] {
+                let err = verify_binding_impl(verified, &anchor, &list).unwrap_err();
+                assert_eq!(err.kind, "bad_request", "{err:?}");
+            }
+            // A result that did not pass binds nothing.
+            let mut failed: serde_json::Value = serde_json::from_str(&verified).unwrap();
+            failed["report_data_match"] = false.into();
+            let err = verify_binding_impl(&failed.to_string(), &anchor(), &digests).unwrap_err();
+            assert_eq!(err.kind, "not_passed", "{err:?}");
+            let mut stale: serde_json::Value = serde_json::from_str(&verified).unwrap();
+            stale["collateral"][0]["current"] = false.into();
+            stale["collateral"][0]["stale"] = false.into();
+            let err =
+                match_binding_prefix_impl(&stale.to_string(), &anchor(), &journal).unwrap_err();
+            assert_eq!(err.kind, "not_passed", "{err:?}");
+            // A journal holds canonical digests only.
+            let err =
+                match_binding_prefix_impl(&verified, &anchor(), "[\"nginx:latest\"]").unwrap_err();
+            assert_eq!(err.kind, "bad_request", "{err:?}");
+        }
+
+        #[test]
+        fn the_conventions_match_the_hardware() {
+            let digests = serde_json::to_string(&lines("digests.txt")).unwrap();
+            assert_eq!(rtmr3_expected_impl(&anchor(), &digests).unwrap(), EXPECTED);
+            let err = rtmr3_expected_impl(&anchor(), "[\"sha256:AB\"]").unwrap_err();
+            assert_eq!(err.kind, "bad_request", "{err:?}");
+            let journal = String::from_utf8(read(&format!("{HW}journal.txt"))).unwrap();
+            let parsed: serde_json::Value =
+                serde_json::from_str(&parse_journal(journal).unwrap()).unwrap();
+            assert_eq!(parsed["digests"].as_array().unwrap().len(), 5);
+            assert_eq!(
+                canonical_digest(format!("app@{}", lines("digests.txt")[0])).unwrap(),
+                lines("digests.txt")[0]
+            );
+            assert_eq!(host_data(BASE64.encode("anchor bytes")).unwrap().len(), 64);
+        }
+
+        #[test]
+        fn the_primitives_fold_to_the_quoted_register() {
+            let seed = rtmr3_seed(anchor()).unwrap();
+            let digests = lines("digests.txt");
+            let folded = digests.iter().fold(seed.clone(), |reg, d| {
+                rtmr3_extend(reg, rtmr3_event(d.clone())).unwrap()
+            });
+            assert_eq!(folded, EXPECTED);
+            let digests_json = serde_json::to_string(&digests).unwrap();
+            assert_eq!(
+                rtmr3_from_digests_seeded(seed, digests_json).unwrap(),
+                EXPECTED
+            );
+            for (name, reg, event) in [
+                ("short register", "00".repeat(47), "00".repeat(48)),
+                ("uppercase event", "00".repeat(48), "AA".repeat(48)),
+                ("odd length", "0".repeat(95), "00".repeat(48)),
+            ] {
+                let err = decode_register("reg", &reg)
+                    .and_then(|_| decode_register("event", &event))
+                    .unwrap_err();
+                assert_eq!(err.kind, "bad_request", "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_launch_file_digest_pins_like_its_anchor() {
+            let digest = launch_file_digest_impl("tdx", &anchor()).unwrap();
+            assert_eq!(digest.len(), 96);
+            assert_eq!(
+                launch_file_digest_impl("gcp-snp", &anchor()).unwrap().len(),
+                64
+            );
+            for (name, platform, anchor) in [
+                ("dstack has no convention", "dstack", anchor()),
+                ("unknown platform", "sgx", anchor()),
+                ("empty anchor", "tdx", String::new()),
+            ] {
+                let err = launch_file_digest_impl(platform, &anchor).unwrap_err();
+                assert_eq!(err.kind, "bad_request", "{name}");
+            }
+
+            let verified = evaluate(None).await.to_string();
+            let journal = serde_json::to_string(&lines("journal.txt")).unwrap();
+            assert_eq!(
+                match_launch_file_digest_prefix_impl(&verified, &digest, &journal).unwrap(),
+                4
+            );
+            let snp_width = launch_file_digest_impl("snp", &anchor()).unwrap();
+            for (name, digest, kind) in [
+                ("wrong width", snp_width.as_str(), "bad_request"),
+                ("not hex", "zz", "bad_request"),
+                ("other anchor", &"ab".repeat(48), "binding_mismatch"),
+            ] {
+                let err =
+                    match_launch_file_digest_prefix_impl(&verified, digest, &journal).unwrap_err();
+                assert_eq!(err.kind, kind, "{name}: {err:?}");
+            }
         }
     }
 

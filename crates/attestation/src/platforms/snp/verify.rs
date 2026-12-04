@@ -82,6 +82,14 @@ pub struct SnpParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub measurement_registers: Option<Vec<[u8; 48]>>,
+    /// HOSTDATA must be the anchor's SHA-256 (attestation-go's
+    /// `runtimemeasure.HostData`); `extends` must be empty. Result in
+    /// [`SnpResult::host_data_binding_match`]. Refused on Azure, whose
+    /// paravisor owns HOSTDATA. Pin a launch digest of an image that enforces
+    /// the anchor too: HOSTDATA says what the launcher committed, not that the
+    /// guest honours it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_data_binding: Option<crate::runtime_measurement::BindingPin>,
 }
 
 impl SnpParams {
@@ -108,6 +116,10 @@ impl SnpParams {
                         .into(),
                 ));
             }
+        }
+        if let Some(pin) = &self.host_data_binding {
+            pin.expected(PlatformType::Snp)
+                .map_err(|e| AttestationError::InvalidParams(format!("host_data_binding: {e}")))?;
         }
         crate::utils::check_allowed_set("launch_digest", self.launch_digest.as_deref())
     }
@@ -147,6 +159,9 @@ pub struct SnpResult {
     /// `measurement_registers` equal the expected ones (`None` outside
     /// measurement-register mode).
     pub measurement_registers_match: Option<bool>,
+    /// HOSTDATA is what `host_data_binding` requires (`None` when not pinned).
+    #[serde(default)]
+    pub host_data_binding_match: Option<bool>,
 }
 
 impl SnpResult {
@@ -167,6 +182,7 @@ impl SnpResult {
                 "measurement_registers_match",
                 self.measurement_registers_match,
             ),
+            ("host_data_binding_match", self.host_data_binding_match),
             ("debug", Some(!self.debug || self.allow_debug)),
             ("migrate_ma", Some(!self.migrate_ma)),
             ("vmpl", Some(self.vmpl <= self.max_vmpl)),
@@ -210,6 +226,7 @@ pub fn evaluate_report(
         crl_ok,
         measurement_registers: None,
         measurement_registers_match: None,
+        host_data_binding_match: None,
     }
 }
 
@@ -443,7 +460,8 @@ pub(crate) fn vek_revoked(
 }
 
 /// Compare the report's `report_data` and HOST_DATA with the params (each
-/// zero-padded, constant-time) into `result`.
+/// zero-padded, constant-time), and HOST_DATA with the anchor pin, into
+/// `result`.
 pub fn check_report_bindings(
     result: &mut SnpResult,
     report: &AttestationReport,
@@ -459,6 +477,10 @@ pub fn check_report_bindings(
     };
     result.report_data_match = matches(params.report_data.as_deref(), &report.report_data[..])?;
     result.host_data_match = matches(params.host_data.as_deref(), &report.host_data[..])?;
+    result.host_data_binding_match = params
+        .host_data_binding
+        .as_ref()
+        .map(|pin| pin.matches(PlatformType::Snp, &report.host_data[..]));
     Ok(())
 }
 

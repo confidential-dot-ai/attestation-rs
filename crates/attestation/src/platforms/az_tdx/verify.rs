@@ -428,4 +428,34 @@ mod tests {
         assert_eq!(r.pcrs_match, Some(false));
         assert!(!r.passed());
     }
+
+    #[tokio::test]
+    async fn the_rtmr3_binding_pin_is_a_rule() {
+        let evidence: AzTdxEvidence = serde_json::from_str(CONFOS_EVIDENCE).unwrap();
+        let verify = |rtmr3_binding| {
+            let params = AzTdxParams {
+                tdx: TdxParams {
+                    rtmr3_binding,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let evidence = evidence.clone();
+            async move {
+                crate::testing::verify::<AzTdx>(&evidence, &params, crate::testing::intel())
+                    .await
+                    .unwrap()
+            }
+        };
+        let r = verify(None).await;
+        assert_eq!(r.tdx.rtmr3_binding_match, None);
+        assert!(r.passed());
+        let r = verify(Some(crate::runtime_measurement::BindingPin {
+            anchor: Some(b"wrong anchor".to_vec()),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(r.tdx.rtmr3_binding_match, Some(false));
+        assert!(!r.passed());
+    }
 }

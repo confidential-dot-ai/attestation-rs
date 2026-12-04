@@ -245,6 +245,13 @@ mod tests {
         include_bytes!("../../../test_data/gcp_tdx/endorsement-c1ee9c16.binarypb");
 
     async fn verify_endorsed(endorsement: &[u8]) -> Result<GcpSnpResult> {
+        verify_endorsed_with(endorsement, &GcpSnpParams::default()).await
+    }
+
+    async fn verify_endorsed_with(
+        endorsement: &[u8],
+        params: &GcpSnpParams,
+    ) -> Result<GcpSnpResult> {
         let envelope: serde_json::Value = serde_json::from_str(GCP_EVIDENCE).unwrap();
         let evidence: SnpEvidence = serde_json::from_value(envelope["evidence"].clone()).unwrap();
         let report = gcp_endorsement::snp_report(&evidence).unwrap();
@@ -255,7 +262,7 @@ mod tests {
         let held = (url, endorsement.to_vec(), None);
         testing::evaluate::<GcpSnp>(
             &evidence,
-            &GcpSnpParams::default(),
+            params,
             vec![testing::amd_crl(ProcessorGeneration::Milan), held],
         )
         .await
@@ -266,6 +273,25 @@ mod tests {
         let r = verify_endorsed(ENDORSEMENT).await.unwrap();
         assert_eq!(r.endorsement_match, Some(true));
         assert!(r.passed());
+    }
+
+    #[tokio::test]
+    async fn the_host_data_binding_pin_is_a_rule() {
+        let r = verify_endorsed(ENDORSEMENT).await.unwrap();
+        assert_eq!(r.snp.host_data_binding_match, None);
+        assert!(r.passed());
+        let params = GcpSnpParams {
+            snp: SnpParams {
+                host_data_binding: Some(crate::runtime_measurement::BindingPin {
+                    anchor: Some(b"wrong anchor".to_vec()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let r = verify_endorsed_with(ENDORSEMENT, &params).await.unwrap();
+        assert_eq!(r.snp.host_data_binding_match, Some(false));
+        assert!(!r.passed());
     }
 
     #[tokio::test]

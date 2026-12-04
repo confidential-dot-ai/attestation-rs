@@ -89,6 +89,26 @@ fn launch_digest_in_allowed_set_exits_zero() {
     assert_eq!(stdout_json(&out)["launch_digest_match"], true);
 }
 
+/// The Genoa report carries all-zero HOSTDATA, which no anchor's SHA-256
+/// equals, so both pin forms are applied and fail.
+#[test]
+fn a_host_data_anchor_is_applied() {
+    let anchor = std::env::temp_dir().join(format!("cli-host-data-{}", std::process::id()));
+    std::fs::write(&anchor, b"anchor bytes\n").unwrap();
+    let digest = "ab".repeat(32);
+    for args in [
+        &["--host-data-anchor", anchor.to_str().unwrap()][..],
+        &["--host-data-anchor-digest", &digest],
+    ] {
+        let out = verify(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let json = stdout_json(&out);
+        assert_eq!(json["host_data_binding_match"], false, "{args:?}");
+        assert_eq!(json["passed"], false, "{args:?}");
+    }
+    std::fs::remove_file(&anchor).ok();
+}
+
 #[test]
 fn launch_digest_mismatch_prints_result_and_exits_one() {
     let out = verify(&["--expected-launch-digest", &"aa".repeat(48)]);
