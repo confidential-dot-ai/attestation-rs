@@ -46,8 +46,8 @@ impl AzSnpParams {
     }
 }
 
-/// The answer for genuine Azure SEV-SNP evidence. The vTPM PCRs and nonce are
-/// in `snp.claims.platform_data.tpm`.
+/// The answer for genuine Azure SEV-SNP evidence. The vTPM PCRs in the quote's
+/// signed selection, and the nonce, are in `snp.claims.platform_data.tpm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
 pub struct AzSnpResult {

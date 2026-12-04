@@ -37,8 +37,8 @@ impl AzTdxParams {
     }
 }
 
-/// The answer for genuine Azure TDX evidence. The vTPM PCRs and nonce are in
-/// `tdx.claims.platform_data.tpm`.
+/// The answer for genuine Azure TDX evidence. The vTPM PCRs in the quote's
+/// signed selection, and the nonce, are in `tdx.claims.platform_data.tpm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[must_use]
 pub struct AzTdxResult {
