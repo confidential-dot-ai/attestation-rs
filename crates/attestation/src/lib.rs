@@ -58,6 +58,7 @@ pub mod context;
 pub mod error;
 pub mod platform;
 pub mod platforms;
+pub mod runtime_measurement;
 pub mod types;
 pub mod utils;
 mod verifier;

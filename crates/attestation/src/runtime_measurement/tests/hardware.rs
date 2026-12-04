@@ -1,0 +1,180 @@
+//! The TDX RTMR[3] vector from real hardware, shared byte for byte with
+//! attestation-go (`runtimemeasure/testdata/tdx-rtmr3-hw`). The guest seeded
+//! RTMR[3] from `anchor.pem`, measured the four `digests.txt` through Go's
+//! journal, took the quote, then measured a fifth: `journal.txt` runs one
+//! ahead. `manifest.json` documents every file.
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+use super::*;
+use crate::platform::Verified;
+use crate::{AttestationError, Context, Policies, TdxParams, Verifier};
+
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test_data/tdx-rtmr3-hw/");
+
+/// 2026-12-04T09:15:19Z, the capture time; the collateral is current then.
+const CAPTURED: i64 = 1_796_375_719;
+
+/// RTMR[3] in the quote: `from_digests_seeded(seed(anchor), digests.txt)`.
+const EXPECTED_RTMR3: &str = "7026a45a1a338edb2fdcb89baefa136bc60707d5b8088332308110b56afcaa13211079090fc49fd762359b0c4f932852";
+
+fn read(file: &str) -> Vec<u8> {
+    std::fs::read(format!("{DIR}{file}")).unwrap()
+}
+
+fn lines(file: &str) -> Vec<String> {
+    String::from_utf8(read(file))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Verify `evidence` offline at the capture time, with the collateral
+/// recorded then as the cache.
+async fn verify(evidence: &[u8], params: TdxParams) -> crate::Result<Verified> {
+    let ctx = Context::offline()
+        .with_cache_dir(format!("{DIR}collateral/rs-cache/attestation"))
+        .at(CAPTURED)?;
+    let policies = Policies {
+        tdx: Some(TdxParams {
+            report_data: Some(read("nonce.bin")),
+            accepted_tcb_statuses: vec![crate::TdxTcbStatus::UpToDate],
+            ..params
+        }),
+        ..Default::default()
+    };
+    Verifier::new(ctx).verify(evidence, &policies).await
+}
+
+#[test]
+fn the_vector_is_self_consistent() {
+    let captured = String::from_utf8(read("capture-time.txt")).unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339(captured.trim()).unwrap();
+    assert_eq!(at.timestamp(), CAPTURED);
+    let digests = lines("digests.txt");
+    let journal = lines("journal.txt");
+    assert_eq!((digests.len(), journal.len()), (4, 5));
+    assert_eq!(journal[..4], digests[..]);
+    assert_eq!(
+        hex::encode(from_digests_seeded(&seed(&read("anchor.pem")), &digests)),
+        EXPECTED_RTMR3
+    );
+    let parsed = parse_journal(&read("journal.txt")).unwrap();
+    assert_eq!((parsed.digests, parsed.skipped.len()), (journal, 0));
+}
+
+#[tokio::test]
+async fn the_quote_verifies_and_binds_its_anchor_and_four_workloads() {
+    let verified = verify(&read("evidence.json"), TdxParams::default())
+        .await
+        .unwrap();
+    assert!(verified.passed());
+    let result = &verified.platform;
+    assert_eq!(result.claims().platform_data["rtmr_3"], EXPECTED_RTMR3);
+
+    let anchor = read("anchor.pem");
+    let digests = lines("digests.txt");
+    let journal = lines("journal.txt");
+    verify_binding(result, &anchor, &digests).unwrap();
+    assert_eq!(
+        binding(result).unwrap(),
+        hex::decode(EXPECTED_RTMR3).unwrap()
+    );
+    let as_quoted: Vec<Extension> = digests
+        .iter()
+        .map(|d| Extension::workload(d).unwrap())
+        .collect();
+    assert_eq!(
+        TdxRtmr3.binding(result).unwrap(),
+        TdxRtmr3.expect(Some(&anchor), &as_quoted).unwrap()
+    );
+
+    // The journal ran one extend past the quote: only its prefix is proven.
+    assert!(matches!(
+        verify_binding(result, &anchor, &journal),
+        Err(Error::Mismatch(_))
+    ));
+    assert_eq!(match_binding_prefix(result, &anchor, &journal).unwrap(), 4);
+    let digest = launch_file_digest(Family::Tdx, &anchor).unwrap();
+    assert_eq!(
+        match_launch_file_digest_prefix(result, &digest, &journal).unwrap(),
+        4
+    );
+
+    let none: &[String] = &[];
+    let wrong_anchor = b"-----BEGIN PUBLIC KEY-----\nother\n-----END PUBLIC KEY-----\n";
+    assert!(verify_binding(result, wrong_anchor, &digests).is_err());
+    assert!(match_binding_prefix(result, wrong_anchor, &journal).is_err());
+    assert!(verify_binding(result, &anchor, none).is_err());
+    assert!(match_binding_prefix(result, &anchor, none).is_err());
+}
+
+#[tokio::test]
+async fn the_rtmr3_binding_pin_is_a_rule() {
+    let anchor = read("anchor.pem");
+    let pin = |anchor: &[u8], extends: Vec<String>| TdxParams {
+        rtmr3_binding: Some(BindingPin {
+            anchor: Some(anchor.to_vec()),
+            extends,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let by_digest = TdxParams {
+        rtmr3_binding: Some(BindingPin {
+            anchor_digest: Some(launch_file_digest(Family::Tdx, &anchor).unwrap()),
+            extends: lines("digests.txt"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "anchor and quoted digests",
+            pin(&anchor, lines("digests.txt")),
+            true,
+        ),
+        ("anchor digest and quoted digests", by_digest, true),
+        (
+            "the journal, one ahead",
+            pin(&anchor, lines("journal.txt")),
+            false,
+        ),
+        ("no workloads", pin(&anchor, vec![]), false),
+        (
+            "wrong anchor",
+            pin(b"wrong anchor\n", lines("digests.txt")),
+            false,
+        ),
+    ];
+    for (name, params, want) in cases {
+        let verified = verify(&read("evidence.json"), params).await.unwrap();
+        let crate::PlatformResult::Tdx(tdx) = &verified.platform else {
+            panic!("{name}: not a TDX result")
+        };
+        assert_eq!(tdx.rtmr3_binding_match, Some(want), "{name}");
+        assert_eq!(verified.passed(), want, "{name}");
+    }
+}
+
+/// RTMR[0..2] replay from the CCEL is what passing proves; a log that does
+/// not replay to the quote is not genuine.
+#[tokio::test]
+async fn a_tampered_event_log_is_refused() {
+    let mut envelope: serde_json::Value = serde_json::from_slice(&read("evidence.json")).unwrap();
+    let mut ccel = read("ccel/data_CCEL");
+    // The first crypto-agile event follows the 32-byte Spec ID header and its
+    // data; its SHA-384 digest starts 14 bytes in.
+    let header = 32 + u32::from_le_bytes(ccel[28..32].try_into().unwrap()) as usize;
+    assert_eq!(ccel[header + 12..header + 14], [0x0c, 0x00], "SHA-384");
+    ccel[header + 14] ^= 1;
+    envelope["evidence"]["cc_eventlog"] = BASE64.encode(&ccel).into();
+    let err = verify(envelope.to_string().as_bytes(), TdxParams::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AttestationError::EventlogIntegrityFailed(_)),
+        "{err}"
+    );
+}
