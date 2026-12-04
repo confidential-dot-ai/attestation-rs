@@ -139,7 +139,7 @@ pub struct SnpResult {
     /// (`None` if no minimum given).
     pub min_tcb_met: Option<bool>,
     /// The AMD CRL does not revoke the VEK's issuing ASK/ASVK (`None` only on
-    /// results not from [`Snp::verify`]).
+    /// results not from [`Snp::evaluate`]).
     pub crl_ok: Option<bool>,
     /// The guest kernel's measurement registers that `REPORT_DATA` commits to;
     /// `None` unless the result [passed](Self::passed).
@@ -152,16 +152,25 @@ pub struct SnpResult {
 impl SnpResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
-        crate::platform::all_held(&[
-            self.report_data_match,
-            self.host_data_match,
-            self.launch_digest_match,
-            self.min_tcb_met,
-            self.crl_ok,
-            self.measurement_registers_match,
-        ]) && (!self.debug || self.allow_debug)
-            && !self.migrate_ma
-            && self.vmpl <= self.max_vmpl
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
+        crate::platform::failed(&[
+            ("report_data_match", self.report_data_match),
+            ("host_data_match", self.host_data_match),
+            ("launch_digest_match", self.launch_digest_match),
+            ("min_tcb_met", self.min_tcb_met),
+            ("crl_ok", self.crl_ok),
+            (
+                "measurement_registers_match",
+                self.measurement_registers_match,
+            ),
+            ("debug", Some(!self.debug || self.allow_debug)),
+            ("migrate_ma", Some(!self.migrate_ma)),
+            ("vmpl", Some(self.vmpl <= self.max_vmpl)),
+        ])
     }
 }
 
@@ -290,7 +299,7 @@ impl Platform for Snp {
         SnpCollateralSet::gather(&report, gen, inline, store, now).await
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &SnpEvidence,
         params: &SnpParams,
         collateral: &SnpCollateralSet,
@@ -521,7 +530,7 @@ pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
 /// bundled AMD roots: the ASK/ASVK → VEK link (VLEK auto-detected from
 /// the certificate CN), the VEK validity period, and the VEK's chip-id/TCB OID
 /// cross-validation against the report. This is step 6 of
-/// [`Snp::verify`] as one unit, for callers that resolve the VEK
+/// [`Snp::evaluate`] as one unit, for callers that resolve the VEK
 /// themselves. Revocation is out of scope; use [`Snp`] for verification with
 /// AMD revocation checks.
 pub fn verify_vek_endorsement(
@@ -1209,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn a_crl_held_nowhere_is_collateral_unavailable() {
         let evidence = make_snp_evidence_with_vcek(LIVE_REPORT_V5, LIVE_VCEK_GENOA);
-        let err = testing::verify::<Snp>(&evidence, &SnpParams::default(), vec![])
+        let err = testing::evaluate::<Snp>(&evidence, &SnpParams::default(), vec![])
             .await
             .expect_err("the CRL was needed and is held nowhere");
         assert!(err.is_retryable());
@@ -1222,7 +1231,7 @@ mod tests {
         *forged.last_mut().unwrap() ^= 1;
         let evidence = make_snp_evidence_with_vcek(LIVE_REPORT_V5, &forged);
         let params = SnpParams::default();
-        assert!(testing::verify::<Snp>(&evidence, &params, crl())
+        assert!(testing::evaluate::<Snp>(&evidence, &params, crl())
             .await
             .is_err());
         // Collateral gathered for one report does not vouch for another.
@@ -1234,12 +1243,12 @@ mod tests {
         let mut other = LIVE_REPORT_V5.to_vec();
         other[0x50] ^= 1;
         let other = make_snp_evidence_with_vcek(&other, LIVE_VCEK_GENOA);
-        assert!(Snp::verify(&other, &params, &set, testing::NOW).is_err());
+        assert!(Snp::evaluate(&other, &params, &set, testing::NOW).is_err());
     }
 
     async fn verify(params: &SnpParams) -> Result<SnpResult> {
         let evidence = make_snp_evidence_with_vcek(LIVE_REPORT_V5, LIVE_VCEK_GENOA);
-        testing::verify::<Snp>(
+        testing::evaluate::<Snp>(
             &evidence,
             params,
             vec![testing::amd_crl(ProcessorGeneration::Genoa)],
@@ -1525,7 +1534,7 @@ mod tests {
                 vek: LIVE_VCEK_GENOA.to_vec(),
                 crl: genoa_crl(crl),
             };
-            Snp::verify(&evidence, &SnpParams::default(), &collateral, now_secs()).unwrap()
+            Snp::evaluate(&evidence, &SnpParams::default(), &collateral, now_secs()).unwrap()
         };
         let r = verify(amd);
         assert_eq!(r.crl_ok, Some(true));
@@ -1543,6 +1552,51 @@ mod tests {
         crl.generation = ProcessorGeneration::Genoa;
         crl.key = AmdKey::Vlek;
         assert!(vek_revoked(LIVE_VCEK_GENOA, &crl, ProcessorGeneration::Genoa).is_err());
+    }
+
+    #[test]
+    fn each_broken_rule_is_named_by_its_result_field() {
+        let report = parse_report(LIVE_REPORT_V5).unwrap();
+        let good = evaluate_report(&report, &SnpParams::default(), Some(true));
+        assert!(good.failures().is_empty());
+        type BreakRule = fn(&mut SnpResult);
+        let cases: [(&str, BreakRule); 9] = [
+            ("report_data_match", |r| r.report_data_match = Some(false)),
+            ("host_data_match", |r| r.host_data_match = Some(false)),
+            ("launch_digest_match", |r| {
+                r.launch_digest_match = Some(false)
+            }),
+            ("min_tcb_met", |r| r.min_tcb_met = Some(false)),
+            ("crl_ok", |r| r.crl_ok = Some(false)),
+            ("measurement_registers_match", |r| {
+                r.measurement_registers_match = Some(false)
+            }),
+            ("debug", |r| (r.debug, r.allow_debug) = (true, false)),
+            ("migrate_ma", |r| r.migrate_ma = true),
+            ("vmpl", |r| (r.vmpl, r.max_vmpl) = (1, 0)),
+        ];
+        for (rule, break_rule) in cases {
+            let mut broken = good.clone();
+            break_rule(&mut broken);
+            assert_eq!(broken.failures(), [rule]);
+            assert!(!broken.passed(), "{rule}");
+        }
+        #[cfg(feature = "az-snp")]
+        {
+            let az = crate::AzSnpResult {
+                snp: good.clone(),
+                pcrs_match: Some(false),
+            };
+            assert_eq!(az.failures(), ["pcrs_match"]);
+        }
+        #[cfg(feature = "gcp-snp")]
+        {
+            let gcp = crate::GcpSnpResult {
+                snp: good,
+                endorsement_match: Some(false),
+            };
+            assert_eq!(gcp.failures(), ["endorsement_match"]);
+        }
     }
 
     #[test]

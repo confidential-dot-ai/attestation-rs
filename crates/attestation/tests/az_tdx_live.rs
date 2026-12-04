@@ -17,20 +17,22 @@ use std::path::Path;
 use base64::Engine;
 
 use attestation::{
-    AzTdxParams, AzTdxResult, Context, PlatformResult, Policies, TdxParams, Verifier,
+    AzTdxParams, AzTdxResult, Context, PlatformResult, Policies, TdxParams, TdxTcbStatus, Verifier,
 };
 
 fn nonce_params(nonce: &[u8]) -> AzTdxParams {
     AzTdxParams {
         tdx: TdxParams {
             report_data: Some(nonce.to_vec()),
+            // These tests check the nonce; Azure hosts are regraded over time.
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         },
         ..Default::default()
     }
 }
 
-/// Verify as az-tdx through the public verifier, collateral from the vendors.
+/// Evaluate as az-tdx through the public verifier, collateral from the vendors.
 async fn verify(
     evidence: &attestation::platforms::az_tdx::evidence::AzTdxEvidence,
     params: &AzTdxParams,
@@ -41,7 +43,7 @@ async fn verify(
         ..Policies::default()
     };
     let verified = Verifier::new(Context::new())
-        .verify(envelope.to_string().as_bytes(), &policies)
+        .evaluate(envelope.to_string().as_bytes(), &policies)
         .await?;
     match verified.platform {
         PlatformResult::AzTdx(r) => Ok(r),
@@ -463,13 +465,13 @@ async fn test_az_tdx_top_level_api_wrong_nonce_fails() {
         az_tdx: Some(nonce_params(b"completely-different")),
         ..Default::default()
     };
-    let verified = attestation::verify(&evidence_json, &policies)
+    let err = attestation::verify(&evidence_json, &policies)
         .await
-        .expect("a wrong nonce is a value, not an error");
-
+        .expect_err("verify() with wrong nonce must not pass");
     assert!(
-        !verified.passed(),
-        "verify() with wrong nonce must not pass"
+        matches!(err, attestation::AttestationError::PolicyRejected { ref failures, .. }
+            if failures.contains(&"report_data_match".to_string())),
+        "{err}"
     );
 }
 

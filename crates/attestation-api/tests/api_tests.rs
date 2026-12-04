@@ -59,6 +59,7 @@ fn held_in(ctx: attestation::Context, endorsement: Option<&[u8]>) -> attestation
     };
     let mrtd = hex::decode("c1ee9c16e3afc506cfe042c5b846a368528f3b37618eafb27469bc114cf914e9222c91618470e7f2b28ac360968270a5").unwrap();
     let mut held = vec![
+        tcb_info("00a06d080000"),
         tcb_info("50806f000000"),
         tcb_info("00806f050000"),
         held(QeIdentity::url(&()), "td_qe_identity.json", signing),
@@ -289,7 +290,8 @@ async fn verify_passes_the_tdx_fixture_offline() {
         serde_json::json!({
             "platform": "tdx",
             "evidence": tdx_v4_evidence(),
-            "policies": { "tdx": { "allow_debug": true, "report_data": tdx_v4_report_data() } }
+            "policies": { "tdx": { "allow_debug": true, "report_data": tdx_v4_report_data(),
+                "accepted_tcb_statuses": ["UpToDate", "OutOfDate"] } }
         }),
     )
     .await;
@@ -297,6 +299,28 @@ async fn verify_passes_the_tdx_fixture_offline() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["passed"], true);
     assert!(json.get("token").is_none());
+}
+
+#[tokio::test]
+async fn policies_accept_only_an_up_to_date_tcb_unless_listed() {
+    let post = |tdx: serde_json::Value| {
+        let body =
+            json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "policies": { "tdx": tdx } });
+        post_verify(
+            offline_state_with(|c| c.attestation.allow_debug = true),
+            body,
+        )
+    };
+    let (status, json) = post(json!({ "allow_debug": true })).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["passed"], false);
+    assert_eq!(json["result"]["tcb_status_accepted"], false);
+    assert_eq!(json["result"]["tcb_status"]["tcb_status"], "OutOfDate");
+
+    let listed = json!({ "allow_debug": true, "accepted_tcb_statuses": ["UpToDate", "OutOfDate"] });
+    let (status, json) = post(listed).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["passed"], true);
 }
 
 #[tokio::test]
@@ -433,7 +457,8 @@ async fn token_carries_the_policy_it_was_issued_under() {
         serde_json::json!({
             "platform": "tdx",
             "evidence": tdx_v4_evidence(),
-            "policies": { "tdx": { "allow_debug": true, "report_data": tdx_v4_report_data() } },
+            "policies": { "tdx": { "allow_debug": true, "report_data": tdx_v4_report_data(),
+                "accepted_tcb_statuses": ["UpToDate", "OutOfDate"] } },
             "issue_token": true
         }),
     )
@@ -455,7 +480,7 @@ async fn token_carries_the_policy_it_was_issued_under() {
     assert_eq!(policy["allow_debug"], true);
     assert_eq!(
         policy["accepted_tcb_statuses"],
-        serde_json::to_value(attestation::TdxParams::default().accepted_tcb_statuses).unwrap()
+        json!(["UpToDate", "OutOfDate"])
     );
 }
 
@@ -720,7 +745,7 @@ async fn the_answer_is_the_librarys() {
         ..Default::default()
     };
     let lib = held_verifier(GCP_ENDORSEMENT)
-        .verify(envelope.to_string().as_bytes(), &policies)
+        .evaluate(envelope.to_string().as_bytes(), &policies)
         .await
         .unwrap();
     assert_eq!(json["result"], serde_json::to_value(&lib).unwrap());
@@ -1287,10 +1312,17 @@ async fn live_vendor_attest_then_verify_roundtrip() {
 
     // Step 2: Verify
     let app = build_api_router(state);
+    // This checks the round trip, on hosts whatever their TCB grade.
+    let platform_name = platform.as_str().unwrap();
+    let policy = if platform_name.ends_with("tdx") {
+        json!({ "accepted_tcb_statuses": attestation::TdxTcbStatus::VALID })
+    } else {
+        json!({})
+    };
     let verify_body = serde_json::json!({
         "platform": platform,
         "evidence": evidence,
-        "policies": { platform.as_str().unwrap(): {} }
+        "policies": { platform_name: policy }
     });
 
     let resp = app
@@ -1547,23 +1579,51 @@ async fn slow_headers_are_cut_off_and_connections_past_the_cap_wait() {
 
 // --- The v0.6.0 `params` contract ---
 
-/// The TDX fixture's pins in the v0.6.0 request shape, all of them correct.
-fn tdx_v4_params() -> serde_json::Value {
-    let pin = |at: usize| BASE64.encode(&TDX_V4_QUOTE[at..at + 48]);
-    json!({ "allow_debug": true, "expected_report_data": tdx_v4_report_data(),
+/// A TDX quote whose TCB is UpToDate at the held collateral's time.
+const TDX_UP_TO_DATE_QUOTE: &[u8] =
+    include_bytes!("../../attestation/test_data/tdx_quote_00a06d080000.dat");
+
+/// `quote`'s pins in the v0.6.0 request shape, all of them correct.
+fn tdx_params_of(quote: &[u8]) -> serde_json::Value {
+    let pin = |at: usize| BASE64.encode(&quote[at..at + 48]);
+    json!({ "allow_debug": true, "expected_report_data": BASE64.encode(&quote[568..632]),
         "expected_init_data_hash": pin(232), "expected_mrtd": pin(184), "expected_rtmr0": pin(376),
         "expected_rtmr1": pin(424), "expected_rtmr2": pin(472), "expected_rtmr3": pin(520) })
 }
 
-async fn post_tdx_params(params: serde_json::Value) -> (StatusCode, serde_json::Value) {
+fn tdx_v4_params() -> serde_json::Value {
+    tdx_params_of(TDX_V4_QUOTE)
+}
+
+async fn post_params_for(
+    quote: &[u8],
+    params: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
     let state = offline_state_with(|c| c.attestation.allow_debug = true);
-    let body = json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "params": params });
+    let evidence = json!({ "quote": BASE64.encode(quote) });
+    let body = json!({ "platform": "tdx", "evidence": evidence, "params": params });
     post_verify(state, body).await
+}
+
+async fn post_tdx_params(params: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    post_params_for(TDX_V4_QUOTE, params).await
+}
+
+/// The v0.6.0 shape cannot list TCB statuses, so it accepts only UpToDate.
+#[tokio::test]
+async fn params_accept_only_an_up_to_date_tcb() {
+    let (status, json) = post_tdx_params(tdx_v4_params()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(
+        json["message"],
+        "verification failed: the TCB status is not accepted"
+    );
 }
 
 #[tokio::test]
 async fn params_get_the_v0_6_0_answer_from_the_same_verifier() {
-    let (status, json) = post_tdx_params(tdx_v4_params()).await;
+    let quote = TDX_UP_TO_DATE_QUOTE;
+    let (status, json) = post_params_for(quote, tdx_params_of(quote)).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json.as_object().unwrap().len(), 1, "{json}");
     let result = &json["result"];
@@ -1581,11 +1641,12 @@ async fn params_get_the_v0_6_0_answer_from_the_same_verifier() {
         assert_eq!(result[held], true, "{held}");
     }
     assert_eq!(result["platform"], "tdx");
-    assert_eq!(result["tcb_status"]["tcb_status"], "OutOfDate");
+    assert_eq!(result["tcb_status"]["tcb_status"], "UpToDate");
 
     let state = offline_state_with(|c| c.attestation.allow_debug = true);
     let policies = json!({ "tdx": { "allow_debug": true } });
-    let body = json!({ "platform": "tdx", "evidence": tdx_v4_evidence(), "policies": policies });
+    let evidence = json!({ "quote": BASE64.encode(quote) });
+    let body = json!({ "platform": "tdx", "evidence": evidence, "policies": policies });
     let (_, current) = post_verify(state, body).await;
     assert_eq!(result["claims"], current["result"]["claims"]);
     assert_eq!(result["tcb_status"], current["result"]["tcb_status"]);
@@ -1594,7 +1655,7 @@ async fn params_get_the_v0_6_0_answer_from_the_same_verifier() {
 #[tokio::test]
 async fn params_that_do_not_hold_are_a_422_not_a_result() {
     let wrong = BASE64.encode([0x5au8; 48]);
-    let mut cases = vec![("allow_debug", json!(false))];
+    let mut cases = Vec::new();
     for pin in [
         "expected_report_data",
         "expected_init_data_hash",
@@ -1612,14 +1673,26 @@ async fn params_that_do_not_hold_are_a_422_not_a_result() {
         json!({ "bootloader": 0, "tee": 0, "snp": 0, "microcode": 0 }),
     ));
     cases.push(("nvidia_gpu_required", json!(true)));
+    let quote = TDX_UP_TO_DATE_QUOTE;
+    let (status, json) = post_params_for(quote, tdx_params_of(quote)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
     for (name, value) in cases {
-        let mut params = tdx_v4_params();
+        let mut params = tdx_params_of(quote);
         params[name] = value;
-        let (status, json) = post_tdx_params(params).await;
+        let (status, json) = post_params_for(quote, params).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {json}");
         assert_eq!(json["error"], "verification_failed", "{name}");
         assert!(json.get("result").is_none(), "{name}");
     }
+    // Only the v4 fixture is a debug TD.
+    let mut params = tdx_v4_params();
+    params["allow_debug"] = json!(false);
+    let (status, json) = post_tdx_params(params).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert!(json["message"]
+        .as_str()
+        .unwrap()
+        .contains("debug is enabled"));
 }
 
 #[tokio::test]

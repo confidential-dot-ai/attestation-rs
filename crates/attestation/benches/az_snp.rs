@@ -1,7 +1,7 @@
 use base64::Engine;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
-use attestation::platforms::az_snp::verify::verify_report;
+use attestation::platforms::az_snp::verify::evaluate_report;
 use attestation::AzSnpParams;
 
 static AZ_SNP_HCL_REPORT: &[u8] = include_bytes!("../test_data/az_snp/hcl-report.bin");
@@ -124,7 +124,7 @@ fn bench_full_pipeline(c: &mut Criterion) {
 
     c.bench_function("az_snp/full_pipeline", |b| {
         b.iter(|| {
-            let result = verify_report(black_box(&evidence), black_box(&params), now).unwrap();
+            let result = evaluate_report(black_box(&evidence), black_box(&params), now).unwrap();
             black_box(&result.result);
         });
     });
@@ -140,7 +140,7 @@ fn bench_full_pipeline_live(c: &mut Criterion) {
 
     c.bench_function("az_snp/full_pipeline_live", |b| {
         b.iter(|| {
-            let result = verify_report(black_box(&evidence), black_box(&params), now).unwrap();
+            let result = evaluate_report(black_box(&evidence), black_box(&params), now).unwrap();
             black_box(&result.result);
         });
     });

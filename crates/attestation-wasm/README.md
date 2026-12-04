@@ -15,17 +15,22 @@ wasm-pack build --target web --release
 ```
 
 Serve `pkg/attestation_wasm.js` and `pkg/attestation_wasm_bg.wasm` over HTTP,
-not `file://`. The module exports two async functions returning JSON strings:
+not `file://`. The module exports three async functions returning JSON strings:
 
 - `collateral_needed(envelope_json)` lists vendor URLs missing from the evidence
   or needing replacement under default policies/floors.
-- `evaluate(envelope_json, policies_json, collateral_json)` returns the result
-  plus `passed`. The third argument is an array of `{url, body, issuer_chain}`
-  encoded as JSON, or `"[]"` when nothing else is needed.
+- `verify(envelope_json, policies_json, collateral_json)` returns the result,
+  with `passed: true`, only when every rule held, and throws otherwise. The
+  third argument is an array of `{url, body, issuer_chain}` encoded as JSON, or
+  `"[]"` when nothing else is needed.
+- `evaluate(envelope_json, policies_json, collateral_json)` takes the same
+  arguments and returns the result whether or not it passed, for reports. It
+  is not an acceptance decision: read `passed`.
 
 The discovery call uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;
-a stale/low-floor verdict is not automatically a thrown error.
+a stale or below-floor piece is not `collateral_unavailable`: `verify` throws
+`policy_rejected` and `evaluate` returns `passed: false`.
 
 ## Browser integration
 
@@ -35,7 +40,7 @@ vendor URLs as collateral identities while fetching through the cache. Do not
 ship a private site-wide cache key in a public browser application.
 
 ```js
-import init, { collateral_needed, evaluate } from './pkg/attestation_wasm.js';
+import init, { collateral_needed, verify } from './pkg/attestation_wasm.js';
 await init();
 
 async function verifyEnvelope(envelope, policies, cacheBase, bearerKey) {
@@ -60,11 +65,9 @@ async function verifyEnvelope(envelope, policies, cacheBase, bearerKey) {
     collateral.push({ url, body: btoa(binary),
       issuer_chain: chain ? decodeURIComponent(chain) : undefined });
   }
-  const result = JSON.parse(await evaluate(
+  return JSON.parse(await verify(
     envelope, JSON.stringify(policies), JSON.stringify(collateral),
   ));
-  if (!result.passed) throw new Error('attestation policy or freshness failed');
-  return result;
 }
 ```
 
@@ -76,10 +79,14 @@ wrapper are separate from verifier exceptions. Apply bounded retry and your
 own request controls; do not let untrusted evidence authorize arbitrary fetches.
 
 Verifier exceptions have a stable `kind`: `bad_request`,
-`platform_not_allowed`, `verification_failed`, or `collateral_unavailable`.
-Only the last indicates missing/unavailable collateral. A resolved promise is
-not acceptance: mismatches and expired/below-floor collateral are values with
-`passed: false`.
+`platform_not_allowed`, `policy_rejected`, `verification_failed`, or
+`collateral_unavailable`. Only the last indicates missing/unavailable
+collateral. `policy_rejected` is genuine evidence that broke a rule
+(mismatches, a TDX TCB status not accepted, expired/below-floor collateral):
+the Error carries `failures`, the rules it broke, and `result`, the whole
+verdict. `evaluate` returns that verdict instead, with `passed: false`.
+
+TDX accepts only an `UpToDate` TCB unless `accepted_tcb_statuses` lists more.
 
 ## Node example and tests
 

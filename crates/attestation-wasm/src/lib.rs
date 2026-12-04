@@ -1,12 +1,13 @@
 //! The verifier for browsers and other JS runtimes. Evidence normally
 //! carries its own collateral, which is used first. WASM does no network or
 //! disk I/O, so for anything the evidence lacks the caller fetches the vendor
-//! URLs [`collateral_needed`] lists and hands the responses to [`evaluate`],
-//! which verifies each piece exactly as the native verifier does.
+//! URLs [`collateral_needed`] lists and hands the responses to [`verify`] (or
+//! [`evaluate`]), which verifies each piece exactly as the native verifier
+//! does.
 
 use wasm_bindgen::prelude::*;
 
-use attestation::{AttachedCollateral, AttestationError, Context, Policies, Verifier};
+use attestation::{AttachedCollateral, AttestationError, Context, Policies, Verified, Verifier};
 
 /// Why a call failed. Thrown as a JS `Error` with this `kind`, named like
 /// the API's error keys:
@@ -14,11 +15,17 @@ use attestation::{AttachedCollateral, AttestationError, Context, Policies, Verif
 ///   retry.
 /// - `bad_request`: the call's arguments or params cannot be applied.
 /// - `platform_not_allowed`: the evidence is for a platform not accepted.
+/// - `policy_rejected`: genuine evidence broke a rule ([`verify`] only). The
+///   Error also has `failures`, the rules it broke, and `result`, the whole
+///   verdict as [`evaluate`] returns it.
 /// - `verification_failed`: the evidence, or its collateral, is not genuine.
 #[derive(Debug)]
 struct Failure {
     kind: &'static str,
     message: String,
+    failures: Vec<String>,
+    /// The verdict JSON, for `policy_rejected`.
+    result: Option<String>,
 }
 
 impl Failure {
@@ -26,13 +33,24 @@ impl Failure {
         Self {
             kind: "bad_request",
             message,
+            failures: Vec::new(),
+            result: None,
         }
     }
 }
 
 impl From<AttestationError> for Failure {
     fn from(e: AttestationError) -> Self {
-        let kind = match &e {
+        let message = e.to_string();
+        let kind = match e {
+            AttestationError::PolicyRejected { verified, failures } => {
+                return Self {
+                    kind: "policy_rejected",
+                    message,
+                    failures,
+                    result: Some(verdict(&verified)),
+                }
+            }
             _ if e.is_retryable() => "collateral_unavailable",
             _ if e.is_invalid_params() => "bad_request",
             AttestationError::PlatformNotAllowed(_) => "platform_not_allowed",
@@ -40,7 +58,9 @@ impl From<AttestationError> for Failure {
         };
         Self {
             kind,
-            message: e.to_string(),
+            message,
+            failures: Vec::new(),
+            result: None,
         }
     }
 }
@@ -48,15 +68,27 @@ impl From<AttestationError> for Failure {
 impl From<Failure> for JsValue {
     fn from(f: Failure) -> Self {
         let error = js_sys::Error::new(&f.message);
-        js_sys::Reflect::set(&error, &"kind".into(), &f.kind.into())
-            .expect("setting a property on a new Error");
+        let set = |key: &str, value: &JsValue| {
+            js_sys::Reflect::set(&error, &key.into(), value)
+                .expect("setting a property on a new Error");
+        };
+        set("kind", &f.kind.into());
+        if let Some(result) = &f.result {
+            let failures: js_sys::Array = f.failures.iter().map(JsValue::from).collect();
+            set("failures", &failures);
+            set(
+                "result",
+                &js_sys::JSON::parse(result).expect("verdicts are JSON"),
+            );
+        }
         error.into()
     }
 }
 
 /// The vendor URLs to fetch to verify `envelope_json` (an `{ platform,
 /// evidence }` envelope), as a JSON array of strings. Fetch each and pass the
-/// responses to [`evaluate`] as `{ url, body (base64), issuer_chain }`.
+/// responses to [`verify`] or [`evaluate`] as `{ url, body (base64),
+/// issuer_chain }`.
 ///
 /// Evidence that is malformed or not genuine throws a JS Error with `kind`: it
 /// never names collateral to fetch. The exception is SNP evidence without a
@@ -69,7 +101,7 @@ pub async fn collateral_needed(envelope_json: String) -> Result<String, JsValue>
 async fn collateral_needed_impl(envelope_json: &str) -> Result<String, Failure> {
     let verifier = Verifier::new(Context::held([]));
     match verifier
-        .verify(envelope_json.as_bytes(), &Policies::all())
+        .evaluate(envelope_json.as_bytes(), &Policies::all())
         .await
     {
         Err(e) if !e.is_retryable() => return Err(e.into()),
@@ -79,8 +111,8 @@ async fn collateral_needed_impl(envelope_json: &str) -> Result<String, Failure> 
     Ok(serde_json::to_string(&needed).expect("URLs serialize"))
 }
 
-/// Evaluate attestation evidence from a self-describing envelope with the
-/// collateral the caller fetched.
+/// Verify attestation evidence from a self-describing envelope with the
+/// collateral the caller fetched, and accept it only if every rule held.
 ///
 /// - `envelope_json`: `{ platform, evidence }` envelope JSON
 /// - `policies_json`: the accepted platforms and their params, in the shape
@@ -89,11 +121,25 @@ async fn collateral_needed_impl(envelope_json: &str) -> Result<String, Failure> 
 /// - `collateral_json`: the responses for the URLs [`collateral_needed`]
 ///   listed
 ///
-/// Returns the `Verified` result as JSON with `passed`. Throws a JS Error
-/// with `kind` when the evidence cannot be evaluated: malformed, not
-/// genuine, platform not accepted, invalid params, needed collateral
-/// missing, or collateral that is not the vendor's. Mismatches, policy
-/// flags and expired collateral are values: read `passed`.
+/// Returns the `Verified` result as JSON, with `passed` true. Throws a JS
+/// Error with `kind` otherwise: `policy_rejected` for genuine evidence that
+/// broke a rule (a mismatch, a policy flag, expired collateral), with its
+/// `failures` and `result`; else as [`evaluate`] throws.
+#[wasm_bindgen]
+pub async fn verify(
+    envelope_json: String,
+    policies_json: String,
+    collateral_json: String,
+) -> Result<String, JsValue> {
+    Ok(verify_impl(&envelope_json, &policies_json, &collateral_json, None).await?)
+}
+
+/// As [`verify`], but genuine evidence that broke a rule is a result with
+/// `passed` false, not an error: for reports, not an acceptance decision.
+///
+/// Throws a JS Error with `kind` when the evidence cannot be evaluated:
+/// malformed, not genuine, platform not accepted, invalid params, needed
+/// collateral missing, or collateral that is not the vendor's.
 #[wasm_bindgen]
 pub async fn evaluate(
     envelope_json: String,
@@ -104,12 +150,32 @@ pub async fn evaluate(
 }
 
 /// `now` fixes the evaluation time (Unix seconds); `None` is the clock.
+async fn verify_impl(
+    envelope_json: &str,
+    policies_json: &str,
+    collateral_json: &str,
+    now: Option<i64>,
+) -> Result<String, Failure> {
+    let verified = evaluated(envelope_json, policies_json, collateral_json, now).await?;
+    Ok(verdict(&verified.accept()?))
+}
+
 async fn evaluate_impl(
     envelope_json: &str,
     policies_json: &str,
     collateral_json: &str,
     now: Option<i64>,
 ) -> Result<String, Failure> {
+    let verified = evaluated(envelope_json, policies_json, collateral_json, now).await?;
+    Ok(verdict(&verified))
+}
+
+async fn evaluated(
+    envelope_json: &str,
+    policies_json: &str,
+    collateral_json: &str,
+    now: Option<i64>,
+) -> Result<Verified, Failure> {
     let policies: Policies = serde_json::from_str(policies_json)
         .map_err(|e| Failure::bad_request(format!("policies deserialize: {e}")))?;
     let held: Vec<AttachedCollateral> = serde_json::from_str(collateral_json)
@@ -119,12 +185,17 @@ async fn evaluate_impl(
         Some(t) => ctx.at(t)?,
         None => ctx,
     };
-    let verified = Verifier::new(ctx)
-        .verify(envelope_json.as_bytes(), &policies)
-        .await?;
-    let mut json = serde_json::to_value(&verified).expect("verdicts serialize");
+    let verifier = Verifier::new(ctx);
+    Ok(verifier
+        .evaluate(envelope_json.as_bytes(), &policies)
+        .await?)
+}
+
+/// `verified` as JSON, with `passed`.
+fn verdict(verified: &Verified) -> String {
+    let mut json = serde_json::to_value(verified).expect("verdicts serialize");
     json["passed"] = verified.passed().into();
-    Ok(serde_json::to_string_pretty(&json).expect("JSON serializes"))
+    serde_json::to_string_pretty(&json).expect("JSON serializes")
 }
 
 // Native tests for the entry points (`cargo test -p attestation-wasm`): each
@@ -320,16 +391,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rules_are_values() {
+    async fn evaluate_answers_broken_rules_as_values_and_verify_throws() {
         let policies = serde_json::json!({
             "tdx": { "rtmr3": BASE64.encode([0; 48]), "report_data": BASE64.encode("another nonce") },
-        });
-        let r = evaluate(&tdx_envelope(), &policies.to_string())
-            .await
-            .unwrap();
+        })
+        .to_string();
+        let r = evaluate(&tdx_envelope(), &policies).await.unwrap();
         assert_eq!(r["passed"], false);
         assert_eq!(r["rtmr_match"][3], false);
         assert_eq!(r["report_data_match"], false);
+
+        let collateral = fetch(&tdx_envelope()).await;
+        let err = verify_impl(&tdx_envelope(), &policies, &collateral, Some(NOW))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "policy_rejected", "{err:?}");
+        assert_eq!(err.failures, ["report_data_match", "rtmr_match[3]"]);
+        let result: serde_json::Value = serde_json::from_str(&err.result.unwrap()).unwrap();
+        assert_eq!(result, r);
+    }
+
+    #[tokio::test]
+    async fn verify_answers_as_evaluate_when_every_rule_held() {
+        for (envelope, platform) in [(tdx_envelope(), "tdx"), (snp_envelope(), "snp")] {
+            let (collateral, policies) = (fetch(&envelope).await, request(platform));
+            let verified = verify_impl(&envelope, &policies, &collateral, Some(NOW));
+            let evaluated = evaluate_impl(&envelope, &policies, &collateral, Some(NOW));
+            assert_eq!(verified.await.unwrap(), evaluated.await.unwrap());
+        }
     }
 
     #[tokio::test]
@@ -364,7 +453,7 @@ mod tests {
                 .unwrap();
             let policies = serde_json::from_str(&request(platform)).unwrap();
             let lib = Verifier::new(ctx)
-                .verify(envelope.as_bytes(), &policies)
+                .evaluate(envelope.as_bytes(), &policies)
                 .await
                 .unwrap();
             let mut lib_json = serde_json::to_value(&lib).unwrap();

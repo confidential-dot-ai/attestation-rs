@@ -53,9 +53,9 @@ attestation-cli verify --platform tdx --expected-report-data "$NONCE_HEX" --expe
 
 `--platform` takes `snp`, `tdx`, `az-snp`, `az-tdx`, `gcp-snp` or `gcp-tdx`
 and is repeatable. Without it, platform-specific pins determine the
-accepted intersection: MRTD/RTMR pins accept TDX variants, launch-digest pins
-accept SNP variants, PCR pins accept Azure variants, and `--expected-mr`
-accepts bare-metal SNP. No platform and no
+accepted intersection: MRTD/RTMR pins and `--accept-tcb-status` accept TDX
+variants, launch-digest pins accept SNP variants, PCR pins accept Azure
+variants, and `--expected-mr` accepts bare-metal SNP. No platform and no
 platform-specific pins is exit 2; the evidence tag never chooses your policy.
 A pin irrelevant to an explicitly accepted platform is also exit 2.
 
@@ -65,6 +65,11 @@ A pin irrelevant to an explicitly accepted platform is also exit 2.
 index only once. `--expected-init-data` pins TDX MRCONFIGID, SNP HOST_DATA or
 Azure PCR[8] init-data hash. See [Policies](../attestation/README.md#policies)
 for defaults and platform semantics.
+
+TDX accepts only an `UpToDate` TCB. `--accept-tcb-status STATUS` also accepts
+`STATUS`, an Intel status name such as `OutOfDate` or `SWHardeningNeeded`
+(exact case); repeat it for more. It applies to the accepted TDX platforms and
+needs at least one.
 
 GPU verification uses `--nvidia-gpu-user-nonce HEX`; if CPU report data is not
 pinned explicitly it is set to that nonce. Add `--nvidia-gpu-required` to

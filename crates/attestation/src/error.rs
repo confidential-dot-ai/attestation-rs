@@ -91,6 +91,16 @@ pub enum AttestationError {
     #[error("TCB version mismatch: {0}")]
     TcbMismatch(String),
 
+    /// Genuine evidence that broke a rule of the caller's policy, from a
+    /// `verify` function. `verified` is the whole answer, for display; it is
+    /// not accepted.
+    #[error("policy rejected: {}", .failures.join(", "))]
+    PolicyRejected {
+        verified: Box<crate::Verified>,
+        /// The rules that did not hold, as [`crate::Verified::failures`].
+        failures: Vec<String>,
+    },
+
     #[error("evidence too large: {size} bytes exceeds maximum {max} bytes")]
     EvidenceTooLarge { size: usize, max: usize },
 

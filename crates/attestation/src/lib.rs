@@ -21,7 +21,7 @@
 //! use attestation::{Policies, TdxParams};
 //!
 //! async fn check(evidence: &[u8], nonce: &[u8], mrtd: [u8; 48])
-//!     -> attestation::Result<bool>
+//!     -> attestation::Result<attestation::Verified>
 //! {
 //!     let policies = Policies {
 //!         tdx: Some(TdxParams {
@@ -31,16 +31,19 @@
 //!         }),
 //!         ..Default::default()
 //!     };
-//!     Ok(attestation::verify(evidence, &policies).await?.passed())
+//!     attestation::verify(evidence, &policies).await
 //! }
 //! # }
 //! ```
 //!
-//! An `Err` means the evidence could not be verified (malformed, not
-//! genuine, platform not allowed, invalid params) or collateral could not be
-//! fetched ([`AttestationError::CollateralUnavailable`], retryable). A genuine
-//! answer the caller may not like — a mismatch, debug, a low TCB — is a value
-//! in the result; `passed()` is true only when every rule held.
+//! `Ok` means the evidence is genuine and every rule held. An `Err` means it
+//! could not be verified (malformed, not genuine, platform not allowed,
+//! invalid params), collateral could not be fetched
+//! ([`AttestationError::CollateralUnavailable`], retryable), or it broke a
+//! rule — a mismatch, debug, a TCB status not accepted
+//! ([`AttestationError::PolicyRejected`], carrying the result and the rules
+//! it broke). [`Verifier::evaluate`] returns that result as a value instead,
+//! for reports.
 //!
 //! **Attester** (inside TEE, with `attest` feature):
 //! ```rust,ignore
@@ -102,10 +105,11 @@ pub use platforms::tdx::attest::TdxQuoteMethod;
 pub use platforms::tdx::{verify::check_selected_tdx_collateral, Tdx, TdxParams, TdxResult};
 pub use types::*;
 #[cfg(any(feature = "tdx", feature = "snp"))]
-pub use verifier::{verify_with_site_selection, SiteSelection};
+pub use verifier::{evaluate_with_site_selection, verify_with_site_selection, SiteSelection};
 pub use verifier::{Verifier, MAX_EVIDENCE_SIZE};
 
-/// Verify attestation evidence from a self-describing JSON envelope.
+/// Verify attestation evidence from a self-describing JSON envelope, and
+/// accept it only if it passed every rule in `policies`.
 ///
 /// Collateral comes from one store shared by every call in the process,
 /// which fetches each piece from its vendor once and keeps it.

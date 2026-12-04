@@ -14,8 +14,8 @@ names.
 | --- | --- |
 | `VerifyParams` | Per-platform params inside `Policies` |
 | `VerificationResult` | `Verified` with `PlatformResult`, optional GPU result and collateral |
-| `signature_valid`, `collateral_verified` | `Ok` establishes genuineness; check `Verified::passed()` for acceptance |
-| Policy mismatch errors | Result fields such as `report_data_match`, `min_tcb_met`, `crl_ok` |
+| `signature_valid`, `collateral_verified` | `verify`'s `Ok` is acceptance; `evaluate`'s `Ok` establishes genuineness, check `Verified::passed()` |
+| Policy mismatch errors | `PolicyRejected { verified, failures }` from `verify`; result fields such as `report_data_match`, `min_tcb_met`, `crl_ok` |
 | `CertProvider`, `DefaultCertProvider`, `TdxCollateralProvider`, static providers | Reusable `Verifier::new(Context)` |
 | `CertFetchError` | `CollateralUnavailable { collateral, retry_after, detail }` |
 | Single digest pins | Nonempty sets: `Vec<[u8; 48]>` |
@@ -23,7 +23,8 @@ names.
 
 Choose platforms explicitly; omitted policies refuse evidence. Use
 [the Rust example](../crates/attestation/README.md#rust-verification) and handle
-both `Ok(v)` with `!v.passed()` and non-retryable errors. Only collateral
+`PolicyRejected` and the other non-retryable errors (with `evaluate`, `Ok(v)`
+with `!v.passed()` instead of `PolicyRejected`). Only collateral
 unavailability is retryable. RTMR pins are separate `rtmr0`–`rtmr3` fields.
 
 `Policies` is serde JSON across Rust/API/WASM. Bytes are standard base64;
@@ -88,9 +89,10 @@ floors or change the fixed grace period.
 
 Replace platform-specific `verify_*` exports with async
 `collateral_needed(envelope_json)` and
-`evaluate(envelope_json, policies_json, collateral_json)`. All arguments are
-JSON strings, not JS typed arrays. Catch errors by `kind` and read returned
-`passed`. Keep attached collateral intact; fetch missing vendor responses with
+`verify(envelope_json, policies_json, collateral_json)`, which throws
+`policy_rejected` unless every rule held (`evaluate` takes the same arguments
+and returns a verdict with `passed` instead). All arguments are JSON strings,
+not JS typed arrays. Catch errors by `kind`. Keep attached collateral intact; fetch missing vendor responses with
 their issuer-chain headers. See the [browser example](../crates/attestation-wasm/README.md).
 Dstack is enabled in this harness, NVIDIA is not.
 
@@ -116,6 +118,10 @@ Dstack is enabled in this harness, NVIDIA is not.
 - A TDX 1.5 quote's current platform is graded too and must also have an
   accepted status.
 - Verification requires TCB Info version 3 and QE Identity version 2.
+- Only an `UpToDate` TCB is accepted by default, in the library, API, CLI and
+  WASM. List any other status in `accepted_tcb_statuses` (CLI:
+  `--accept-tcb-status`) to accept it. The API's v0.6.0 `params` shape cannot
+  list statuses, so it accepts only `UpToDate`.
 
 ## Evidence transport and cache rollout
 

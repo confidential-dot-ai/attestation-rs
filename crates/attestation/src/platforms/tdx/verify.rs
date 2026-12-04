@@ -384,7 +384,7 @@ pub struct TdxParams {
     pub allow_debug: bool,
     /// TCB statuses the caller accepts when DCAP collateral is evaluated.
     /// Applies to the TD's launch grade and, for a TDX 1.5 quote, the current platform's grade.
-    /// Default: every status except `Revoked` and `NoMatchingLevel`. Must
+    /// Default: `UpToDate` only; list any other status to accept it. Must
     /// not be empty.
     pub accepted_tcb_statuses: Vec<TdxTcbStatus>,
 }
@@ -400,14 +400,7 @@ impl Default for TdxParams {
             rtmr2: None,
             rtmr3: None,
             allow_debug: false,
-            accepted_tcb_statuses: vec![
-                TdxTcbStatus::UpToDate,
-                TdxTcbStatus::SWHardeningNeeded,
-                TdxTcbStatus::ConfigurationNeeded,
-                TdxTcbStatus::ConfigurationAndSWHardeningNeeded,
-                TdxTcbStatus::OutOfDate,
-                TdxTcbStatus::OutOfDateConfigurationNeeded,
-            ],
+            accepted_tcb_statuses: vec![TdxTcbStatus::UpToDate],
         }
     }
 }
@@ -465,18 +458,24 @@ pub struct TdxResult {
 impl TdxResult {
     /// True when the evidence satisfied every rule in the params.
     pub fn passed(&self) -> bool {
+        self.failures().is_empty()
+    }
+
+    /// The rules behind a `passed()` of false, named by their result field.
+    pub fn failures(&self) -> Vec<String> {
         let [r0, r1, r2, r3] = self.rtmr_match;
-        crate::platform::all_held(&[
-            self.report_data_match,
-            self.init_data_match,
-            self.mrtd_match,
-            r0,
-            r1,
-            r2,
-            r3,
-            self.crl_ok,
-            self.tcb_status_accepted,
-        ]) && (!self.debug || self.allow_debug)
+        crate::platform::failed(&[
+            ("report_data_match", self.report_data_match),
+            ("init_data_match", self.init_data_match),
+            ("mrtd_match", self.mrtd_match),
+            ("rtmr_match[0]", r0),
+            ("rtmr_match[1]", r1),
+            ("rtmr_match[2]", r2),
+            ("rtmr_match[3]", r3),
+            ("crl_ok", self.crl_ok),
+            ("tcb_status_accepted", self.tcb_status_accepted),
+            ("debug", Some(!self.debug || self.allow_debug)),
+        ])
     }
 }
 
@@ -648,7 +647,7 @@ impl Platform for Tdx {
         TdxCollateralSet::gather(&quote_bytes, &quote, store, now).await
     }
 
-    fn verify(
+    fn evaluate(
         evidence: &TdxEvidence,
         params: &TdxParams,
         collateral: &TdxCollateralSet,
@@ -656,11 +655,11 @@ impl Platform for Tdx {
     ) -> Result<TdxResult> {
         params.validate()?;
         let genuine = genuine_quote(evidence, now)?;
-        Self::verify_genuine(evidence, params, collateral, now, genuine)
+        Self::evaluate_genuine(evidence, params, collateral, now, genuine)
     }
 
     /// The quote's signature and PCK chain are checked once.
-    async fn gather_and_verify(
+    async fn gather_and_evaluate(
         evidence: &TdxEvidence,
         params: &TdxParams,
         store: &Store,
@@ -668,14 +667,15 @@ impl Platform for Tdx {
     ) -> Result<(TdxResult, Vec<CollateralUsed>)> {
         let (quote_bytes, quote) = genuine_quote(evidence, now)?;
         let (collateral, used) = TdxCollateralSet::gather(&quote_bytes, &quote, store, now).await?;
-        let result = Self::verify_genuine(evidence, params, &collateral, now, (quote_bytes, quote));
+        let result =
+            Self::evaluate_genuine(evidence, params, &collateral, now, (quote_bytes, quote));
         Ok((result?, used))
     }
 }
 
 impl Tdx {
-    /// [`Platform::verify`] of what [`genuine_quote`] returned.
-    fn verify_genuine(
+    /// [`Platform::evaluate`] of what [`genuine_quote`] returned.
+    fn evaluate_genuine(
         evidence: &TdxEvidence,
         params: &TdxParams,
         collateral: &TdxCollateralSet,
@@ -898,20 +898,20 @@ mod tests {
             check_collateral(&mut result, bytes, quote, params, &set, now).unwrap();
             result
         };
-        let result = verify(&quote, &TdxParams::default());
+        let out_of_date = TdxParams {
+            accepted_tcb_statuses: vec![TdxTcbStatus::UpToDate, TdxTcbStatus::OutOfDate],
+            ..TdxParams::default()
+        };
+        let result = verify(&quote, &out_of_date);
         let grade = result.tcb_status.as_ref().unwrap();
         assert_eq!(grade.tcb_status, TdxTcbStatus::UpToDate);
         assert_eq!(grade.current_tcb_status, Some(TdxTcbStatus::OutOfDate));
         assert_eq!(result.tcb_status_accepted, Some(true));
-        let up_to_date_only = TdxParams {
-            accepted_tcb_statuses: vec![TdxTcbStatus::UpToDate],
-            ..TdxParams::default()
-        };
-        let result = verify(&quote, &up_to_date_only);
+        let result = verify(&quote, &TdxParams::default());
         assert_eq!(result.tcb_status_accepted, Some(false));
         assert!(!result.passed());
         quote.body.tee_tcb_svn2 = None;
-        let result = verify(&quote, &up_to_date_only);
+        let result = verify(&quote, &TdxParams::default());
         assert_eq!(result.tcb_status_accepted, Some(true));
     }
 
@@ -1169,6 +1169,7 @@ mod tests {
         assert!(expired.to_string().contains("certificate has expired"));
         assert!(!expired.is_retryable());
         let status = result(&fresh, &params).tcb_status.unwrap().tcb_status;
+        params.accepted_tcb_statuses = TdxTcbStatus::VALID.to_vec();
         params.accepted_tcb_statuses.retain(|s| *s != status);
         assert!(!result(&fresh, &params).passed());
     }
@@ -1437,6 +1438,7 @@ mod tests {
         let params = TdxParams {
             report_data: Some(quote.body.report_data.to_vec()),
             allow_debug: true,
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         };
         let r = verify(&evidence, &params).await.unwrap();
@@ -1511,7 +1513,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Tdx::verify report_data tests (bare TDX path)
+    // Tdx::evaluate report_data tests (bare TDX path)
     // ---------------------------------------------------------------
 
     fn make_tdx_evidence(quote_bytes: &[u8]) -> TdxEvidence {
@@ -1523,7 +1525,7 @@ mod tests {
 
     /// Verify through the platform contract with the fixture collateral.
     async fn verify(evidence: &TdxEvidence, params: &TdxParams) -> Result<TdxResult> {
-        crate::testing::verify::<Tdx>(evidence, params, crate::testing::intel()).await
+        crate::testing::evaluate::<Tdx>(evidence, params, crate::testing::intel()).await
     }
 
     #[tokio::test]
@@ -1647,6 +1649,7 @@ mod tests {
         let evidence = make_tdx_evidence(V4_QUOTE);
         let params = TdxParams {
             allow_debug: true,
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         };
         let r = verify(&evidence, &params).await.unwrap();
@@ -1741,6 +1744,7 @@ mod tests {
         let evidence = make_tdx_evidence(V4_QUOTE);
         let accepted = TdxParams {
             allow_debug: true,
+            accepted_tcb_statuses: TdxTcbStatus::VALID.to_vec(),
             ..Default::default()
         };
         let r = verify(&evidence, &accepted).await.unwrap();
@@ -1753,8 +1757,7 @@ mod tests {
         assert!(r.passed());
 
         let refused = TdxParams {
-            accepted_tcb_statuses: TdxParams::default()
-                .accepted_tcb_statuses
+            accepted_tcb_statuses: TdxTcbStatus::VALID
                 .into_iter()
                 .filter(|s| *s != status)
                 .collect(),
@@ -1763,6 +1766,30 @@ mod tests {
         let r = verify(&evidence, &refused).await.unwrap();
         assert_eq!(r.tcb_status_accepted, Some(false));
         assert!(!r.passed());
+    }
+
+    #[tokio::test]
+    async fn only_up_to_date_is_accepted_unless_listed() {
+        let evidence = make_tdx_evidence(V4_QUOTE);
+        let debug = |accepted_tcb_statuses| TdxParams {
+            allow_debug: true,
+            accepted_tcb_statuses,
+            ..Default::default()
+        };
+        let r = verify(&evidence, &debug(vec![TdxTcbStatus::UpToDate]))
+            .await
+            .unwrap();
+        let status = r.tcb_status.as_ref().unwrap().tcb_status;
+        assert_ne!(status, TdxTcbStatus::UpToDate, "the fixture is behind");
+        assert_eq!(
+            TdxParams::default().accepted_tcb_statuses,
+            [TdxTcbStatus::UpToDate]
+        );
+        assert_eq!(r.tcb_status_accepted, Some(false));
+        let r = verify(&evidence, &debug(vec![TdxTcbStatus::UpToDate, status]))
+            .await
+            .unwrap();
+        assert_eq!(r.tcb_status_accepted, Some(true));
     }
 
     #[tokio::test]
