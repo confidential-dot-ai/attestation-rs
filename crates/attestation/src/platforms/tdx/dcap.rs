@@ -475,25 +475,58 @@ pub fn parse_pem_to_der(pem_data: &[u8]) -> Result<Vec<Vec<u8>>> {
     split_pem_to_der(pem_str)
 }
 
+const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
+const MAX_PEM_CERTS: usize = 16;
+
 /// Split a PEM string into individual DER-encoded certificate blobs.
 fn split_pem_to_der(pem_str: &str) -> Result<Vec<Vec<u8>>> {
     let mut certs = Vec::new();
-    let mut current = String::new();
-    let mut in_cert = false;
+    let mut current: Option<String> = None;
 
-    for line in pem_str.lines() {
-        if line.contains("BEGIN CERTIFICATE") {
-            in_cert = true;
-            current.clear();
-        } else if line.contains("END CERTIFICATE") {
-            in_cert = false;
+    for line in pem_str.trim_end_matches(['\0', '\r', '\n']).lines() {
+        if line == PEM_CERT_BEGIN {
+            if current.is_some() {
+                return Err(AttestationError::CertChainError(
+                    "nested BEGIN CERTIFICATE marker in PEM data".into(),
+                ));
+            }
+            if certs.len() >= MAX_PEM_CERTS {
+                return Err(AttestationError::CertChainError(format!(
+                    "PEM certificate chain exceeds {MAX_PEM_CERTS} certificates"
+                )));
+            }
+            current = Some(String::new());
+        } else if line == PEM_CERT_END {
+            let Some(encoded) = current.take() else {
+                return Err(AttestationError::CertChainError(
+                    "unexpected END CERTIFICATE marker in PEM data".into(),
+                ));
+            };
+            if encoded.is_empty() {
+                return Err(AttestationError::CertChainError(
+                    "empty certificate block in PEM data".into(),
+                ));
+            }
             let der = BASE64
-                .decode(current.trim())
+                .decode(&encoded)
                 .map_err(|e| AttestationError::CertChainError(format!("PEM base64 decode: {e}")))?;
             certs.push(der);
-        } else if in_cert {
-            current.push_str(line.trim());
+        } else if line.contains("-----")
+            && (line.contains("BEGIN CERTIFICATE") || line.contains("END CERTIFICATE"))
+        {
+            return Err(AttestationError::CertChainError(
+                "malformed certificate boundary line in PEM data".into(),
+            ));
+        } else if let Some(buf) = &mut current {
+            buf.push_str(line.trim());
         }
+    }
+
+    if current.is_some() {
+        return Err(AttestationError::CertChainError(
+            "unclosed BEGIN CERTIFICATE marker in PEM data".into(),
+        ));
     }
 
     if certs.is_empty() {
@@ -1911,5 +1944,61 @@ mod tests {
         assert!(check(start).is_ok());
         assert!(check(end).is_ok());
         assert!(check(end + 1).is_err());
+    }
+
+    #[test]
+    fn split_pem_rejects_unexpected_end_markers() {
+        let duplicate_end = format!("{PEM_CERT_BEGIN}\nAQID\n{PEM_CERT_END}\n{PEM_CERT_END}\n");
+        for bad in [PEM_CERT_END, &duplicate_end] {
+            assert!(matches!(
+                split_pem_to_der(bad),
+                Err(AttestationError::CertChainError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn split_pem_rejects_malformed_and_excess_blocks() {
+        let block = format!("{PEM_CERT_BEGIN}\nAQID\n{PEM_CERT_END}\n");
+        for bad in [
+            "",
+            "not pem",
+            &format!("{PEM_CERT_BEGIN}\n{PEM_CERT_END}\n"),
+            &format!("{PEM_CERT_BEGIN}\n   \n{PEM_CERT_END}\n"),
+            &format!("{PEM_CERT_BEGIN}\nAQID\n"),
+            &format!("{PEM_CERT_BEGIN}\nAQID\n{PEM_CERT_BEGIN}\nAQID\n{PEM_CERT_END}\n"),
+            &format!("  {PEM_CERT_BEGIN}\nAQID\n{PEM_CERT_END}\n"),
+            &format!("{block}{PEM_CERT_END} junk\n"),
+            &block.repeat(MAX_PEM_CERTS + 1),
+        ] {
+            assert!(
+                matches!(
+                    split_pem_to_der(bad),
+                    Err(AttestationError::CertChainError(_))
+                ),
+                "expected rejection for malformed/excess PEM"
+            );
+        }
+        let max_valid = split_pem_to_der(&block.repeat(MAX_PEM_CERTS)).unwrap();
+        assert_eq!(max_valid.len(), MAX_PEM_CERTS);
+    }
+
+    #[test]
+    fn split_pem_accepts_real_intel_chains_crlf_and_trailing_nul() {
+        let file = include_str!("../../../test_data/collateral/2026-10-14/tcb_signing_chain.pem");
+        let expected = split_pem_to_der(file).unwrap();
+        assert_eq!(expected.len(), 2);
+
+        let lf = file.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let nul_after_lf = format!("{lf}\0");
+        let nul_before_lf = format!("{}\0\n", lf.trim_end());
+        let nul_inline = format!("{}\0\0", lf.trim_end());
+        let with_comments = format!(
+            "# preamble mentioning BEGIN CERTIFICATE\n{lf}\n# epilogue mentioning END CERTIFICATE\n"
+        );
+        for variant in [crlf, nul_after_lf, nul_before_lf, nul_inline, with_comments] {
+            assert_eq!(split_pem_to_der(&variant).unwrap(), expected);
+        }
     }
 }
