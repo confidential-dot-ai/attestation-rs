@@ -97,6 +97,42 @@ impl CollateralUsed {
 
 type IssuerChain = Option<Arc<str>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum RefreshSchedule {
+    /// Unix seconds.
+    At(i64),
+    Periodic,
+}
+
+impl RefreshSchedule {
+    /// Jittered time in the last quarter of the lifetime, at least a day before `next_update`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn for_dates(dates: &Dates) -> Self {
+        const DAY: i64 = 24 * 3600;
+        let Some(next) = dates.next_update else {
+            return Self::Periodic;
+        };
+        let latest = next - DAY;
+        let earliest = dates
+            .this_update
+            .map_or(latest, |this| this + (next - this) / 4 * 3);
+        if earliest >= latest {
+            return Self::At(latest);
+        }
+        let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), next);
+        Self::At(earliest + (random % (latest - earliest) as u64) as i64)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_due(self, now: i64, age: std::time::Duration, max_age: std::time::Duration) -> bool {
+        match self {
+            Self::At(at) => now >= at,
+            Self::Periodic => age >= max_age,
+        }
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Entry {
@@ -106,32 +142,11 @@ struct Entry {
     origin: Source,
     /// `(id, piece)`: what `body` verified as, and for which id.
     parsed: Arc<dyn Any + Send + Sync>,
-    /// When to ask the upstream for a newer copy (Unix seconds).
-    refresh_at: i64,
+    refresh: RefreshSchedule,
     #[cfg(not(target_arch = "wasm32"))]
     checked_at: std::time::Instant,
     /// A background refresh of this copy is running.
     refreshing: Arc<AtomicBool>,
-}
-
-/// A random time in the last quarter of the window of a piece, and at least
-/// a day before its nextUpdate, so that copies made together are not all
-/// refreshed together.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn refresh_at(dates: &Dates) -> i64 {
-    const DAY: i64 = 24 * 3600;
-    let Some(next) = dates.next_update else {
-        return i64::MAX;
-    };
-    let latest = next - DAY;
-    let earliest = dates
-        .this_update
-        .map_or(latest, |this| this + (next - this) / 4 * 3);
-    if earliest >= latest {
-        return latest;
-    }
-    let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), next);
-    earliest + (random % (latest - earliest) as u64) as i64
 }
 
 #[derive(Clone)]
@@ -174,7 +189,7 @@ fn check<C: Collateral>(
     Ok(Entry {
         body,
         issuer_chain: issuer_chain.map(Arc::from),
-        refresh_at: refresh_at(&dates),
+        refresh: RefreshSchedule::for_dates(&dates),
         dates,
         origin,
         parsed: Arc::new((id.clone(), piece)),
@@ -519,8 +534,15 @@ impl Store {
         if let Some(native) = self.native.as_ref().filter(|_| !self.offline) {
             let url = C::url(id);
             if native.mem.contains_key(&url) {
-                let (_, _, failure) = native.refresh::<C>(&url, id, true, now).await;
-                return failure.map_or(Ok(()), |e| Err(e.into_error(&C::name(id))));
+                return match native
+                    .refresh::<C>(&url, id, native::RefreshTrigger::Forced, now)
+                    .await
+                {
+                    native::RefreshOutcome::Replaced(_) | native::RefreshOutcome::Kept(_) => Ok(()),
+                    native::RefreshOutcome::Failed { failure, .. } => {
+                        Err(failure.into_error(&C::name(id)))
+                    }
+                };
             }
             return Ok(());
         }
@@ -613,17 +635,145 @@ mod native {
     /// At most this many callers wait for fetches from one vendor host.
     pub(crate) const WAITERS_PER_HOST: usize = 256;
     /// At most this many NRAS POSTs a second to one NRAS host.
+    #[cfg(feature = "nvidia-gpu")]
     pub(crate) const NRAS_PER_SECOND: u32 = 100;
 
-    /// One vendor host: until when it asked to be left alone, the cold
-    /// fetches started in the current second, and its requests in flight.
-    #[derive(Default)]
-    struct Host {
-        paused_until: Option<Instant>,
-        second: Option<Instant>,
-        cold: u32,
-        in_flight: Option<Arc<Semaphore>>,
-        waiting: Option<Arc<Semaphore>>,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RefreshTrigger {
+        Scheduled,
+        Forced,
+    }
+
+    pub(super) enum RefreshOutcome {
+        Replaced(Entry),
+        Kept(Entry),
+        Failed {
+            kept: Option<Entry>,
+            failure: Failure,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum HostPause {
+        Active,
+        PausedUntil(Instant),
+    }
+
+    impl HostPause {
+        pub(super) fn check(&mut self, now: Instant) -> std::result::Result<(), Failure> {
+            match *self {
+                Self::Active => Ok(()),
+                Self::PausedUntil(until) if until > now => {
+                    Err(wait((until - now).as_secs(), "the vendor asked to wait"))
+                }
+                Self::PausedUntil(_) => {
+                    *self = Self::Active;
+                    Ok(())
+                }
+            }
+        }
+
+        pub(super) fn pause_for(&mut self, duration: Duration, now: Instant) -> Duration {
+            if duration.is_zero() {
+                return match *self {
+                    Self::PausedUntil(existing) => existing.saturating_duration_since(now),
+                    Self::Active => Duration::ZERO,
+                };
+            }
+            let until = now + duration;
+            let effective = match *self {
+                Self::PausedUntil(existing) if existing >= until => existing,
+                _ => until,
+            };
+            *self = Self::PausedUntil(effective);
+            effective.saturating_duration_since(now)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum RateWindow {
+        Idle,
+        Counting { started: Instant, count: u32 },
+    }
+
+    impl RateWindow {
+        pub(super) fn admit(
+            &mut self,
+            limit: u32,
+            why: &str,
+            now: Instant,
+        ) -> std::result::Result<(), Failure> {
+            match self {
+                Self::Counting { started, count }
+                    if now.saturating_duration_since(*started) < Duration::from_secs(1) =>
+                {
+                    if *count >= limit {
+                        return Err(wait(1, why));
+                    }
+                    *count += 1;
+                }
+                _ => {
+                    *self = Self::Counting {
+                        started: now,
+                        count: 1,
+                    };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum SlotKind {
+        InFlight,
+        Waiter,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RateBudget {
+        None,
+        Cold,
+        #[cfg(feature = "nvidia-gpu")]
+        Nras,
+    }
+
+    enum RefreshDisposition {
+        Replaced,
+        Kept,
+        Failed(Failure),
+    }
+
+    struct HostLimiter {
+        pause: HostPause,
+        cold: RateWindow,
+        #[cfg(feature = "nvidia-gpu")]
+        nras: RateWindow,
+        in_flight: Arc<Semaphore>,
+        waiting: Arc<Semaphore>,
+    }
+
+    impl HostLimiter {
+        fn new() -> Self {
+            Self {
+                pause: HostPause::Active,
+                cold: RateWindow::Idle,
+                #[cfg(feature = "nvidia-gpu")]
+                nras: RateWindow::Idle,
+                in_flight: Arc::new(Semaphore::new(IN_FLIGHT_PER_HOST)),
+                waiting: Arc::new(Semaphore::new(WAITERS_PER_HOST)),
+            }
+        }
+
+        fn acquire_slot(&self, kind: SlotKind) -> std::result::Result<Permit, Failure> {
+            let (slots, why) = match kind {
+                SlotKind::InFlight => (&self.in_flight, "in flight to"),
+                SlotKind::Waiter => (&self.waiting, "waiting for"),
+            };
+            slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| wait(1, &format!("too many requests {why} this vendor")))
+        }
     }
 
     /// The vendor host of `url`.
@@ -650,7 +800,7 @@ mod native {
         pub(crate) vendor: Option<Vendor>,
         /// Do not ask the vendor about one piece more often than this.
         pub(crate) recheck: Duration,
-        hosts: Mutex<HashMap<String, Host>>,
+        hosts: Mutex<HashMap<String, HostLimiter>>,
     }
 
     impl Native {
@@ -665,17 +815,15 @@ mod native {
             }
         }
 
-        /// Whether to ask the upstream about `entry` again: never within
-        /// `recheck` of the last time; otherwise from its refresh time (or,
-        /// for the key set, when old), or always when `force`d.
-        fn due(&self, entry: &Entry, now: i64, force: bool) -> bool {
+        fn due(&self, entry: &Entry, now: i64, trigger: RefreshTrigger) -> bool {
             let age = entry.checked_at.elapsed();
-            age >= self.recheck
-                && (force
-                    || match entry.dates.next_update {
-                        Some(_) => now >= entry.refresh_at,
-                        None => age >= MAX_AGE,
-                    })
+            if age < self.recheck {
+                return false;
+            }
+            match trigger {
+                RefreshTrigger::Forced => true,
+                RefreshTrigger::Scheduled => entry.refresh.is_due(now, age, MAX_AGE),
+            }
         }
 
         /// The copy in memory (an acceptable one even when due, refreshing it in
@@ -692,21 +840,26 @@ mod native {
                 CollateralUsed::new(String::new(), Source::Memory, e.dates, floor, now).acceptable()
             };
             match self.mem.get(&url).await {
-                Some(entry) if self.due(&entry, now, false) => {
+                Some(entry) if self.due(&entry, now, RefreshTrigger::Scheduled) => {
                     if acceptable(&entry) && self.refresh_later::<C>(&entry, &url, id, now) {
                         return Ok((entry, Source::Memory));
                     }
                     if offline {
                         return Err(Failure::Unavailable(Unavailable::offline()));
                     }
-                    let (held, replaced, _) = self.refresh::<C>(&url, id, false, now).await;
-                    let held = held.unwrap_or(entry);
-                    let source = if replaced {
-                        held.origin
-                    } else {
-                        Source::Memory
-                    };
-                    Ok((held, source))
+                    match self
+                        .refresh::<C>(&url, id, RefreshTrigger::Scheduled, now)
+                        .await
+                    {
+                        RefreshOutcome::Replaced(new) => {
+                            let origin = new.origin;
+                            Ok((new, origin))
+                        }
+                        RefreshOutcome::Kept(kept) => Ok((kept, Source::Memory)),
+                        RefreshOutcome::Failed { kept, .. } => {
+                            Ok((kept.unwrap_or(entry), Source::Memory))
+                        }
+                    }
                 }
                 Some(entry) => Ok((entry, Source::Memory)),
                 None => {
@@ -726,7 +879,7 @@ mod native {
                     if offline {
                         return Err(Failure::Unavailable(Unavailable::offline()));
                     }
-                    let _waiting = self.slot(&url, true)?;
+                    let _waiting = self.slot(&url, SlotKind::Waiter)?;
                     let loaded = self
                         .mem
                         .try_get_with(url.clone(), self.load::<C>(&url, id, now));
@@ -762,7 +915,9 @@ mod native {
                 let (native, url, id) = (self.clone(), url.to_string(), id.clone());
                 runtime.spawn(async move {
                     let _done = done;
-                    native.refresh::<C>(&url, &id, false, now).await
+                    let _ = native
+                        .refresh::<C>(&url, &id, RefreshTrigger::Scheduled, now)
+                        .await;
                 });
             }
             true
@@ -800,16 +955,17 @@ mod native {
                     return Err(failure);
                 }
             }
-            let _slot = self.admit(url)?;
-            if cold {
-                let why = "too many new pieces from this vendor at once";
-                self.admit_cold(host(url), COLD_PER_SECOND, why)?;
-            }
+            let budget = if cold {
+                RateBudget::Cold
+            } else {
+                RateBudget::None
+            };
+            let _slot = self.admit(url, budget)?;
             let (direct, mut fetched) = Box::pin(vendor.fetch(url)).await;
             if let Err(e) = &mut fetched {
                 if direct && matches!(e.status, Some(429 | 503)) {
                     let pause = self.pause(url, e.retry_after);
-                    e.retry_after.get_or_insert(pause);
+                    e.retry_after = Some(e.retry_after.map_or(pause, |s| s.max(pause)));
                 }
             }
             let (body, chain) = match fetched {
@@ -852,87 +1008,72 @@ mod native {
             check::<C>(id, body, chain, from)
         }
 
-        fn lock_hosts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Host>> {
-            self.hosts.lock().unwrap_or_else(|e| e.into_inner())
+        fn with_limiter<R>(&self, url: &str, f: impl FnOnce(&mut HostLimiter) -> R) -> R {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let limiter = hosts
+                .entry(host(url).to_string())
+                .or_insert_with(HostLimiter::new);
+            f(limiter)
         }
 
-        /// A request slot for `url`'s host ([`Self::slot`]), unless the host
-        /// asked to be left alone.
-        fn admit(&self, url: &str) -> std::result::Result<Permit, Failure> {
-            let paused = self
-                .lock_hosts()
-                .get(host(url))
-                .and_then(|h| h.paused_until);
-            if let Some(left) = paused.and_then(|u| u.checked_duration_since(Instant::now())) {
-                return Err(wait(left.as_secs(), "the vendor asked to wait"));
-            }
-            self.slot(url, false)
+        fn admit(&self, url: &str, budget: RateBudget) -> std::result::Result<Permit, Failure> {
+            let now = Instant::now();
+            self.with_limiter(url, |limiter| {
+                limiter.pause.check(now)?;
+                let permit = limiter.acquire_slot(SlotKind::InFlight)?;
+                match budget {
+                    RateBudget::None => {}
+                    RateBudget::Cold => limiter.cold.admit(
+                        COLD_PER_SECOND,
+                        "too many new pieces from this vendor at once",
+                        now,
+                    )?,
+                    #[cfg(feature = "nvidia-gpu")]
+                    RateBudget::Nras => limiter.nras.admit(
+                        NRAS_PER_SECOND,
+                        "too many NRAS requests this second",
+                        now,
+                    )?,
+                }
+                Ok(permit)
+            })
         }
 
-        /// One of `url`'s host's [`IN_FLIGHT_PER_HOST`] fetch slots, or of its
-        /// [`WAITERS_PER_HOST`] slots for callers waiting for a fetch.
-        pub(super) fn slot(&self, url: &str, waiter: bool) -> std::result::Result<Permit, Failure> {
-            let mut hosts = self.lock_hosts();
-            let h = hosts.entry(host(url).to_string()).or_default();
-            let (slots, n, why) = match waiter {
-                true => (&mut h.waiting, WAITERS_PER_HOST, "waiting for"),
-                false => (&mut h.in_flight, IN_FLIGHT_PER_HOST, "in flight to"),
-            };
-            let slots = slots.get_or_insert_with(|| Semaphore::new(n).into());
-            let refused = |_| wait(1, &format!("too many requests {why} this vendor"));
-            slots.clone().try_acquire_owned().map_err(refused)
+        pub(super) fn slot(
+            &self,
+            url: &str,
+            kind: SlotKind,
+        ) -> std::result::Result<Permit, Failure> {
+            self.with_limiter(url, |limiter| limiter.acquire_slot(kind))
         }
 
-        /// Leave `url`'s host alone for `retry_after` seconds (else
-        /// [`HOST_PAUSE`]), at most `recheck`. Returns the seconds.
         fn pause(&self, url: &str, retry_after: Option<u64>) -> u64 {
             let pause = retry_after.map_or(HOST_PAUSE, |s| Duration::from_secs(s.max(1)));
             let pause = self.recheck.min(pause);
-            let mut hosts = self.lock_hosts();
-            hosts.entry(host(url).to_string()).or_default().paused_until =
-                Some(Instant::now() + pause);
-            pause.as_secs().max(1)
+            let effective = self.with_limiter(url, |limiter| {
+                limiter.pause.pause_for(pause, Instant::now())
+            });
+            let ceil_secs = effective.as_secs() + u64::from(effective.subsec_nanos() > 0);
+            ceil_secs.max(1)
         }
 
-        /// POST to NRAS within its host's slots; a 429 or 503 pauses the host.
         #[cfg(feature = "nvidia-gpu")]
         pub(super) async fn nras(&self, request: &NrasRequest) -> Result<Vec<u8>> {
             let refused = |f: Failure| f.into_error("NRAS attestation");
             let offline = Failure::Unavailable(Unavailable::offline());
             let vendor = self.vendor.as_ref().ok_or(offline).map_err(refused)?;
             let url = vendor.nras_url(request.arch);
-            let _slot = self.admit(url).map_err(refused)?;
-            let key = format!("{} NRAS", host(url));
-            let why = "too many NRAS requests this second";
-            self.admit_cold(&key, NRAS_PER_SECOND, why)
-                .map_err(refused)?;
-            let answer = vendor.nras_attest(request).await;
+            let _slot = self.admit(url, RateBudget::Nras).map_err(refused)?;
+            let mut answer = vendor.nras_attest(request).await;
             if let Err(AttestationError::CollateralUnavailable {
                 retry_after: Some(s),
                 ..
-            }) = &answer
+            }) = &mut answer
             {
-                self.pause(url, Some(*s));
+                let pause = self.pause(url, Some(*s));
+                *s = (*s).max(pause);
             }
             answer
-        }
-
-        /// Count a fetch of a piece held nowhere, or an NRAS POST, against
-        /// the `limit` per second of its counter `key`; `why` refuses it.
-        fn admit_cold(&self, key: &str, limit: u32, why: &str) -> std::result::Result<(), Failure> {
-            let mut hosts = self.lock_hosts();
-            let h = hosts.entry(key.to_string()).or_default();
-            if h.second
-                .is_none_or(|s| s.elapsed() >= Duration::from_secs(1))
-            {
-                h.second = Some(Instant::now());
-                h.cold = 0;
-            }
-            if h.cold >= limit {
-                return Err(wait(1, why));
-            }
-            h.cold += 1;
-            Ok(())
         }
 
         fn store(&self, url: &str, entry: &Entry) {
@@ -982,58 +1123,73 @@ mod native {
             }
         }
 
-        /// Refetch the piece when [`Self::due`] and replace the held copy
-        /// with it when it verifies and is not older. Concurrent refreshes of
-        /// one piece run one at a time. Returns the copy now held, whether it
-        /// was replaced, and why a fetch failed.
+        /// Concurrent refreshes of one piece run one at a time.
         pub(super) async fn refresh<C: Collateral>(
             &self,
             url: &str,
             id: &C::Id,
-            force: bool,
+            trigger: RefreshTrigger,
             now: i64,
-        ) -> (Option<Entry>, bool, Option<Failure>) {
-            let failure = Mutex::new(None);
-            let replaced = Mutex::new(false);
+        ) -> RefreshOutcome {
+            let mut disposition = None;
             let result = self
                 .mem
                 .entry(url.to_string())
-                .and_compute_with(|current| async {
-                    let current = current.map(|e| e.into_value());
-                    if current.as_ref().is_some_and(|c| !self.due(c, now, force)) {
-                        return Op::Nop;
-                    }
-                    match self.fetch::<C>(url, id, false).await {
-                        Ok(new)
-                            if current
-                                .as_ref()
-                                .is_none_or(|c| new.dates.not_older_than(&c.dates)) =>
-                        {
-                            self.store(url, &new);
-                            *replaced.lock().unwrap() = true;
-                            Op::Put(new)
-                        }
-                        fetched => {
-                            if let Err(e) = fetched {
-                                *failure.lock().unwrap() = Some(e);
+                .and_compute_with(|current| {
+                    let disposition = &mut disposition;
+                    async move {
+                        match current.map(|e| e.into_value()) {
+                            Some(existing) if !self.due(&existing, now, trigger) => {
+                                *disposition = Some(RefreshDisposition::Kept);
+                                Op::Nop
                             }
-                            match current {
-                                Some(mut current) => {
-                                    current.checked_at = Instant::now();
-                                    Op::Put(current)
+                            Some(existing) => match self.fetch::<C>(url, id, false).await {
+                                Ok(new) if new.dates.not_older_than(&existing.dates) => {
+                                    self.store(url, &new);
+                                    *disposition = Some(RefreshDisposition::Replaced);
+                                    Op::Put(new)
                                 }
-                                None => Op::Nop,
-                            }
+                                Ok(_) => {
+                                    let mut kept = existing;
+                                    kept.checked_at = Instant::now();
+                                    *disposition = Some(RefreshDisposition::Kept);
+                                    Op::Put(kept)
+                                }
+                                Err(failure) => {
+                                    let mut kept = existing;
+                                    kept.checked_at = Instant::now();
+                                    *disposition = Some(RefreshDisposition::Failed(failure));
+                                    Op::Put(kept)
+                                }
+                            },
+                            None => match self.fetch::<C>(url, id, false).await {
+                                Ok(new) => {
+                                    self.store(url, &new);
+                                    *disposition = Some(RefreshDisposition::Replaced);
+                                    Op::Put(new)
+                                }
+                                Err(failure) => {
+                                    *disposition = Some(RefreshDisposition::Failed(failure));
+                                    Op::Nop
+                                }
+                            },
                         }
                     }
                 })
                 .await;
             let entry = result.into_entry().map(|e| e.into_value());
-            (
-                entry,
-                replaced.into_inner().unwrap(),
-                failure.into_inner().unwrap(),
-            )
+            match disposition.expect("and_compute_with invokes its closure once") {
+                RefreshDisposition::Replaced => {
+                    RefreshOutcome::Replaced(entry.expect("Op::Put stores the new entry"))
+                }
+                RefreshDisposition::Kept => {
+                    RefreshOutcome::Kept(entry.expect("existing entry remains stored"))
+                }
+                RefreshDisposition::Failed(failure) => RefreshOutcome::Failed {
+                    kept: entry,
+                    failure,
+                },
+            }
         }
     }
 }
@@ -1151,12 +1307,75 @@ mod tests {
     fn refresh_is_random_in_the_last_quarter_and_a_day_before_next_update() {
         let day = 24 * 3600;
         let dates = Dates::window(0, 40 * day, None);
-        let times: Vec<i64> = (0..50).map(|_| refresh_at(&dates)).collect();
+        let times: Vec<i64> = (0..50)
+            .map(|_| match RefreshSchedule::for_dates(&dates) {
+                RefreshSchedule::At(at) => at,
+                RefreshSchedule::Periodic => panic!("bounded dates must schedule a timestamp"),
+            })
+            .collect();
         assert!(times.iter().all(|t| (30 * day..39 * day).contains(t)));
         assert!(times.iter().any(|t| *t != times[0]));
-        // Too short a window for both rules: a day before nextUpdate wins.
-        assert_eq!(refresh_at(&Dates::window(0, 2 * day, None)), day);
-        assert_eq!(refresh_at(&Dates::default()), i64::MAX);
+        assert_eq!(
+            RefreshSchedule::for_dates(&Dates::window(0, 2 * day, None)),
+            RefreshSchedule::At(day)
+        );
+        assert_eq!(
+            RefreshSchedule::for_dates(&Dates::default()),
+            RefreshSchedule::Periodic
+        );
+    }
+
+    #[test]
+    fn refresh_schedule_periodic_is_due_only_at_max_age() {
+        let max_age = Duration::from_secs(3600);
+        assert!(!RefreshSchedule::Periodic.is_due(
+            i64::MAX,
+            max_age - Duration::from_secs(1),
+            max_age
+        ));
+        assert!(RefreshSchedule::Periodic.is_due(0, max_age, max_age));
+    }
+
+    #[test]
+    fn host_pause_transitions_monotonically_and_recovers_after_expiry() {
+        let base = Instant::now();
+        let mut pause = native::HostPause::Active;
+        assert!(pause.check(base).is_ok());
+
+        assert_eq!(pause.pause_for(Duration::ZERO, base), Duration::ZERO);
+        assert_eq!(pause, native::HostPause::Active);
+
+        assert_eq!(
+            pause.pause_for(Duration::from_secs(10), base),
+            Duration::from_secs(10)
+        );
+        assert!(pause.check(base + Duration::from_secs(5)).is_err());
+
+        assert_eq!(
+            pause.pause_for(Duration::from_secs(2), base + Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        assert!(pause.check(base + Duration::from_secs(9)).is_err());
+
+        assert!(pause.check(base + Duration::from_secs(10)).is_ok());
+        assert_eq!(pause, native::HostPause::Active);
+    }
+
+    #[test]
+    fn rate_window_caps_and_resets_after_one_second() {
+        let base = Instant::now();
+        let mut window = native::RateWindow::Idle;
+
+        assert!(window.admit(2, "capped", base).is_ok());
+        assert!(window
+            .admit(2, "capped", base + Duration::from_millis(500))
+            .is_ok());
+        assert!(window
+            .admit(2, "capped", base + Duration::from_millis(999))
+            .is_err());
+        assert!(window
+            .admit(2, "capped", base + Duration::from_secs(1))
+            .is_ok());
     }
 
     #[tokio::test]
@@ -1482,7 +1701,7 @@ mod tests {
         let (ctx, url) = (self::ctx(&v), tcb_info_url());
         let native = ctx.store().native.clone().unwrap();
         let _taken: Vec<_> = (0..native::IN_FLIGHT_PER_HOST)
-            .map(|_| native.slot(&url, false).ok().unwrap())
+            .map(|_| native.slot(&url, native::SlotKind::InFlight).ok().unwrap())
             .collect();
         assert!(tcb_info(&ctx, NOW).await.err().unwrap().is_retryable());
         assert_eq!(v.hits.load(Ordering::SeqCst), 1);
@@ -2079,10 +2298,13 @@ mod tests {
         let failing = vendor(vec![status(503, vec![])], Duration::ZERO).await;
         let absent_ctx = self::ctx(&failing);
         let native = absent_ctx.store().native.clone().unwrap();
-        let (entry, replaced, failure) = native
-            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, true, NOW)
+        let outcome = native
+            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, native::RefreshTrigger::Forced, NOW)
             .await;
-        assert!(entry.is_none() && !replaced && failure.is_some());
+        assert!(matches!(
+            outcome,
+            native::RefreshOutcome::Failed { kept: None, .. }
+        ));
         assert!(!absent_ctx.store().holds(&tcb_info_url()));
 
         let working = vendor(
@@ -2092,10 +2314,10 @@ mod tests {
         .await;
         let absent_ctx = self::ctx(&working);
         let native = absent_ctx.store().native.clone().unwrap();
-        let (entry, replaced, failure) = native
-            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, true, NOW)
+        let outcome = native
+            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, native::RefreshTrigger::Forced, NOW)
             .await;
-        assert!(entry.is_some() && replaced && failure.is_none());
+        assert!(matches!(outcome, native::RefreshOutcome::Replaced(_)));
         assert!(absent_ctx.store().holds(&tcb_info_url()));
     }
 
