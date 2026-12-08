@@ -353,6 +353,64 @@ async fn the_result_lists_its_collateral_and_expired_collateral_does_not_pass() 
 }
 
 #[tokio::test]
+async fn evaluate_offline_keep_failing_preserves_held_and_attached_failures() {
+    let late_now = 1_796_083_200;
+    let policies = Policies::all();
+
+    let held_verifier = Verifier::new(
+        Context::offline()
+            .with_held(crate::testing::intel())
+            .at(late_now)
+            .unwrap(),
+    );
+    let err = held_verifier
+        .evaluate_offline(&tdx_envelope(), &policies, false)
+        .await
+        .unwrap_err();
+    assert!(err.is_retryable(), "{err}");
+    let kept = held_verifier
+        .evaluate_offline(&tdx_envelope(), &policies, true)
+        .await
+        .unwrap();
+    assert!(!kept.passed());
+    assert!(kept
+        .collateral
+        .iter()
+        .all(|c| c.from == collateral::Source::Held));
+    let (_, failures) = rejected(
+        held_verifier
+            .verify_offline(&tdx_envelope(), &policies, true)
+            .await,
+    );
+    assert_eq!(failures.len(), 3, "{failures:?}");
+
+    let mut envelope: crate::AttestationEvidence = serde_json::from_slice(&tdx_envelope()).unwrap();
+    envelope.attach(crate::testing::intel());
+    let attached_bytes = serde_json::to_vec(&envelope).unwrap();
+    let attached_verifier = Verifier::new(Context::offline().at(late_now).unwrap());
+    let err = attached_verifier
+        .evaluate_offline(&attached_bytes, &policies, false)
+        .await
+        .unwrap_err();
+    assert!(err.is_retryable(), "{err}");
+    let kept = attached_verifier
+        .evaluate_offline(&attached_bytes, &policies, true)
+        .await
+        .unwrap();
+    assert!(!kept.passed());
+    assert!(kept
+        .collateral
+        .iter()
+        .all(|c| c.from == collateral::Source::Attached));
+    let (_, failures) = rejected(
+        attached_verifier
+            .verify_offline(&attached_bytes, &policies, true)
+            .await,
+    );
+    assert_eq!(failures.len(), 3, "{failures:?}");
+}
+
+#[tokio::test]
 async fn pure_verify_gives_the_same_answer_every_time() {
     let evidence = platforms::tdx::evidence::TdxEvidence {
         quote: base64::engine::general_purpose::STANDARD.encode(V5_QUOTE),

@@ -1913,4 +1913,266 @@ mod tests {
         assert!(Arc::ptr_eq(chain_a, chain_b));
         assert_eq!(chain_b.as_ref(), "CHAIN-PEM");
     }
+
+    #[tokio::test]
+    async fn offline_context_serves_stale_and_expired_disk_copies_into_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, chain) = raw("2026-10-14/td_qe_identity.json", Some(CHAIN));
+        let url = QeIdentity::url(&());
+        crate::collateral::save_to_cache_dir(dir.path(), &url, &body, chain.as_deref());
+
+        let (qe, _) = offline(dir.path())
+            .store()
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap();
+        let next = qe.dates().next_update.unwrap();
+
+        let stale_at = next + 3600;
+        let stale_ctx = offline(dir.path());
+        let (_, used) = stale_ctx
+            .store()
+            .get::<QeIdentity>(&(), stale_at)
+            .await
+            .unwrap();
+        assert_eq!(used.from, Source::Disk);
+        assert!(!used.current && used.stale && used.acceptable());
+        let (_, again) = stale_ctx
+            .store()
+            .get::<QeIdentity>(&(), stale_at)
+            .await
+            .unwrap();
+        assert_eq!(again.from, Source::Memory);
+
+        let expired_at = next + GRACE + 3600;
+        let expired_ctx = offline(dir.path());
+        let (_, first) = expired_ctx
+            .store()
+            .get::<QeIdentity>(&(), expired_at)
+            .await
+            .unwrap();
+        assert_eq!(first.from, Source::Disk);
+        assert!(!first.current && !first.stale && !first.acceptable());
+        let (_, second) = expired_ctx
+            .store()
+            .get::<QeIdentity>(&(), expired_at)
+            .await
+            .unwrap();
+        assert_eq!(second.from, Source::Memory);
+    }
+
+    #[tokio::test]
+    async fn host_pause_expires_after_recheck_window() {
+        let v = vendor(
+            vec![
+                status(429, vec![]),
+                status(429, vec![]),
+                pcs("2026-10-14/tcb_info_70a06d070000.json"),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let ctx = Context::new()
+            .with_test_vendor(&v.base)
+            .with_recheck(Duration::from_millis(500));
+        assert!(ctx
+            .store()
+            .get::<TcbInfo>(&[0; 6], NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+        assert!(ctx
+            .store()
+            .get::<TcbInfo>(&[1; 6], NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let (version, from) = tcb_info(&ctx, NOW).await.unwrap();
+        assert_eq!((version, from), (Some(20), Source::Vendor));
+        assert_eq!(v.hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cold_rate_window_resets_after_one_second() {
+        let v = vendor(vec![status(404, vec![])], Duration::ZERO).await;
+        let ctx = ctx(&v);
+        let limit = native::COLD_PER_SECOND;
+        for i in 0..limit {
+            let err = ctx
+                .store()
+                .get::<TcbInfo>(&[0, 0, 0, 0, 2, i as u8], NOW)
+                .await
+                .unwrap_err();
+            assert!(!err.is_retryable());
+        }
+        assert_eq!(v.hits.load(Ordering::SeqCst), limit as usize);
+        let capped = ctx
+            .store()
+            .get::<TcbInfo>(&[0, 0, 0, 0, 2, limit as u8], NOW)
+            .await
+            .unwrap_err();
+        assert!(capped.is_retryable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), limit as usize);
+
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        let after = ctx
+            .store()
+            .get::<TcbInfo>(&[0, 0, 0, 0, 2, limit as u8 + 1], NOW)
+            .await
+            .unwrap_err();
+        assert!(!after.is_retryable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), limit as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_persists_newer_to_disk_and_bumps_recheck_when_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vendor(
+            vec![
+                pcs("2026-10-14/tcb_info_70a06d070000.json"),
+                pcs("2026-10-14/tcb_info_70a06d070000_early.json"),
+                pcs("2026-10-14/tcb_info_70a06d070000_eval21.json"),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let ctx = Context::new()
+            .with_test_vendor(&v.base)
+            .with_cache_dir(dir.path())
+            .with_recheck(Duration::from_millis(500));
+
+        ctx.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(v.hits.load(Ordering::SeqCst), 0);
+        assert!(Context::held([])
+            .store()
+            .refresh::<TcbInfo>(&FMSPC, NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+
+        assert_eq!(tcb_info(&ctx, NOW).await.unwrap().0, Some(20));
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        ctx.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(tcb_info(&ctx, NOW).await.unwrap().0, Some(22));
+        assert_eq!(
+            tcb_info(&offline(dir.path()), NOW).await.unwrap(),
+            (Some(22), Source::Disk)
+        );
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        ctx.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(v.hits.load(Ordering::SeqCst), 3);
+        ctx.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(v.hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            tcb_info(&offline(dir.path()), NOW).await.unwrap(),
+            (Some(22), Source::Disk)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_on_absent_key_stores_only_on_success() {
+        let failing = vendor(vec![status(503, vec![])], Duration::ZERO).await;
+        let absent_ctx = self::ctx(&failing);
+        let native = absent_ctx.store().native.clone().unwrap();
+        let (entry, replaced, failure) = native
+            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, true, NOW)
+            .await;
+        assert!(entry.is_none() && !replaced && failure.is_some());
+        assert!(!absent_ctx.store().holds(&tcb_info_url()));
+
+        let working = vendor(
+            vec![pcs("2026-10-14/tcb_info_70a06d070000.json")],
+            Duration::ZERO,
+        )
+        .await;
+        let absent_ctx = self::ctx(&working);
+        let native = absent_ctx.store().native.clone().unwrap();
+        let (entry, replaced, failure) = native
+            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, true, NOW)
+            .await;
+        assert!(entry.is_some() && replaced && failure.is_none());
+        assert!(absent_ctx.store().holds(&tcb_info_url()));
+    }
+
+    #[tokio::test]
+    async fn cached_not_published_holds_on_offline_view() {
+        let v = vendor(vec![status(404, vec![])], Duration::ZERO).await;
+        let ctx = Context::new()
+            .with_test_vendor(&v.base)
+            .with_recheck(Duration::from_secs(300));
+        let err = ctx.store().get::<TcbInfo>(&[0; 6], NOW).await.unwrap_err();
+        assert!(matches!(err, AttestationError::CertChainError(_)));
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+
+        let mut view = ctx.store().view(&VersionFloors::default());
+        view.offline = true;
+        let offline_err = view.get::<TcbInfo>(&[0; 6], NOW).await.unwrap_err();
+        assert!(matches!(offline_err, AttestationError::CertChainError(_)));
+        #[cfg(any(feature = "gcp-tdx", feature = "gcp-snp"))]
+        assert!(view
+            .get_if_published::<TcbInfo>(&[0; 6], NOW)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn offline_view_serves_expired_memory_copy_within_recheck() {
+        let v = vendor(
+            vec![pcs(
+                "2026-10-14/td_qe_identity_2026-03-16_eval18_expired.json",
+            )],
+            Duration::ZERO,
+        )
+        .await;
+        let ctx = Context::new()
+            .with_test_vendor(&v.base)
+            .with_recheck(Duration::from_secs(300));
+        let (_, used) = ctx.store().get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert!(!used.acceptable());
+
+        for keep_failing in [false, true] {
+            let mut view = ctx.store().view(&VersionFloors::default());
+            view.offline = true;
+            view.keep_failing = keep_failing;
+            let (_, kept) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
+            assert_eq!((kept.version, kept.from), (Some(18), Source::Memory));
+            assert!(!kept.acceptable());
+        }
+    }
+
+    #[cfg(feature = "nvidia-gpu")]
+    #[tokio::test]
+    async fn unbounded_nras_jwks_is_not_due_from_evaluation_time() {
+        let (jwks, _) = raw("2026-10-14/nras_jwks.json", None);
+        let v = vendor(vec![(200, vec![], jwks)], Duration::ZERO).await;
+        let nras = format!("{}/v3/attest/gpu", v.base);
+        let ctx = Context::new()
+            .with_vendors()
+            .with_nras_urls(nras.clone(), nras)
+            .unwrap()
+            .with_recheck(Duration::ZERO);
+        let url = ctx.store().nras_jwks_url().unwrap();
+        let (_, first) = ctx
+            .store()
+            .get::<crate::collateral::NrasJwks>(&url, NOW)
+            .await
+            .unwrap();
+        assert_eq!(first.from, Source::Vendor);
+        let (_, later) = ctx
+            .store()
+            .get::<crate::collateral::NrasJwks>(&url, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(later.from, Source::Memory);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+    }
 }
