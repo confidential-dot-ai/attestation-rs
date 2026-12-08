@@ -489,6 +489,26 @@ impl std::fmt::Display for NvidiaGpuArch {
     }
 }
 
+#[cfg(feature = "nvidia-gpu")]
+impl NvidiaGpuArch {
+    pub fn kind(self) -> NvidiaDeviceKind {
+        match self {
+            NvidiaGpuArch::Hopper | NvidiaGpuArch::Blackwell => NvidiaDeviceKind::Gpu,
+            NvidiaGpuArch::Ls10 => NvidiaDeviceKind::Switch,
+        }
+    }
+}
+
+/// Whether an NVIDIA device is a GPU or an NVSwitch. Each kind attests under
+/// its own nonce domain and names its device claims with its own prefix.
+#[cfg(feature = "nvidia-gpu")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NvidiaDeviceKind {
+    Gpu,
+    Switch,
+}
+
 /// Hash algorithm used in GPU nonce / binding derivations.
 #[cfg(feature = "nvidia-gpu")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -551,6 +571,10 @@ pub struct NvidiaGpuEvidenceBundle {
 #[cfg(feature = "nvidia-gpu")]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NvidiaGpuDeviceClaims {
+    /// The kind of the group this device was verified in. `None` only in
+    /// claims serialized before verifiers recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NvidiaDeviceKind>,
     pub arch: Option<NvidiaGpuArch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ueid: Option<String>,
@@ -562,8 +586,10 @@ pub struct NvidiaGpuDeviceClaims {
     pub secboot: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbgstat: Option<String>,
+    /// A GPU's claim; absent for an NVSwitch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_version: Option<String>,
+    /// A GPU's claim; absent for an NVSwitch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vbios_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,8 +598,10 @@ pub struct NvidiaGpuDeviceClaims {
     pub nonce_match: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_signature_verified: Option<bool>,
+    /// A GPU's claim; absent for an NVSwitch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_rim_fetched: Option<bool>,
+    /// A GPU's claim; absent for an NVSwitch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vbios_rim_fetched: Option<bool>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]

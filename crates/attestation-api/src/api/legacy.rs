@@ -528,7 +528,7 @@ mod tests {
             "crl_ok": true, "report_data_match": true,
             "claims": { "launch_digest": "ab", "report_data": "01", "signed_data": "01",
                 "init_data": "", "tcb": { "type": "Tdx", "tcb_svn": "" }, "platform_data": {} },
-            "gpu": { "claims": { "overall_ok": true, "devices": [{ "arch": "HOPPER" }] },
+            "gpu": { "claims": { "overall_ok": true, "devices": [{ "kind": "gpu", "arch": "HOPPER", "hwmodel": "GH100 A01 GSP BROM" }] },
                 "archs_allowed": null, "device_count_match": true, "device_policy_met": true },
             "collateral": [{ "name": "x", "from": "held", "version": 2, "next_update": 9,
                 "current": true, "floor": 2 }] });
@@ -572,6 +572,8 @@ mod tests {
         assert_eq!(gpu["overall_ok"], true);
         assert_eq!(gpu["nonce_binding_ok"], true);
         assert_eq!(gpu["devices"][0]["arch"], "HOPPER");
+        assert_eq!(gpu["devices"][0]["kind"], "gpu");
+        assert_eq!(gpu["devices"][0]["hwmodel"], "GH100 A01 GSP BROM");
 
         let snp = Response::of(verified("snp", |v| v["gpu"] = Value::Null)).unwrap();
         let snp = serde_json::to_value(snp).unwrap();
