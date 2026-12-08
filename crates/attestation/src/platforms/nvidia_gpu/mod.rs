@@ -62,6 +62,8 @@
 
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod nras_token_tests;
 pub mod provider;
 pub(crate) mod rules;
 #[cfg(any(test, feature = "nvidia-gpu-attest"))]
