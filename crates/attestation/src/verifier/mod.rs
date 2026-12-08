@@ -83,9 +83,9 @@ impl Verifier {
         .await
     }
 
-    /// As [`Self::verify`] with only attached, held or in-memory collateral;
-    /// anything else is [`AttestationError::CollateralUnavailable`]. So is a
-    /// copy that does not pass, unless `keep_failing` (for evidence from
+    /// As [`Self::verify`] with only attached, held, in-memory, or cached disk
+    /// collateral; anything else is [`AttestationError::CollateralUnavailable`].
+    /// So is a copy that does not pass, unless `keep_failing` (for evidence from
     /// [`Self::attach_all_collateral`]: as [`Self::verify`] when a refetch
     /// found nothing better).
     pub async fn verify_offline(
