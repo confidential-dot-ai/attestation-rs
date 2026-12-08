@@ -829,10 +829,7 @@ mod tests {
     fn driver_version_parsing_and_ordering() {
         assert_eq!(parse_driver_version("570.124"), Some([570, 124, 0, 0]));
         assert_eq!(parse_driver_version("570.124.06"), Some([570, 124, 6, 0]));
-        assert_eq!(
-            parse_driver_version("595.71.05.01"),
-            Some([595, 71, 5, 1])
-        );
+        assert_eq!(parse_driver_version("595.71.05.01"), Some([595, 71, 5, 1]));
         assert!(parse_driver_version("570.9.0") < parse_driver_version("570.10.0"));
         assert!(parse_driver_version("570.124") < parse_driver_version("570.124.06"));
         assert_eq!(
@@ -858,15 +855,14 @@ mod tests {
     #[test]
     fn device_policy_validation_checks_floors() {
         let valid = crate::types::NvidiaGpuDevicePolicy {
-            min_vbios_versions: Some(vec![
-                "96.00.89.00.01".into(),
-                "97.00.E4.00.17".into(),
-            ]),
+            min_vbios_versions: Some(vec!["96.00.89.00.01".into(), "97.00.E4.00.17".into()]),
             min_driver_versions: Some(vec!["570.124.06".into(), "595.71.05".into()]),
             ..Default::default()
         };
         assert!(valid.validate().is_ok());
-        assert!(crate::types::NvidiaGpuDevicePolicy::default().validate().is_ok());
+        assert!(crate::types::NvidiaGpuDevicePolicy::default()
+            .validate()
+            .is_ok());
 
         let invalid_cases = [
             crate::types::NvidiaGpuDevicePolicy {
@@ -878,10 +874,7 @@ mod tests {
                 ..Default::default()
             },
             crate::types::NvidiaGpuDevicePolicy {
-                min_vbios_versions: Some(vec![
-                    "97.00.E4.00.17".into(),
-                    "97.00.E5.00.01".into(),
-                ]),
+                min_vbios_versions: Some(vec!["97.00.E4.00.17".into(), "97.00.E5.00.01".into()]),
                 ..Default::default()
             },
             crate::types::NvidiaGpuDevicePolicy {
@@ -918,10 +911,7 @@ mod tests {
     #[test]
     fn device_policy_enforces_per_line_vbios_and_driver_floors() {
         let policy = crate::types::NvidiaGpuDevicePolicy {
-            min_vbios_versions: Some(vec![
-                "96.00.89.00.01".into(),
-                "97.00.E4.00.17".into(),
-            ]),
+            min_vbios_versions: Some(vec!["96.00.89.00.01".into(), "97.00.E4.00.17".into()]),
             min_driver_versions: Some(vec!["570.124.06".into(), "595.71.05".into()]),
             ..Default::default()
         };
@@ -936,17 +926,29 @@ mod tests {
         // Exact floor match (including lowercase hex) and newer versions pass.
         assert!(device_policy_holds(
             "GPU-0",
-            &gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.e4.00.17"), Some("595.71.05")),
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.e4.00.17"),
+                Some("595.71.05")
+            ),
             &policy
         ));
         assert!(device_policy_holds(
             "GPU-0",
-            &gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4.00.18"), Some("595.71.06")),
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.E4.00.18"),
+                Some("595.71.06")
+            ),
             &policy
         ));
         assert!(device_policy_holds(
             "GPU-0",
-            &gpu(Some(NvidiaGpuArch::Hopper), Some("96.00.8A.00.00"), Some("570.124.06")),
+            &gpu(
+                Some(NvidiaGpuArch::Hopper),
+                Some("96.00.8A.00.00"),
+                Some("570.124.06")
+            ),
             &policy
         ));
 
@@ -954,15 +956,27 @@ mod tests {
         for (label, dc) in [
             (
                 "vbios below floor",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4.00.16"), Some("595.71.05")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.16"),
+                    Some("595.71.05"),
+                ),
             ),
             (
                 "vbios hex octet below floor",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.D9.FF.FF"), Some("595.71.05")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.D9.FF.FF"),
+                    Some("595.71.05"),
+                ),
             ),
             (
                 "vbios unlisted line",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("98.00.01.00.00"), Some("595.71.05")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("98.00.01.00.00"),
+                    Some("595.71.05"),
+                ),
             ),
             (
                 "vbios missing",
@@ -970,19 +984,35 @@ mod tests {
             ),
             (
                 "vbios malformed",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4"), Some("595.71.05")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4"),
+                    Some("595.71.05"),
+                ),
             ),
             (
                 "driver below floor",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4.00.17"), Some("595.71.04")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.17"),
+                    Some("595.71.04"),
+                ),
             ),
             (
                 "driver missing trailing component below floor",
-                gpu(Some(NvidiaGpuArch::Hopper), Some("96.00.89.00.01"), Some("570.124")),
+                gpu(
+                    Some(NvidiaGpuArch::Hopper),
+                    Some("96.00.89.00.01"),
+                    Some("570.124"),
+                ),
             ),
             (
                 "driver unlisted branch",
-                gpu(Some(NvidiaGpuArch::Hopper), Some("96.00.89.00.01"), Some("580.82.07")),
+                gpu(
+                    Some(NvidiaGpuArch::Hopper),
+                    Some("96.00.89.00.01"),
+                    Some("580.82.07"),
+                ),
             ),
             (
                 "driver missing",
@@ -990,7 +1020,11 @@ mod tests {
             ),
             (
                 "driver malformed",
-                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4.00.17"), Some("595")),
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.17"),
+                    Some("595"),
+                ),
             ),
             (
                 "unknown arch still checked and fails when missing",
@@ -1010,7 +1044,11 @@ mod tests {
         };
         assert!(!device_policy_holds(
             "GPU-0",
-            &gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.00.00.01"), Some("595.71.05")),
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.00.00.01"),
+                Some("595.71.05")
+            ),
             &hopper_only
         ));
 
