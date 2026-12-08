@@ -6,8 +6,10 @@
 //! by the vendor URL. In memory a piece is kept until a newer valid copy
 //! replaces it; a failed refetch keeps the old copy.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::any::Any;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -97,17 +99,17 @@ impl CollateralUsed {
 
 type IssuerChain = Option<Arc<str>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum RefreshSchedule {
     /// Unix seconds.
     At(i64),
     Periodic,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl RefreshSchedule {
     /// Jittered time in the last quarter of the lifetime, at least a day before `next_update`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn for_dates(dates: &Dates) -> Self {
         const DAY: i64 = 24 * 3600;
         let Some(next) = dates.next_update else {
@@ -124,7 +126,6 @@ impl RefreshSchedule {
         Self::At(earliest + (random % (latest - earliest) as u64) as i64)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn is_due(self, now: i64, age: std::time::Duration, max_age: std::time::Duration) -> bool {
         match self {
             Self::At(at) => now >= at,
@@ -133,8 +134,8 @@ impl RefreshSchedule {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Entry {
     body: Vec<u8>,
     issuer_chain: IssuerChain,
@@ -143,7 +144,6 @@ struct Entry {
     /// `(id, piece)`: what `body` verified as, and for which id.
     parsed: Arc<dyn Any + Send + Sync>,
     refresh: RefreshSchedule,
-    #[cfg(not(target_arch = "wasm32"))]
     checked_at: std::time::Instant,
     /// A background refresh of this copy is running.
     refreshing: Arc<AtomicBool>,
@@ -177,7 +177,7 @@ impl Failure {
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 fn check<C: Collateral>(
     id: &C::Id,
     body: Vec<u8>,
@@ -194,13 +194,13 @@ fn check<C: Collateral>(
         origin,
         parsed: Arc::new((id.clone(), piece)),
         refreshing: Arc::default(),
-        #[cfg(not(target_arch = "wasm32"))]
         checked_at: std::time::Instant::now(),
     })
 }
 
 /// The piece `entry` holds: as verified when stored if for this type and id,
 /// else verified now (`Collateral::verify` is pure in body, chain and id).
+#[cfg(not(target_arch = "wasm32"))]
 fn piece<C: Collateral>(entry: &Entry, id: &C::Id) -> std::result::Result<C, Failure> {
     match entry.parsed.downcast_ref::<(C::Id, C)>() {
         Some((verified_for, piece)) if verified_for == id => Ok(piece.clone()),
@@ -250,23 +250,69 @@ impl HeldBodies {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LookupPolicy {
+    #[default]
+    Standard,
+    CachedOnly,
+    CachedKeepFailing,
+}
+
+#[derive(Clone)]
+enum StoreBackend {
+    HeldOnly {
+        missing: Arc<Mutex<Vec<String>>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Native(Arc<native::Native>),
+}
+
+#[derive(Default)]
+struct VerdictView {
+    attached: Responses,
+    floors: VersionFloors,
+    policy: LookupPolicy,
+    recorded: Option<Arc<Mutex<Vec<HeldResponse>>>>,
+}
+
+struct VerifiedCopy<C> {
+    piece: C,
+    body: Vec<u8>,
+    chain: IssuerChain,
+    from: Source,
+}
+
+pub(super) struct LookupHit<C> {
+    pub piece: C,
+    pub url: String,
+    pub body: Vec<u8>,
+    pub chain: IssuerChain,
+    pub used: CollateralUsed,
+}
+
+fn keep_or_err<C>(
+    on_hand: Option<VerifiedCopy<C>>,
+    policy: LookupPolicy,
+    err: Failure,
+) -> std::result::Result<VerifiedCopy<C>, Failure> {
+    match (on_hand, policy) {
+        (Some(kept), LookupPolicy::Standard | LookupPolicy::CachedKeepFailing) => Ok(kept),
+        _ => Err(err),
+    }
+}
+
+fn record_missing(missing: &Mutex<Vec<String>>, url: &str) {
+    let mut missing = missing.lock().unwrap_or_else(|e| e.into_inner());
+    if !missing.iter().any(|u| u == url) {
+        missing.push(url.to_string());
+    }
+}
+
 /// Collateral for verifiers, from held copies, memory, disk and the vendors.
 pub struct Store {
-    /// Vendor responses supplied by the caller, by URL.
     held: Arc<Responses>,
-    /// Vendor responses attached to the evidence of one verdict, by URL.
-    attached: Responses,
-    /// The URLs a held-only store was asked for and did not hold.
-    missing: Arc<Mutex<Vec<String>>>,
-    floors: VersionFloors,
-    /// When set, every response a lookup used, each once.
-    used: Option<Arc<Mutex<Vec<HeldResponse>>>>,
-    /// Use only held, attached or in-memory pieces; never wait for a vendor.
-    pub(crate) offline: bool,
-    /// Offline, a copy that does not pass is kept rather than a miss.
-    pub(crate) keep_failing: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    native: Option<Arc<native::Native>>,
+    backend: StoreBackend,
+    view: VerdictView,
 }
 
 impl Store {
@@ -274,14 +320,10 @@ impl Store {
     pub(crate) fn held_only() -> Self {
         Self {
             held: Arc::default(),
-            attached: HashMap::new(),
-            missing: Arc::default(),
-            floors: VersionFloors::default(),
-            used: None,
-            offline: false,
-            keep_failing: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            native: None,
+            backend: StoreBackend::HeldOnly {
+                missing: Arc::default(),
+            },
+            view: VerdictView::default(),
         }
     }
 
@@ -294,16 +336,9 @@ impl Store {
         }
     }
 
-    /// This store for one verdict, judged against `floors`.
     #[cfg(any(feature = "tdx", feature = "snp"))]
-    pub(crate) fn view(&self, floors: &VersionFloors) -> Self {
-        self.view_map(HashMap::new(), floors, None)
-    }
-
-    /// As [`Self::view`], recording every response a lookup uses.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn recording_view(&self, floors: &VersionFloors) -> Self {
-        self.view_map(HashMap::new(), floors, Some(Arc::default()))
+    pub(crate) fn view(&self, floors: &VersionFloors, policy: LookupPolicy) -> Self {
+        self.view_map(HashMap::new(), floors, policy, None)
     }
 
     /// As [`Self::view`], with the `attached` pieces validated and carried
@@ -312,8 +347,9 @@ impl Store {
         &self,
         attached: &[AttachedCollateral],
         floors: &VersionFloors,
+        policy: LookupPolicy,
     ) -> Result<Self> {
-        Ok(self.view_map(attached_map(attached)?, floors, None))
+        Ok(self.view_map(attached_map(attached)?, floors, policy, None))
     }
 
     /// As [`Self::view_with_attached`], recording every response a lookup uses.
@@ -322,31 +358,36 @@ impl Store {
         attached: &[AttachedCollateral],
         floors: &VersionFloors,
     ) -> Result<Self> {
-        Ok(self.view_map(attached_map(attached)?, floors, Some(Arc::default())))
+        Ok(self.view_map(
+            attached_map(attached)?,
+            floors,
+            LookupPolicy::Standard,
+            Some(Arc::default()),
+        ))
     }
 
     fn view_map(
         &self,
         attached: Responses,
         floors: &VersionFloors,
-        used: Option<Arc<Mutex<Vec<HeldResponse>>>>,
+        policy: LookupPolicy,
+        recorded: Option<Arc<Mutex<Vec<HeldResponse>>>>,
     ) -> Self {
         Self {
             held: self.held.clone(),
-            attached,
-            missing: self.missing.clone(),
-            floors: floors.clone(),
-            used,
-            offline: false,
-            keep_failing: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            native: self.native.clone(),
+            backend: self.backend.clone(),
+            view: VerdictView {
+                attached,
+                floors: floors.clone(),
+                policy,
+                recorded,
+            },
         }
     }
 
     /// Keep `url`'s response in what a recording view used.
     pub(crate) fn record(&self, url: String, body: Vec<u8>, chain: IssuerChain) {
-        if let Some(record) = &self.used {
+        if let Some(record) = &self.view.recorded {
             let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
             if !record.iter().any(|(u, _, _)| *u == url) {
                 record.push((url, body, chain.map(|c| c.to_string())));
@@ -359,7 +400,7 @@ impl Store {
     pub(crate) fn held_or_attached_body(&self, url: &str) -> Option<&[u8]> {
         self.held
             .get(url)
-            .or_else(|| self.attached.get(url))
+            .or_else(|| self.view.attached.get(url))
             .map(|(body, _)| body.as_slice())
     }
 
@@ -375,7 +416,7 @@ impl Store {
 
     /// The responses a recording view used, in the order first used.
     pub(crate) fn used(&self) -> Vec<HeldResponse> {
-        self.used.as_ref().map_or_else(Vec::new, |u| {
+        self.view.recorded.as_ref().map_or_else(Vec::new, |u| {
             u.lock().unwrap_or_else(|e| e.into_inner()).clone()
         })
     }
@@ -387,10 +428,13 @@ impl Store {
     /// The vendor URLs a held-only store was asked for and did not hold,
     /// each once. A store with memory or a network records nothing.
     pub fn missing(&self) -> Vec<String> {
-        self.missing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        match &self.backend {
+            StoreBackend::HeldOnly { missing } => {
+                missing.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            StoreBackend::Native(_) => Vec::new(),
+        }
     }
 
     /// The piece `id` names, verified, and what the verdict should say about
@@ -398,9 +442,17 @@ impl Store {
     /// refuses the piece, even when another copy is good: a bad attached
     /// piece makes the evidence not genuine.
     pub async fn get<C: Collateral>(&self, id: &C::Id, now: i64) -> Result<(C, CollateralUsed)> {
-        self.lookup(id, now)
+        let hit = self
+            .lookup_in::<C>(
+                id,
+                now,
+                &self.view.attached,
+                &self.view.floors,
+                self.view.policy,
+            )
             .await
-            .map_err(|e| e.into_error(&C::name(id)))
+            .map_err(|e| e.into_error(&C::name(id)))?;
+        Ok(self.finish_lookup(hit))
     }
 
     /// As [`Self::get`], but `None` when the vendor publishes no such piece
@@ -411,104 +463,146 @@ impl Store {
         id: &C::Id,
         now: i64,
     ) -> Result<Option<(C, CollateralUsed)>> {
-        match self.lookup(id, now).await {
-            Ok(got) => Ok(Some(got)),
+        match self
+            .lookup_in::<C>(
+                id,
+                now,
+                &self.view.attached,
+                &self.view.floors,
+                self.view.policy,
+            )
+            .await
+        {
+            Ok(hit) => Ok(Some(self.finish_lookup(hit))),
             Err(Failure::Unavailable(e)) if e.not_found() => Ok(None),
             Err(Failure::NotPublished(_)) => Ok(None),
             Err(e) => Err(e.into_error(&C::name(id))),
         }
     }
 
-    pub(super) async fn lookup<C: Collateral>(
+    fn finish_lookup<C>(&self, hit: LookupHit<C>) -> (C, CollateralUsed) {
+        if self.view.recorded.is_some() {
+            self.record(hit.url, hit.body, hit.chain);
+        }
+        (hit.piece, hit.used)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn lookup_for_serve<C: Collateral>(
         &self,
         id: &C::Id,
         now: i64,
-    ) -> std::result::Result<(C, CollateralUsed), Failure> {
+    ) -> std::result::Result<LookupHit<C>, Failure> {
+        let empty = HashMap::new();
+        self.lookup_in::<C>(
+            id,
+            now,
+            &empty,
+            &VersionFloors::default(),
+            LookupPolicy::Standard,
+        )
+        .await
+    }
+
+    async fn lookup_in<C: Collateral>(
+        &self,
+        id: &C::Id,
+        now: i64,
+        attached: &Responses,
+        floors: &VersionFloors,
+        policy: LookupPolicy,
+    ) -> std::result::Result<LookupHit<C>, Failure> {
         let url = C::url(id);
-        let floor = C::floor(id, &self.floors);
-        // The newest of the copies on hand; on a tie, the first of held,
-        // cached, attached. Attached pieces never push the verifier back.
-        let mut best: Option<(C, Vec<u8>, IssuerChain, Source)> = None;
-        for (body, chain, from) in self.on_hand::<C>(&url, id).await {
-            let piece = C::verify(&body, chain.as_deref(), id).map_err(Failure::refused)?;
-            if best
-                .as_ref()
-                .is_none_or(|(b, ..)| !b.dates().not_older_than(&piece.dates()))
-            {
-                best = Some((piece, body, chain, from));
-            }
-        }
+        let floor = C::floor(id, floors);
+        let on_hand = self.best_on_hand::<C>(&url, id, attached).await?;
         let acceptable = |p: &C| {
             CollateralUsed::new(String::new(), Source::Held, p.dates(), floor, now).acceptable()
         };
-        // Nothing on hand, or nothing that passes (a piece in grace passes):
-        // the fallback may have better. A held-only store lists the URL as
-        // missing, so the caller can fetch it.
-        if best.as_ref().is_none_or(|(p, ..)| !acceptable(p)) {
-            match self.load::<C>(url.clone(), id, now, floor).await {
-                Ok((entry, from)) => {
-                    if best
-                        .as_ref()
-                        .is_none_or(|(b, ..)| !b.dates().not_older_than(&entry.dates))
-                    {
-                        let piece = piece::<C>(&entry, id)?;
-                        best = Some((piece, entry.body, entry.issuer_chain, from));
+        let chosen = match on_hand {
+            Some(copy) if acceptable(&copy.piece) => copy,
+            on_hand => match &self.backend {
+                #[cfg(not(target_arch = "wasm32"))]
+                StoreBackend::Native(native) => {
+                    match native.entry::<C>(url.clone(), id, now, floor, policy).await {
+                        Ok((entry, from)) => match on_hand {
+                            Some(kept) if kept.piece.dates().not_older_than(&entry.dates) => kept,
+                            _ => VerifiedCopy {
+                                piece: piece::<C>(&entry, id)?,
+                                body: entry.body,
+                                chain: entry.issuer_chain,
+                                from,
+                            },
+                        },
+                        Err(e) => keep_or_err(on_hand, policy, e)?,
                     }
                 }
-                // Offline, a copy that does not pass is a miss, as online it is refetched.
-                Err(e) if best.is_none() || (self.offline && !self.keep_failing) => return Err(e),
-                // The kept copy already verified; it just does not pass.
-                Err(_) => {}
-            }
-        }
-        let (piece, body, chain, from) = best.expect("a copy or an error");
-        let dates = piece.dates();
-        self.record(url, body, chain);
-        let used = CollateralUsed::new(C::name(id), from, dates, floor, now);
-        Ok((piece, used))
+                StoreBackend::HeldOnly { missing } => {
+                    record_missing(missing, &url);
+                    keep_or_err(
+                        on_hand,
+                        policy,
+                        Failure::Unavailable(Unavailable::offline()),
+                    )?
+                }
+            },
+        };
+        let used = CollateralUsed::new(C::name(id), chosen.from, chosen.piece.dates(), floor, now);
+        Ok(LookupHit {
+            piece: chosen.piece,
+            url,
+            body: chosen.body,
+            chain: chosen.chain,
+            used,
+        })
     }
 
-    /// The copies of `url` this store has without asking anyone: held,
-    /// cached in memory or on disk, attached.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    async fn on_hand<C: Collateral>(
+    /// INVARIANT: every on-hand copy is verified so a forged attached copy refuses the piece.
+    async fn best_on_hand<C: Collateral>(
         &self,
         url: &str,
         id: &C::Id,
-    ) -> Vec<(Vec<u8>, IssuerChain, Source)> {
-        let mut copies = Vec::new();
+        attached: &Responses,
+    ) -> std::result::Result<Option<VerifiedCopy<C>>, Failure> {
+        let mut best: Option<VerifiedCopy<C>> = None;
+        let mut consider = |candidate: VerifiedCopy<C>| {
+            if best
+                .as_ref()
+                .is_none_or(|b| !b.piece.dates().not_older_than(&candidate.piece.dates()))
+            {
+                best = Some(candidate);
+            }
+        };
         if let Some((body, chain)) = self.held.get(url) {
-            copies.push((body.clone(), chain.clone(), Source::Held));
+            let piece = C::verify(body, chain.as_deref(), id).map_err(Failure::refused)?;
+            consider(VerifiedCopy {
+                piece,
+                body: body.clone(),
+                chain: chain.clone(),
+                from: Source::Held,
+            });
         }
-        if let Some((body, chain)) = self.attached.get(url) {
+        if let Some((body, chain)) = attached.get(url) {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(native) = &self.native {
-                if let Some(e) = native.cached::<C>(url, id).await {
-                    copies.push((e.body, e.issuer_chain, e.origin));
+            if let StoreBackend::Native(native) = &self.backend {
+                if let Some(entry) = native.cached::<C>(url, id).await {
+                    let cached_piece = piece::<C>(&entry, id)?;
+                    consider(VerifiedCopy {
+                        piece: cached_piece,
+                        body: entry.body,
+                        chain: entry.issuer_chain,
+                        from: entry.origin,
+                    });
                 }
             }
-            copies.push((body.clone(), chain.clone(), Source::Attached));
+            let piece = C::verify(body, chain.as_deref(), id).map_err(Failure::refused)?;
+            consider(VerifiedCopy {
+                piece,
+                body: body.clone(),
+                chain: chain.clone(),
+                from: Source::Attached,
+            });
         }
-        copies
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    async fn load<C: Collateral>(
-        &self,
-        url: String,
-        id: &C::Id,
-        now: i64,
-        floor: Option<u64>,
-    ) -> std::result::Result<(Entry, Source), Failure> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(native) = &self.native {
-            return native.entry::<C>(url, id, now, floor, self.offline).await;
-        }
-        let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
-        if !missing.contains(&url) {
-            missing.push(url);
-        }
-        Err(Failure::Unavailable(Unavailable::offline()))
+        Ok(best)
     }
 
     /// Where NRAS publishes its key set, from the configured NRAS URL.
@@ -527,24 +621,32 @@ impl Store {
     /// unknown key), unless it was checked with the vendor in the last few
     /// minutes; replace the copy in memory only with a valid copy that is
     /// not older. `Err` says why the refetch failed (the old copy, if any,
-    /// is kept). A piece not in memory is left alone.
+    /// is kept). An offline or held-only store returns
+    /// [`AttestationError::CollateralUnavailable`]; on an online store, a piece
+    /// not in memory is left alone.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub async fn refresh<C: Collateral>(&self, id: &C::Id, now: i64) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(native) = self.native.as_ref().filter(|_| !self.offline) {
-            let url = C::url(id);
-            if native.mem.contains_key(&url) {
-                return match native
-                    .refresh::<C>(&url, id, native::RefreshTrigger::Forced, now)
-                    .await
-                {
-                    native::RefreshOutcome::Replaced(_) | native::RefreshOutcome::Kept(_) => Ok(()),
-                    native::RefreshOutcome::Failed { failure, .. } => {
-                        Err(failure.into_error(&C::name(id)))
-                    }
-                };
+        if let (StoreBackend::Native(native), LookupPolicy::Standard) =
+            (&self.backend, self.view.policy)
+        {
+            if let Some(online) = native.fetcher() {
+                let url = C::url(id);
+                if native.mem.contains_key(&url) {
+                    return match native
+                        .refresh::<C>(online, &url, id, native::RefreshTrigger::Forced, now)
+                        .await
+                    {
+                        native::RefreshOutcome::Replaced(_) | native::RefreshOutcome::Kept(_) => {
+                            Ok(())
+                        }
+                        native::RefreshOutcome::Failed { failure, .. } => {
+                            Err(failure.into_error(&C::name(id)))
+                        }
+                    };
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         Err(Failure::Unavailable(Unavailable::offline()).into_error(&C::name(id)))
     }
@@ -552,23 +654,40 @@ impl Store {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Store {
-    /// Memory, and the vendors unless `offline`.
-    pub(crate) fn new(offline: bool) -> Self {
-        let vendor = (!offline).then(crate::collateral::vendor::Vendor::new);
+    pub(crate) fn online() -> Self {
         Self {
-            native: Some(Arc::new(native::Native::new(vendor))),
-            ..Self::held_only()
+            held: Arc::default(),
+            backend: StoreBackend::Native(Arc::new(native::Native::online())),
+            view: VerdictView::default(),
+        }
+    }
+
+    pub(crate) fn offline() -> Self {
+        Self {
+            held: Arc::default(),
+            backend: StoreBackend::Native(Arc::new(native::Native::offline())),
+            view: VerdictView::default(),
+        }
+    }
+
+    fn native(&self) -> Option<&Arc<native::Native>> {
+        match &self.backend {
+            StoreBackend::Native(native) => Some(native),
+            StoreBackend::HeldOnly { .. } => None,
         }
     }
 
     /// Only while the context is being built, before any view shares it.
     pub(crate) fn native_mut(&mut self) -> Option<&mut native::Native> {
-        self.native.as_mut().and_then(Arc::get_mut)
+        match &mut self.backend {
+            StoreBackend::Native(native) => Arc::get_mut(native),
+            StoreBackend::HeldOnly { .. } => None,
+        }
     }
 
     #[cfg(feature = "nvidia-gpu")]
     pub(crate) fn vendor(&self) -> Option<&crate::collateral::vendor::Vendor> {
-        self.native.as_ref()?.vendor.as_ref()
+        self.native()?.fetcher().map(|o| &o.vendor)
     }
 
     /// NRAS's answer for `request`, asked now unless offline.
@@ -577,10 +696,14 @@ impl Store {
         &self,
         request: &crate::platforms::nvidia_gpu::provider::NrasRequest,
     ) -> Result<Vec<u8>> {
-        match self.native.as_ref().filter(|_| !self.offline) {
-            Some(native) => native.nras(request).await,
-            None => Err(Unavailable::offline().into_error("NRAS attestation")),
+        if let (StoreBackend::Native(native), LookupPolicy::Standard) =
+            (&self.backend, self.view.policy)
+        {
+            if let Some(online) = native.fetcher() {
+                return online.nras(request).await;
+            }
         }
+        Err(Unavailable::offline().into_error("NRAS attestation"))
     }
 
     /// Keep `response` in memory as the vendor's answer for `id`.
@@ -588,19 +711,17 @@ impl Store {
     pub(crate) async fn keep<C: Collateral>(&self, id: &C::Id, response: HeldResponse) {
         let (url, body, chain) = response;
         let entry = check::<C>(id, body, chain, Source::Vendor).ok().unwrap();
-        self.native.as_ref().unwrap().mem.insert(url, entry).await;
+        self.native().unwrap().mem.insert(url, entry).await;
     }
 
     /// Whether the piece at vendor `url` is in memory.
     pub fn holds(&self, url: &str) -> bool {
-        self.native
-            .as_ref()
-            .is_some_and(|n| n.mem.contains_key(url))
+        self.native().is_some_and(|n| n.mem.contains_key(url))
     }
 
     /// About how many pieces are held in memory.
     pub fn count(&self) -> u64 {
-        self.native.as_ref().map_or(0, |n| n.mem.entry_count())
+        self.native().map_or(0, |n| n.mem.entry_count())
     }
 }
 
@@ -609,7 +730,7 @@ mod native {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use moka::ops::compute::Op;
+    use moka::ops::compute::{CompResult, Op};
     use tokio::sync::{OwnedSemaphorePermit as Permit, Semaphore};
 
     #[cfg(feature = "nvidia-gpu")]
@@ -790,26 +911,23 @@ mod native {
         })
     }
 
-    pub(crate) struct Native {
-        pub(super) mem: moka::future::Cache<String, Entry>,
-        /// Pieces the evidence names that the vendor answered "not
-        /// published" for, and pieces the upstream failed to send, with the
-        /// answer and when.
+    pub(crate) enum Network {
+        Offline,
+        Online(Box<OnlineFetcher>),
+    }
+
+    pub(crate) struct OnlineFetcher {
+        pub(crate) vendor: Vendor,
         failed: moka::future::Cache<String, (Instant, Failure)>,
-        pub(crate) disk: Option<Disk>,
-        pub(crate) vendor: Option<Vendor>,
-        /// Do not ask the vendor about one piece more often than this.
         pub(crate) recheck: Duration,
         hosts: Mutex<HashMap<String, HostLimiter>>,
     }
 
-    impl Native {
-        pub(crate) fn new(vendor: Option<Vendor>) -> Self {
+    impl OnlineFetcher {
+        fn new() -> Self {
             Self {
-                mem: moka::future::Cache::new(4096),
+                vendor: Vendor::new(),
                 failed: moka::future::Cache::new(4096),
-                disk: None,
-                vendor,
                 recheck: Duration::from_secs(300),
                 hosts: Mutex::default(),
             }
@@ -826,123 +944,12 @@ mod native {
             }
         }
 
-        /// The copy in memory (an acceptable one even when due, refreshing it in
-        /// the background), else a fetched one unless `offline`.
-        pub(super) async fn entry<C: Collateral>(
-            self: &Arc<Self>,
-            url: String,
-            id: &C::Id,
-            now: i64,
-            floor: Option<u64>,
-            offline: bool,
-        ) -> std::result::Result<(Entry, Source), Failure> {
-            let acceptable = |e: &Entry| {
-                CollateralUsed::new(String::new(), Source::Memory, e.dates, floor, now).acceptable()
-            };
-            match self.mem.get(&url).await {
-                Some(entry) if self.due(&entry, now, RefreshTrigger::Scheduled) => {
-                    if acceptable(&entry) && self.refresh_later::<C>(&entry, &url, id, now) {
-                        return Ok((entry, Source::Memory));
-                    }
-                    if offline {
-                        return Err(Failure::Unavailable(Unavailable::offline()));
-                    }
-                    match self
-                        .refresh::<C>(&url, id, RefreshTrigger::Scheduled, now)
-                        .await
-                    {
-                        RefreshOutcome::Replaced(new) => {
-                            let origin = new.origin;
-                            Ok((new, origin))
-                        }
-                        RefreshOutcome::Kept(kept) => Ok((kept, Source::Memory)),
-                        RefreshOutcome::Failed { kept, .. } => {
-                            Ok((kept.unwrap_or(entry), Source::Memory))
-                        }
-                    }
-                }
-                Some(entry) => Ok((entry, Source::Memory)),
-                None => {
-                    // What the vendor answered "not published" for stays so offline.
-                    if let Some((at, f @ Failure::NotPublished(_))) = self.failed.get(&url).await {
-                        if offline && at.elapsed() < self.recheck {
-                            return Err(f);
-                        }
-                    }
-                    // A disk copy that passes (offline) or is current needs no fetch.
-                    let fits =
-                        |e: &Entry| offline && acceptable(e) || !offline && e.dates.current(now);
-                    if let Some(on_disk) = self.cached::<C>(&url, id).await.filter(fits) {
-                        self.mem.insert(url, on_disk.clone()).await;
-                        return Ok((on_disk, Source::Disk));
-                    }
-                    if offline {
-                        return Err(Failure::Unavailable(Unavailable::offline()));
-                    }
-                    let _waiting = self.slot(&url, SlotKind::Waiter)?;
-                    let loaded = self
-                        .mem
-                        .try_get_with(url.clone(), self.load::<C>(&url, id, now));
-                    loaded
-                        .await
-                        .map(|e| (e.clone(), e.origin))
-                        .map_err(|e| (*e).clone())
-                }
-            }
-        }
-
-        /// Refresh `entry` at `url` in the background, once at a time, if
-        /// there is a runtime. True when a refresh is running.
-        fn refresh_later<C: Collateral>(
-            self: &Arc<Self>,
-            entry: &Entry,
-            url: &str,
-            id: &C::Id,
-            now: i64,
-        ) -> bool {
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return false;
-            };
-            /// Clears the flag when the refresh ends, even by a panic.
-            struct Done(Arc<AtomicBool>);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            if !entry.refreshing.swap(true, Ordering::AcqRel) {
-                let done = Done(entry.refreshing.clone());
-                let (native, url, id) = (self.clone(), url.to_string(), id.clone());
-                runtime.spawn(async move {
-                    let _done = done;
-                    let _ = native
-                        .refresh::<C>(&url, &id, RefreshTrigger::Scheduled, now)
-                        .await;
-                });
-            }
-            true
-        }
-
-        /// The copy in memory, else a valid copy on disk; nothing fetched.
-        pub(super) async fn cached<C: Collateral>(&self, url: &str, id: &C::Id) -> Option<Entry> {
-            if let Some(mut e) = self.mem.get(url).await {
-                e.origin = Source::Memory;
-                return Some(e);
-            }
-            let (body, chain) = self.disk.as_ref()?.read(url)?;
-            check::<C>(id, body, chain, Source::Disk).ok()
-        }
-
         async fn fetch<C: Collateral>(
             &self,
             url: &str,
             id: &C::Id,
             cold: bool,
         ) -> std::result::Result<Entry, Failure> {
-            let vendor = self
-                .vendor
-                .as_ref()
-                .ok_or_else(|| Failure::Unavailable(Unavailable::offline()))?;
             if let Some((at, failure)) = self.failed.get(url).await {
                 let stands = match &failure {
                     Failure::Unavailable(e) => self.recheck.min(
@@ -961,7 +968,7 @@ mod native {
                 RateBudget::None
             };
             let _slot = self.admit(url, budget)?;
-            let (direct, mut fetched) = Box::pin(vendor.fetch(url)).await;
+            let (direct, mut fetched) = Box::pin(self.vendor.fetch(url)).await;
             if let Err(e) = &mut fetched {
                 if direct && matches!(e.status, Some(429 | 503)) {
                     let pause = self.pause(url, e.retry_after);
@@ -971,10 +978,6 @@ mod native {
             let (body, chain) = match fetched {
                 Ok(fetched) => fetched,
                 Err(e) if e.not_found() || (C::NAMED_BY_EVIDENCE && e.status == Some(400)) => {
-                    // The vendor does not know the chip or platform the
-                    // evidence names: for a piece the evidence names, the
-                    // evidence is at fault and retrying will not help. Only
-                    // the vendor itself can say so, not a cache in between.
                     if !C::NAMED_BY_EVIDENCE || !direct {
                         return Err(Failure::Unavailable(e));
                     }
@@ -988,8 +991,6 @@ mod native {
                     return Err(failure);
                 }
                 Err(e) => {
-                    // The upstream is down or overloaded: let its clients
-                    // wait out an outage rather than each try again.
                     let outage = e.status.is_none_or(|s| s >= 500 || matches!(s, 408 | 429));
                     let failure = Failure::Unavailable(e);
                     if outage {
@@ -1060,11 +1061,9 @@ mod native {
         #[cfg(feature = "nvidia-gpu")]
         pub(super) async fn nras(&self, request: &NrasRequest) -> Result<Vec<u8>> {
             let refused = |f: Failure| f.into_error("NRAS attestation");
-            let offline = Failure::Unavailable(Unavailable::offline());
-            let vendor = self.vendor.as_ref().ok_or(offline).map_err(refused)?;
-            let url = vendor.nras_url(request.arch);
+            let url = self.vendor.nras_url(request.arch);
             let _slot = self.admit(url, RateBudget::Nras).map_err(refused)?;
-            let mut answer = vendor.nras_attest(request).await;
+            let mut answer = self.vendor.nras_attest(request).await;
             if let Err(AttestationError::CollateralUnavailable {
                 retry_after: Some(s),
                 ..
@@ -1075,7 +1074,219 @@ mod native {
             }
             answer
         }
+    }
 
+    pub(crate) struct Native {
+        pub(super) mem: moka::future::Cache<String, Entry>,
+        pub(crate) disk: Option<Disk>,
+        pub(crate) network: Network,
+    }
+
+    impl Native {
+        pub(crate) fn online() -> Self {
+            Self {
+                mem: moka::future::Cache::new(4096),
+                disk: None,
+                network: Network::Online(Box::new(OnlineFetcher::new())),
+            }
+        }
+
+        pub(crate) fn offline() -> Self {
+            Self {
+                mem: moka::future::Cache::new(4096),
+                disk: None,
+                network: Network::Offline,
+            }
+        }
+
+        pub(super) fn fetcher(&self) -> Option<&OnlineFetcher> {
+            match &self.network {
+                Network::Online(online) => Some(online),
+                Network::Offline => None,
+            }
+        }
+
+        pub(crate) fn fetcher_mut(&mut self) -> Option<&mut OnlineFetcher> {
+            match &mut self.network {
+                Network::Online(online) => Some(online),
+                Network::Offline => None,
+            }
+        }
+
+        pub(super) async fn entry<C: Collateral>(
+            self: &Arc<Self>,
+            url: String,
+            id: &C::Id,
+            now: i64,
+            floor: Option<u64>,
+            policy: LookupPolicy,
+        ) -> std::result::Result<(Entry, Source), Failure> {
+            let acceptable = |e: &Entry| {
+                CollateralUsed::new(String::new(), Source::Memory, e.dates, floor, now).acceptable()
+            };
+            let online = match &self.network {
+                Network::Offline => {
+                    if let Some(entry) = self.mem.get(&url).await {
+                        return match policy {
+                            LookupPolicy::CachedOnly if !acceptable(&entry) => {
+                                Err(Failure::Unavailable(Unavailable::offline()))
+                            }
+                            LookupPolicy::Standard
+                            | LookupPolicy::CachedOnly
+                            | LookupPolicy::CachedKeepFailing => Ok((entry, Source::Memory)),
+                        };
+                    }
+                    let fits = |e: &Entry| match policy {
+                        LookupPolicy::Standard => true,
+                        LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => acceptable(e),
+                    };
+                    if let Some(on_disk) = self.read_disk::<C>(&url, id).filter(fits) {
+                        return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                    }
+                    return Err(Failure::Unavailable(Unavailable::offline()));
+                }
+                Network::Online(online) => online.as_ref(),
+            };
+            match self.mem.get(&url).await {
+                Some(entry) if online.due(&entry, now, RefreshTrigger::Scheduled) => {
+                    if acceptable(&entry) && self.refresh_later::<C>(&entry, &url, id, now) {
+                        return Ok((entry, Source::Memory));
+                    }
+                    match policy {
+                        LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        LookupPolicy::Standard => {}
+                    }
+                    match self
+                        .refresh::<C>(online, &url, id, RefreshTrigger::Scheduled, now)
+                        .await
+                    {
+                        RefreshOutcome::Replaced(new) => {
+                            let origin = new.origin;
+                            Ok((new, origin))
+                        }
+                        RefreshOutcome::Kept(kept) => Ok((kept, Source::Memory)),
+                        RefreshOutcome::Failed { kept, .. } => {
+                            Ok((kept.unwrap_or(entry), Source::Memory))
+                        }
+                    }
+                }
+                Some(entry) => Ok((entry, Source::Memory)),
+                None => match policy {
+                    LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
+                        if let Some((at, f @ Failure::NotPublished(_))) =
+                            online.failed.get(&url).await
+                        {
+                            if at.elapsed() < online.recheck {
+                                return Err(f);
+                            }
+                        }
+                        if let Some(on_disk) = self.read_disk::<C>(&url, id).filter(acceptable) {
+                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                        }
+                        Err(Failure::Unavailable(Unavailable::offline()))
+                    }
+                    LookupPolicy::Standard => {
+                        if let Some(on_disk) = self
+                            .read_disk::<C>(&url, id)
+                            .filter(|e| e.dates.current(now))
+                        {
+                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                        }
+                        let _waiting = online.slot(&url, SlotKind::Waiter)?;
+                        let loaded = self
+                            .mem
+                            .try_get_with(url.clone(), self.load::<C>(online, &url, id, now));
+                        loaded
+                            .await
+                            .map(|e| (e.clone(), e.origin))
+                            .map_err(|e| (*e).clone())
+                    }
+                },
+            }
+        }
+
+        async fn insert_disk_if_newer(&self, url: String, candidate: Entry) -> (Entry, Source) {
+            match self
+                .mem
+                .entry(url)
+                .and_compute_with(|current| async move {
+                    match current.map(|e| e.into_value()) {
+                        Some(existing) if existing.dates.not_older_than(&candidate.dates) => {
+                            Op::Nop
+                        }
+                        _ => Op::Put(candidate),
+                    }
+                })
+                .await
+            {
+                CompResult::Unchanged(entry) => (entry.into_value(), Source::Memory),
+                CompResult::Inserted(entry) | CompResult::ReplacedWith(entry) => {
+                    (entry.into_value(), Source::Disk)
+                }
+                CompResult::StillNone(_) | CompResult::Removed(_) => {
+                    unreachable!("only Op::Put or Op::Nop on an existing entry is returned")
+                }
+            }
+        }
+
+        /// Refresh `entry` at `url` in the background, once at a time, if
+        /// there is a runtime. True when a refresh is running.
+        fn refresh_later<C: Collateral>(
+            self: &Arc<Self>,
+            entry: &Entry,
+            url: &str,
+            id: &C::Id,
+            now: i64,
+        ) -> bool {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return false;
+            };
+            /// Clears the flag when the refresh ends, even by a panic.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            if !entry.refreshing.swap(true, Ordering::AcqRel) {
+                let done = Done(entry.refreshing.clone());
+                let (native, url, id) = (self.clone(), url.to_string(), id.clone());
+                runtime.spawn(async move {
+                    let _done = done;
+                    if let Some(online) = native.fetcher() {
+                        let _ = native
+                            .refresh::<C>(online, &url, &id, RefreshTrigger::Scheduled, now)
+                            .await;
+                    }
+                });
+            }
+            true
+        }
+
+        fn read_disk<C: Collateral>(&self, url: &str, id: &C::Id) -> Option<Entry> {
+            let (body, chain) = self.disk.as_ref()?.read(url)?;
+            match check::<C>(id, body, chain, Source::Disk) {
+                Ok(entry) => Some(entry),
+                Err(_) => {
+                    log::warn!(
+                        "collateral cache: ignoring {}: it does not verify",
+                        C::name(id)
+                    );
+                    None
+                }
+            }
+        }
+
+        /// The copy in memory, else a valid copy on disk.
+        pub(super) async fn cached<C: Collateral>(&self, url: &str, id: &C::Id) -> Option<Entry> {
+            if let Some(mut e) = self.mem.get(url).await {
+                e.origin = Source::Memory;
+                return Some(e);
+            }
+            self.read_disk::<C>(url, id)
+        }
         fn store(&self, url: &str, entry: &Entry) {
             if let Some(disk) = &self.disk {
                 disk.write(url, &entry.body, entry.issuer_chain.as_deref());
@@ -1086,32 +1297,18 @@ mod native {
         /// the disk copy anyway.
         async fn load<C: Collateral>(
             &self,
+            online: &OnlineFetcher,
             url: &str,
             id: &C::Id,
             now: i64,
         ) -> std::result::Result<Entry, Failure> {
-            let on_disk =
-                self.disk.as_ref().and_then(|d| d.read(url)).and_then(
-                    |(body, chain)| match check::<C>(id, body, chain, Source::Disk) {
-                        Ok(e) => Some(e),
-                        Err(_) => {
-                            log::warn!(
-                                "collateral cache: ignoring {}: it does not verify",
-                                C::name(id)
-                            );
-                            None
-                        }
-                    },
-                );
-            // A current disk copy is served as is: a process that only loads
-            // (the CLI) would otherwise ask the vendor on every run near
-            // nextUpdate. Refresh-ahead applies once it is in memory.
+            let on_disk = self.read_disk::<C>(url, id);
             if let Some(e) = &on_disk {
                 if e.dates.current(now) {
                     return Ok(e.clone());
                 }
             }
-            let fetched = self.fetch::<C>(url, id, on_disk.is_none()).await;
+            let fetched = online.fetch::<C>(url, id, on_disk.is_none()).await;
             match (fetched, on_disk) {
                 (Ok(new), Some(old)) if !new.dates.not_older_than(&old.dates) => Ok(old),
                 (Ok(new), _) => {
@@ -1126,6 +1323,7 @@ mod native {
         /// Concurrent refreshes of one piece run one at a time.
         pub(super) async fn refresh<C: Collateral>(
             &self,
+            online: &OnlineFetcher,
             url: &str,
             id: &C::Id,
             trigger: RefreshTrigger,
@@ -1139,11 +1337,11 @@ mod native {
                     let disposition = &mut disposition;
                     async move {
                         match current.map(|e| e.into_value()) {
-                            Some(existing) if !self.due(&existing, now, trigger) => {
+                            Some(existing) if !online.due(&existing, now, trigger) => {
                                 *disposition = Some(RefreshDisposition::Kept);
                                 Op::Nop
                             }
-                            Some(existing) => match self.fetch::<C>(url, id, false).await {
+                            Some(existing) => match online.fetch::<C>(url, id, false).await {
                                 Ok(new) if new.dates.not_older_than(&existing.dates) => {
                                     self.store(url, &new);
                                     *disposition = Some(RefreshDisposition::Replaced);
@@ -1162,7 +1360,7 @@ mod native {
                                     Op::Put(kept)
                                 }
                             },
-                            None => match self.fetch::<C>(url, id, false).await {
+                            None => match online.fetch::<C>(url, id, false).await {
                                 Ok(new) => {
                                     self.store(url, &new);
                                     *disposition = Some(RefreshDisposition::Replaced);
@@ -1699,9 +1897,9 @@ mod tests {
         assert_eq!(qe_identity(&ctx).await.unwrap().1, Source::Disk);
         // With the host's request slots taken, a fetch is refused unsent.
         let (ctx, url) = (self::ctx(&v), tcb_info_url());
-        let native = ctx.store().native.clone().unwrap();
+        let online = ctx.store().native().unwrap().fetcher().unwrap();
         let _taken: Vec<_> = (0..native::IN_FLIGHT_PER_HOST)
-            .map(|_| native.slot(&url, native::SlotKind::InFlight).ok().unwrap())
+            .map(|_| online.slot(&url, native::SlotKind::InFlight).ok().unwrap())
             .collect();
         assert!(tcb_info(&ctx, NOW).await.err().unwrap().is_retryable());
         assert_eq!(v.hits.load(Ordering::SeqCst), 1);
@@ -1866,8 +2064,7 @@ mod tests {
         // Offline, an expired disk copy is a miss, and memory keeps nothing.
         let disk = ctx(&v).with_cache_dir(dir.path());
         let store = disk.store();
-        let mut view = store.view(&VersionFloors::default());
-        view.offline = true;
+        let view = store.view(&VersionFloors::default(), LookupPolicy::CachedOnly);
         let missed = view.get::<QeIdentity>(&(), NOW).await.err().unwrap();
         assert!(missed.is_retryable() && !store.holds(&url));
     }
@@ -2056,7 +2253,7 @@ mod tests {
         let v = vendor(vec![pcs("2026-10-14/td_qe_identity.json")], Duration::ZERO).await;
         let view = ctx(&v)
             .store()
-            .view_with_attached(&attached(), &floors)
+            .view_with_attached(&attached(), &floors, LookupPolicy::Standard)
             .unwrap();
         let (_, used) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
         assert_eq!((used.version, used.from), (Some(20), Source::Vendor));
@@ -2065,17 +2262,15 @@ mod tests {
         let v = vendor(vec![status(503, vec![])], Duration::ZERO).await;
         let view = ctx(&v)
             .store()
-            .view_with_attached(&attached(), &floors)
+            .view_with_attached(&attached(), &floors, LookupPolicy::Standard)
             .unwrap();
         let (_, used) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
         assert_eq!((used.version, used.from), (Some(18), Source::Attached));
         assert!(!used.acceptable());
-        // Offline, it is a miss, which online is refetched.
-        let mut view = ctx(&v)
+        let view = ctx(&v)
             .store()
-            .view_with_attached(&attached(), &floors)
+            .view_with_attached(&attached(), &floors, LookupPolicy::CachedOnly)
             .unwrap();
-        view.offline = true;
         let missed = view.get::<QeIdentity>(&(), NOW).await.err().unwrap();
         assert!(missed.is_retryable());
     }
@@ -2119,13 +2314,13 @@ mod tests {
             },
         ];
         let view = Store::held_only()
-            .view_with_attached(&attached, &VersionFloors::default())
+            .view_with_attached(&attached, &VersionFloors::default(), LookupPolicy::Standard)
             .unwrap();
-        let chain_a = view.attached["https://example.invalid/a"]
+        let chain_a = view.view.attached["https://example.invalid/a"]
             .1
             .as_ref()
             .unwrap();
-        let chain_b = view.attached["https://example.invalid/b"]
+        let chain_b = view.view.attached["https://example.invalid/b"]
             .1
             .as_ref()
             .unwrap();
@@ -2297,9 +2492,15 @@ mod tests {
     async fn refresh_on_absent_key_stores_only_on_success() {
         let failing = vendor(vec![status(503, vec![])], Duration::ZERO).await;
         let absent_ctx = self::ctx(&failing);
-        let native = absent_ctx.store().native.clone().unwrap();
+        let native = absent_ctx.store().native().unwrap();
         let outcome = native
-            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, native::RefreshTrigger::Forced, NOW)
+            .refresh::<TcbInfo>(
+                native.fetcher().unwrap(),
+                &tcb_info_url(),
+                &FMSPC,
+                native::RefreshTrigger::Forced,
+                NOW,
+            )
             .await;
         assert!(matches!(
             outcome,
@@ -2313,9 +2514,15 @@ mod tests {
         )
         .await;
         let absent_ctx = self::ctx(&working);
-        let native = absent_ctx.store().native.clone().unwrap();
+        let native = absent_ctx.store().native().unwrap();
         let outcome = native
-            .refresh::<TcbInfo>(&tcb_info_url(), &FMSPC, native::RefreshTrigger::Forced, NOW)
+            .refresh::<TcbInfo>(
+                native.fetcher().unwrap(),
+                &tcb_info_url(),
+                &FMSPC,
+                native::RefreshTrigger::Forced,
+                NOW,
+            )
             .await;
         assert!(matches!(outcome, native::RefreshOutcome::Replaced(_)));
         assert!(absent_ctx.store().holds(&tcb_info_url()));
@@ -2331,8 +2538,9 @@ mod tests {
         assert!(matches!(err, AttestationError::CertChainError(_)));
         assert_eq!(v.hits.load(Ordering::SeqCst), 1);
 
-        let mut view = ctx.store().view(&VersionFloors::default());
-        view.offline = true;
+        let view = ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedOnly);
         let offline_err = view.get::<TcbInfo>(&[0; 6], NOW).await.unwrap_err();
         assert!(matches!(offline_err, AttestationError::CertChainError(_)));
         #[cfg(any(feature = "gcp-tdx", feature = "gcp-snp"))]
@@ -2359,14 +2567,22 @@ mod tests {
         let (_, used) = ctx.store().get::<QeIdentity>(&(), NOW).await.unwrap();
         assert!(!used.acceptable());
 
-        for keep_failing in [false, true] {
-            let mut view = ctx.store().view(&VersionFloors::default());
-            view.offline = true;
-            view.keep_failing = keep_failing;
+        for policy in [LookupPolicy::CachedOnly, LookupPolicy::CachedKeepFailing] {
+            let view = ctx.store().view(&VersionFloors::default(), policy);
             let (_, kept) = view.get::<QeIdentity>(&(), NOW).await.unwrap();
             assert_eq!((kept.version, kept.from), (Some(18), Source::Memory));
             assert!(!kept.acceptable());
         }
+    }
+
+    #[tokio::test]
+    async fn offline_context_refresh_reports_unavailable() {
+        let err = Context::offline()
+            .store()
+            .refresh::<TcbInfo>(&FMSPC, NOW)
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable(), "{err}");
     }
 
     #[cfg(feature = "nvidia-gpu")]

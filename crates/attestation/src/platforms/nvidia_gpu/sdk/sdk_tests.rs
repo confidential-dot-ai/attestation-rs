@@ -69,7 +69,10 @@ fn refusal(result: Result<(NvidiaGpuResult, Vec<CollateralUsed>)>) -> Attestatio
 async fn the_saved_b200_evidence_passes_from_held_rims_and_status() {
     require_capture_clock();
     let ctx = Context::held(selection());
-    let recording = ctx.store().recording_view(&VersionFloors::default());
+    let recording = ctx
+        .store()
+        .recording_view_with_attached(&[], &VersionFloors::default())
+        .unwrap();
     let (result, used) = verify(&recording, "user-nonce.b64", CAPTURED)
         .await
         .unwrap();

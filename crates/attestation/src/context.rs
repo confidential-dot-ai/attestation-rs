@@ -27,7 +27,7 @@ impl Context {
     #[must_use]
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let store = Store::new(false);
+        let store = Store::online();
         #[cfg(target_arch = "wasm32")]
         let store = Store::held_only();
         Self::from_store(store)
@@ -39,7 +39,7 @@ impl Context {
     #[must_use]
     pub fn offline() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let store = Store::new(true);
+        let store = Store::offline();
         #[cfg(target_arch = "wasm32")]
         let store = Store::held_only();
         Self::from_store(store)
@@ -92,8 +92,8 @@ impl Context {
         let parsed = crate::collateral::vendor::Upstream::parse(upstream).ok_or_else(|| {
             AttestationError::InvalidParams(format!("invalid collateral upstream {upstream:?}"))
         })?;
-        if let Some(vendor) = self.store.native_mut().and_then(|n| n.vendor.as_mut()) {
-            vendor.upstream = parsed;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream = parsed;
         }
         Ok(self)
     }
@@ -103,8 +103,8 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn with_upstream_key(mut self, key: Option<String>) -> Self {
-        if let Some(vendor) = self.store.native_mut().and_then(|n| n.vendor.as_mut()) {
-            vendor.upstream_key = key;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream_key = key;
         }
         self
     }
@@ -114,8 +114,8 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn with_vendors(mut self) -> Self {
-        if let Some(vendor) = self.store.native_mut().and_then(|n| n.vendor.as_mut()) {
-            vendor.upstream = crate::collateral::vendor::Upstream::Vendors;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream = crate::collateral::vendor::Upstream::Vendors;
         }
         self
     }
@@ -126,8 +126,8 @@ impl Context {
     #[doc(hidden)]
     #[must_use]
     pub fn with_test_vendor(mut self, base: &str) -> Self {
-        if let Some(vendor) = self.store.native_mut().and_then(|n| n.vendor.as_mut()) {
-            vendor.upstream =
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream =
                 crate::collateral::vendor::Upstream::TestVendor(base.trim_end_matches('/').into());
         }
         self
@@ -135,8 +135,8 @@ impl Context {
 
     #[cfg(all(test, feature = "tdx", not(target_arch = "wasm32")))]
     pub(crate) fn with_recheck(mut self, recheck: std::time::Duration) -> Self {
-        if let Some(native) = self.store.native_mut() {
-            native.recheck = recheck;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.recheck = recheck;
         }
         self
     }
@@ -154,9 +154,9 @@ impl Context {
                 )));
             }
         }
-        if let Some(vendor) = self.store.native_mut().and_then(|n| n.vendor.as_mut()) {
-            vendor.nras.gpu_url = gpu_url;
-            vendor.nras.switch_url = switch_url;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.nras.gpu_url = gpu_url;
+            online.vendor.nras.switch_url = switch_url;
         }
         Ok(self)
     }

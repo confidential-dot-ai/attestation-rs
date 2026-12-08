@@ -49,6 +49,7 @@ pub use serve::Served;
     any(test, feature = "nvidia-gpu-attest")
 ))]
 pub(crate) use store::HeldBodies;
+pub(crate) use store::LookupPolicy;
 pub use store::{CollateralUsed, Source, Store};
 #[cfg(not(target_arch = "wasm32"))]
 pub use vendor::VSOCK_PORT;

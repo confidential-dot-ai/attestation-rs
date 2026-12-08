@@ -101,12 +101,12 @@ impl Store {
     }
 
     async fn raw<C: Collateral>(&self, id: &C::Id, now: i64, shared: bool) -> Served {
-        let view = self.recording_view(&Default::default());
-        match view.lookup::<C>(id, now).await {
-            Ok((_, used)) => match view.used().pop() {
-                Some(piece) => Served::Piece(piece, shared, used.from),
-                None => Served::Refused("internal error: the store kept no response".into()),
-            },
+        match self.lookup_for_serve::<C>(id, now).await {
+            Ok(hit) => Served::Piece(
+                (hit.url, hit.body, hit.chain.map(|c| c.to_string())),
+                shared,
+                hit.used.from,
+            ),
             Err(Failure::NotPublished(why)) => Served::NotPublished(why),
             Err(Failure::Unavailable(e)) if e.not_found() => Served::NotPublished(e.detail),
             Err(Failure::Unavailable(e)) => Served::Unavailable {
