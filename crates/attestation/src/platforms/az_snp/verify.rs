@@ -168,20 +168,45 @@ pub fn evaluate_report(
     // Decode
     let hcl_report_bytes = decode_base64url(&evidence.hcl_report)
         .map_err(|e| AttestationError::EvidenceDeserialize(format!("HCL report base64: {e}")))?;
-    let hcl = tpm_common::parse_hcl_report(&hcl_report_bytes)?;
-    if hcl.report_type != tpm_common::HCL_REPORT_TYPE_SNP {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "HCL report_type is {} (expected {} for SNP)",
-            hcl.report_type,
-            tpm_common::HCL_REPORT_TYPE_SNP
-        )));
-    }
+    let (tee_report, var_data) = tpm_common::HclVarData::parse_snp(&hcl_report_bytes)?;
     let vcek_der = decode_base64url(&evidence.vcek)
         .map_err(|e| AttestationError::EvidenceDeserialize(format!("VCEK base64: {e}")))?;
-    let (tpm_sig, tpm_msg, tpm_pcrs) = tpm_common::decode_tpm_quote(&evidence.tpm_quote)?;
-    let snp_report = crate::platforms::snp::verify::parse_report(&hcl.tee_report)?;
 
-    // Version range check: Azure HCL may use v2 (no CPUID), up to MAX_REPORT_VERSION
+    // Trust chain: verified SNP report → var_data → AK → TPM quote → nonce & PCRs
+    let signed_tpm = var_data.verify_tpm_quote(&evidence.tpm_quote)?;
+    let (snp_report, matched_gen) = verify_snp_report(&tee_report, &vcek_der, now)?;
+    let bound_tpm = signed_tpm.bind_to_tee(snp_report.report_data.as_ref())?;
+
+    if params.report_data.is_none() {
+        log::warn!("az-snp: no report_data provided; TPM nonce binding will not be verified");
+    }
+    let pcrs_match = bound_tpm.check_pcrs(pcrs)?;
+
+    // The params' rules. The CRL result is set by AzSnp::evaluate;
+    // this synchronous core has not checked revocation.
+    let mut snp = crate::platforms::snp::verify::evaluate_report(&snp_report, params, None);
+    snp.report_data_match = bound_tpm.check_report_data(params.report_data.as_deref())?;
+    snp.host_data_match = bound_tpm.check_init_data(params.host_data.as_deref())?;
+    snp.claims = bound_tpm.apply_claims(snp.claims);
+
+    Ok(VerifiedReport {
+        result: AzSnpResult { snp, pcrs_match },
+        matched_gen,
+        vcek_der,
+        report_version: snp_report.version,
+    })
+}
+
+/// Parse, version-check, and cryptographically verify the SNP report embedded
+/// in an Azure HCL report so callers only see `report_data` after verification.
+fn verify_snp_report(
+    tee_report: &[u8],
+    vcek_der: &[u8],
+    now: i64,
+) -> Result<(sev::firmware::guest::AttestationReport, ProcessorGeneration)> {
+    let snp_report = crate::platforms::snp::verify::parse_report(tee_report)?;
+
+    // Azure HCL may use v2 (no CPUID), up to MAX_REPORT_VERSION.
     const AZ_MIN_REPORT_VERSION: u32 = 2;
     if snp_report.version < AZ_MIN_REPORT_VERSION
         || snp_report.version > crate::platforms::snp::verify::MAX_REPORT_VERSION
@@ -193,30 +218,7 @@ pub fn evaluate_report(
         });
     }
 
-    // TPM layer
-    //
-    // Verification order safety:
-    // 1. TPM sig uses the AK (attestation key) extracted from var_data in the HCL
-    //    report — an attacker cannot substitute a different AK without forging the
-    //    TPM signature (RSA-2048 with the TPM's internal signing key).
-    // 2. HCL binding then confirms var_data is bound to the TEE report via
-    //    report_data[..32] == SHA-256(var_data).
-    // 3. The TEE report itself is signed by the platform (VCEK/VLEK for SNP).
-    // Trust chain: TEE report → var_data → AK → TPM quote → nonce
-    tpm_common::verify_tpm_signature(&tpm_sig, &tpm_msg, &hcl.var_data)?;
-    if params.report_data.is_none() {
-        log::warn!("az-snp: no report_data provided; TPM nonce binding will not be verified");
-    }
-    let report_data_match = tpm_common::check_report_data(&tpm_msg, params.report_data.as_deref())?;
-    tpm_common::verify_tpm_pcrs(&tpm_msg, &tpm_pcrs)?;
-    let pcrs_match = tpm_common::check_pcrs(&tpm_msg, &tpm_pcrs, pcrs)?;
-
-    // HCL binding
-    tpm_common::verify_hcl_var_data_binding(snp_report.report_data.as_ref(), &hcl.var_data)?;
-
-    // VEK endorsement (chain to the bundled AMD roots, validity, chip-id/TCB
-    // OIDs), as on bare-metal SNP. Azure v2 reports carry no CPUID, so the
-    // generation is found by trying each known root.
+    // Azure v2 reports carry no CPUID, so fall back to trying each known root.
     let cpuid_fam_id = snp_report.cpuid_fam_id.unwrap_or(0);
     let cpuid_mod_id = snp_report.cpuid_mod_id.unwrap_or(0);
     let gens = match ProcessorGeneration::from_cpuid(cpuid_fam_id, cpuid_mod_id) {
@@ -238,7 +240,7 @@ pub fn evaluate_report(
     for gen in &gens {
         match crate::platforms::snp::verify::verify_vek_endorsement(
             &snp_report,
-            &vcek_der,
+            vcek_der,
             *gen,
             now,
         ) {
@@ -261,29 +263,15 @@ pub fn evaluate_report(
         })
     })?;
 
-    // SNP report signature against VCEK
-    crate::platforms::snp::verify::verify_report_signature(&hcl.tee_report, &vcek_der)?;
-
-    // The params' rules. The CRL result is set by VerifiedReport::check_crl;
-    // this synchronous core has not checked revocation.
-    let mut snp = crate::platforms::snp::verify::evaluate_report(&snp_report, params, None);
-    snp.report_data_match = report_data_match;
-    snp.host_data_match =
-        tpm_common::check_init_data(&tpm_msg, &tpm_pcrs, params.host_data.as_deref())?;
-    snp.claims = tpm_common::tpm_claims(snp.claims, &tpm_pcrs, &tpm_msg);
-
-    Ok(VerifiedReport {
-        result: AzSnpResult { snp, pcrs_match },
-        matched_gen,
-        vcek_der,
-        report_version: snp_report.version,
-    })
+    crate::platforms::snp::verify::verify_report_signature(tee_report, vcek_der)?;
+    Ok((snp_report, matched_gen))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platforms::tpm_common::TpmQuote;
+    use crate::testing::NOW;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
 
     fn build_dummy_tpm_quote() -> TpmQuote {
@@ -461,7 +449,7 @@ mod tests {
     fn test_verify_report_milan_fixture() {
         let evidence = load_az_snp_evidence(MILAN_V3_FIXTURE);
 
-        let verified = evaluate_report(&evidence, &AzSnpParams::default(), now())
+        let verified = evaluate_report(&evidence, &AzSnpParams::default(), NOW)
             .expect("Milan az-snp fixture should verify end to end");
 
         assert!(verified.result.passed());
@@ -488,17 +476,13 @@ mod tests {
         }
     }
 
-    fn now() -> i64 {
-        chrono::Utc::now().timestamp()
-    }
-
     #[test]
     fn test_verify_report_reports_wrong_nonce() {
         // This fixture's quote carries an empty extraData, so any non-empty
         // expected report_data is a mismatch.
         let evidence = load_az_snp_evidence(MILAN_V3_FIXTURE);
 
-        let verified = evaluate_report(&evidence, &params_with_nonce(b"unexpected-nonce"), now())
+        let verified = evaluate_report(&evidence, &params_with_nonce(b"unexpected-nonce"), NOW)
             .expect("a nonce mismatch is a value, not an error");
         assert_eq!(verified.result.snp.report_data_match, Some(false));
         assert!(!verified.result.passed());
@@ -511,13 +495,13 @@ mod tests {
         let evidence =
             load_az_snp_evidence(include_str!("../../../test_data/az_snp/evidence-v1.json"));
 
-        let verified = evaluate_report(&evidence, &params_with_nonce(b"challenge"), now())
+        let verified = evaluate_report(&evidence, &params_with_nonce(b"challenge"), NOW)
             .expect("evidence-v1 should verify with its bound nonce");
         assert_eq!(verified.result.snp.report_data_match, Some(true));
 
         // A different nonce is reported as a mismatch.
         let wrong =
-            evaluate_report(&evidence, &params_with_nonce(b"not-the-challenge"), now()).unwrap();
+            evaluate_report(&evidence, &params_with_nonce(b"not-the-challenge"), NOW).unwrap();
         assert_eq!(wrong.result.snp.report_data_match, Some(false));
     }
 
@@ -596,5 +580,42 @@ mod tests {
             .expect_err("the Genoa CRL is held nowhere");
             assert!(err.is_retryable(), "{err}");
         }
+    }
+
+    #[test]
+    fn test_hcl_report_type_must_be_snp() {
+        let mut tdx = COCO_HCL_REPORT.to_vec();
+        let off = 0x20 + 1184 + 8;
+        tdx[off..off + 4].copy_from_slice(&tpm_common::HCL_REPORT_TYPE_TDX.to_le_bytes());
+        let evidence = AzSnpEvidence {
+            version: 1,
+            tpm_quote: build_dummy_tpm_quote(),
+            hcl_report: BASE64URL.encode(&tdx),
+            vcek: BASE64URL.encode([0u8; 100]),
+        };
+        assert!(matches!(
+            evaluate_report(&evidence, &AzSnpParams::default(), 0),
+            Err(AttestationError::QuoteParseFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_az_snp_rejects_var_data_binding_mismatch() {
+        let mut evidence = load_az_snp_evidence(MILAN_V3_FIXTURE);
+        let mut hcl = decode_base64url(&evidence.hcl_report).unwrap();
+        let (len_off, start) = (0x20 + 1184 + 16, 0x20 + 1184 + 20);
+        let len = u32::from_le_bytes(hcl[len_off..start].try_into().unwrap()) as usize;
+        let vd = &hcl[start..start + len];
+        let trimmed = vd.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        // Trailing JSON whitespace keeps AK + TPM sig valid, isolating TEE binding.
+        let altered = [&vd[..trimmed], b" ".as_slice()].concat();
+        hcl.truncate(start);
+        hcl.extend_from_slice(&altered);
+        hcl[len_off..start].copy_from_slice(&u32::try_from(altered.len()).unwrap().to_le_bytes());
+        evidence.hcl_report = BASE64URL.encode(&hcl);
+        assert!(matches!(
+            evaluate_report(&evidence, &AzSnpParams::default(), NOW),
+            Err(AttestationError::SignatureVerificationFailed(ref m)) if m.contains("HCL var_data binding")
+        ));
     }
 }

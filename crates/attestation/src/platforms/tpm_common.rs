@@ -251,15 +251,8 @@ pub struct HclReportData {
     pub var_data: Vec<u8>,
 }
 
-/// Parse an HCL report blob into its components.
-///
-/// The HCL report structure:
-/// - Bytes 0x00..0x1F: Header (starts with "HCLA" magic)
-/// - Bytes 0x20..0x4BF: TEE report (1184 bytes, SNP or TDX)
-/// - Bytes 0x4C0..0x4D3: var_data header (20 bytes, 5 × LE u32)
-///   - total_remaining, count, report_type, version, content_length
-/// - Bytes 0x4D4..end: var_data content (JSON with JWK keys, null-padded)
-pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
+/// Parse an HCL report blob into its raw `(tee_report, report_type, var_data)` slices.
+fn parse_hcl_raw(hcl_report: &[u8]) -> Result<(&[u8], u32, &[u8])> {
     let tee_report_end = HCL_TEE_REPORT_OFFSET + HCL_TEE_REPORT_SIZE;
     let content_start = tee_report_end + HCL_VARDATA_HEADER_SIZE;
 
@@ -278,7 +271,7 @@ pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
         )));
     }
 
-    let tee_report = hcl_report[HCL_TEE_REPORT_OFFSET..tee_report_end].to_vec();
+    let tee_report = &hcl_report[HCL_TEE_REPORT_OFFSET..tee_report_end];
 
     // Parse var_data header (all fields are little-endian u32)
     let header = &hcl_report[tee_report_end..content_start];
@@ -299,10 +292,9 @@ pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
             "HCL content_length ({content_length}) exceeds available data ({available})"
         )));
     }
-    let bounded_len = content_length;
 
     // Extract content and trim trailing nulls
-    let content = &hcl_report[content_start..content_start + bounded_len];
+    let content = &hcl_report[content_start..content_start + content_length];
     let trimmed_len = content.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
 
     if trimmed_len == 0 {
@@ -311,11 +303,115 @@ pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
         ));
     }
 
+    Ok((tee_report, report_type, &content[..trimmed_len]))
+}
+
+/// Parse an HCL report blob into its components.
+///
+/// The HCL report structure:
+/// - Bytes 0x00..0x1F: Header (starts with "HCLA" magic)
+/// - Bytes 0x20..0x4BF: TEE report (1184 bytes, SNP or TDX)
+/// - Bytes 0x4C0..0x4D3: var_data header (20 bytes, 5 × LE u32)
+///   - total_remaining, count, report_type, version, content_length
+/// - Bytes 0x4D4..end: var_data content (JSON with JWK keys, null-padded)
+pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
+    let (tee_report, report_type, var_data) = parse_hcl_raw(hcl_report)?;
     Ok(HclReportData {
-        tee_report,
+        tee_report: tee_report.to_vec(),
         report_type,
-        var_data: content[..trimmed_len].to_vec(),
+        var_data: var_data.to_vec(),
     })
+}
+
+/// Null-trimmed HCL `var_data` validated for its expected TEE platform.
+#[must_use]
+pub(crate) struct HclVarData(Vec<u8>);
+
+impl HclVarData {
+    fn parse_for_type<'a>(hcl: &'a [u8], expected: u32, label: &str) -> Result<(&'a [u8], Self)> {
+        let (tee_report, report_type, var_data) = parse_hcl_raw(hcl)?;
+        if report_type != expected {
+            return Err(AttestationError::QuoteParseFailed(format!(
+                "HCL report_type is {report_type} (expected {expected} for {label})"
+            )));
+        }
+        Ok((tee_report, Self(var_data.to_vec())))
+    }
+
+    #[cfg(any(feature = "az-snp", test))]
+    pub(crate) fn parse_snp(hcl_report: &[u8]) -> Result<(Vec<u8>, Self)> {
+        let (tee, var_data) = Self::parse_for_type(hcl_report, HCL_REPORT_TYPE_SNP, "SNP")?;
+        Ok((tee.to_vec(), var_data))
+    }
+
+    #[cfg(any(feature = "az-tdx", test))]
+    pub(crate) fn parse_tdx(hcl_report: &[u8]) -> Result<Self> {
+        Ok(Self::parse_for_type(hcl_report, HCL_REPORT_TYPE_TDX, "TDX")?.1)
+    }
+
+    /// Verify `quote` against this AK and keep only its signed PCR selection.
+    pub(crate) fn verify_tpm_quote(self, quote: &TpmQuote) -> Result<SignedTpmQuote> {
+        let (sig, msg, raw_pcrs) = decode_tpm_quote(quote)?;
+        verify_tpm_signature(&sig, &msg, &self.0)?;
+        let quote = verify_and_extract_pcrs(&msg, &raw_pcrs)?;
+        Ok(SignedTpmQuote {
+            var_data: self.0,
+            quote,
+        })
+    }
+}
+
+struct VerifiedQuoteData {
+    nonce: Vec<u8>,
+    pcrs: BTreeMap<usize, [u8; 32]>,
+}
+
+/// AK-signed TPM quote awaiting TEE binding via [`Self::bind_to_tee`].
+#[must_use]
+pub(crate) struct SignedTpmQuote {
+    var_data: Vec<u8>,
+    quote: VerifiedQuoteData,
+}
+
+impl SignedTpmQuote {
+    /// Require `verified_tee_report_data[..32] == SHA-256(var_data)`.
+    pub(crate) fn bind_to_tee(self, verified_tee_report_data: &[u8]) -> Result<BoundTpmQuote> {
+        verify_hcl_var_data_binding(verified_tee_report_data, &self.var_data)?;
+        Ok(BoundTpmQuote(self.quote))
+    }
+}
+
+/// TEE-bound, AK-signed TPM quote holding only its signed `pcrSelect` PCRs.
+#[must_use]
+pub(crate) struct BoundTpmQuote(VerifiedQuoteData);
+
+impl BoundTpmQuote {
+    pub(crate) fn check_report_data(&self, expected: Option<&[u8]>) -> Result<Option<bool>> {
+        check_nonce_matches(&self.0.nonce, expected)
+    }
+
+    pub(crate) fn check_init_data(&self, expected: Option<&[u8]>) -> Result<Option<bool>> {
+        check_init_data_len(expected)?;
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        Ok(Some(check_init_data_pcr(
+            self.0.pcrs.get(&INIT_DATA_PCR).map(AsRef::as_ref),
+            expected,
+        )))
+    }
+
+    pub(crate) fn check_pcrs(&self, expected: &BTreeMap<u8, [u8; 32]>) -> Result<Option<bool>> {
+        check_pcrs_with(expected, |idx| self.0.pcrs.get(&idx).map(AsRef::as_ref))
+    }
+
+    pub(crate) fn apply_claims(&self, base_claims: Claims) -> Claims {
+        apply_tpm_claims(
+            base_claims,
+            self.0.pcrs.iter().map(|(&idx, pcr)| (idx, pcr.as_slice())),
+            Some(&self.0.nonce),
+        )
+    }
 }
 
 /// Extract the AK public key (RSA modulus and exponent) from HCL var_data JSON.
@@ -554,6 +650,12 @@ pub fn tpm_nonce_matches(message: &[u8], expected: &[u8]) -> Result<bool> {
 /// then verifies that the digest matches the hash of the selected
 /// PCR values.
 pub fn verify_tpm_pcrs(message: &[u8], pcrs: &[Vec<u8>]) -> Result<()> {
+    verify_and_extract_pcrs(message, pcrs).map(|_| ())
+}
+
+/// Validate `pcrs` and verify the quote's `pcrDigest` in one pass, returning
+/// the raw nonce and only the authenticated `pcrSelect` PCRs.
+fn verify_and_extract_pcrs(message: &[u8], pcrs: &[Vec<u8>]) -> Result<VerifiedQuoteData> {
     if pcrs.is_empty() {
         return Err(AttestationError::QuoteParseFailed(
             "no PCR values in TPM quote".to_string(),
@@ -570,50 +672,43 @@ pub fn verify_tpm_pcrs(message: &[u8], pcrs: &[Vec<u8>]) -> Result<()> {
         }
     }
 
-    // Parse the TPMS_ATTEST to extract the PCR digest from the attested data.
-    // The TPMS_ATTEST layout after the fields we parsed in verify_tpm_nonce:
-    // - magic (4) + type (2) + qualifiedSigner (var) + extraData (var) +
-    //   clockInfo (17) + firmwareVersion (8) + attested (TPMS_QUOTE_INFO)
-    //
-    // TPMS_QUOTE_INFO:
-    //   - pcrSelect (TPML_PCR_SELECTION): count(4) + selections(count * var)
-    //   - pcrDigest (TPM2B_DIGEST): size(2) + data(size)
-    //
-    // Rather than fully re-parse, extract the digest from the end of the attest
-    // and verify by hashing the concatenation of all selected PCR values.
-
     let QuoteInfo {
+        nonce,
         selected_pcrs,
         digest: expected_digest,
     } = parse_quote_info(message)?;
 
-    // Concatenate all selected PCR values and hash them
-    let mut pcr_concat = Vec::new();
+    let mut pcr_concat = Vec::with_capacity(selected_pcrs.len() * 32);
+    let mut verified_pcrs = BTreeMap::new();
     for &idx in &selected_pcrs {
-        if idx >= pcrs.len() {
-            return Err(AttestationError::QuoteParseFailed(format!(
+        let pcr = pcrs.get(idx).ok_or_else(|| {
+            AttestationError::QuoteParseFailed(format!(
                 "PCR selection references PCR[{}] but only {} PCRs available",
                 idx,
                 pcrs.len()
-            )));
-        }
-        pcr_concat.extend_from_slice(&pcrs[idx]);
+            ))
+        })?;
+        let pcr: [u8; 32] = pcr.as_slice().try_into().expect("validated 32-byte PCR");
+        pcr_concat.extend_from_slice(&pcr);
+        verified_pcrs.insert(idx, pcr);
     }
 
     let computed_digest = sha256(&pcr_concat);
-
-    if !constant_time_eq(&computed_digest, &expected_digest) {
+    if !constant_time_eq(&computed_digest, expected_digest) {
         return Err(AttestationError::QuoteParseFailed(
             "PCR digest in TPM quote does not match hash of PCR values".to_string(),
         ));
     }
 
-    Ok(())
+    Ok(VerifiedQuoteData {
+        nonce: nonce.to_vec(),
+        pcrs: verified_pcrs,
+    })
 }
 
-/// Parse TPMS_QUOTE_INFO from a TPMS_ATTEST message to extract the PCR
-/// selection bitmap and the expected PCR digest.
-fn parse_quote_info(message: &[u8]) -> Result<QuoteInfo> {
+/// Parse TPMS_QUOTE_INFO from a TPMS_ATTEST message to extract the nonce,
+/// PCR selection bitmap, and expected PCR digest.
+fn parse_quote_info(message: &[u8]) -> Result<QuoteInfo<'_>> {
     let (header, mut reader) = parse_attest_header(message)?;
     if header.attest_type != TPM_ST_ATTEST_QUOTE {
         return Err(AttestationError::QuoteParseFailed(format!(
@@ -644,19 +739,21 @@ fn parse_quote_info(message: &[u8]) -> Result<QuoteInfo> {
     let select_size = reader.u8("PCR selection size")? as usize;
     let bitmap = reader.take(select_size, "PCR selection bitmap")?;
     let selected_pcrs = decode_pcr_bitmap(bitmap);
-    let digest = reader.tpm2b("PCR digest")?.to_vec();
+    let digest = reader.tpm2b("PCR digest")?;
     reader.finish("TPM PCR digest")?;
 
     Ok(QuoteInfo {
+        nonce: header.extra_data,
         selected_pcrs,
         digest,
     })
 }
 
 /// The parts of a SHA-256 `TPM2_Quote` message the verifier reads.
-struct QuoteInfo {
+struct QuoteInfo<'a> {
+    nonce: &'a [u8],
     selected_pcrs: Vec<usize>,
-    digest: Vec<u8>,
+    digest: &'a [u8],
 }
 
 const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
@@ -679,6 +776,16 @@ pub fn decode_tpm_quote(quote: &TpmQuote) -> Result<DecodedTpmQuote> {
     Ok((sig, msg, pcrs))
 }
 
+fn check_nonce_matches(nonce: &[u8], expected: Option<&[u8]>) -> Result<Option<bool>> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    if expected.len() > 64 {
+        return Err(AttestationError::ReportDataTooLarge { max: 64 });
+    }
+    Ok(Some(constant_time_eq(nonce, expected)))
+}
+
 /// Check TPM nonce against expected report_data, returning `None` if no expectation was provided.
 pub fn check_report_data(tpm_msg: &[u8], expected: Option<&[u8]>) -> Result<Option<bool>> {
     let Some(expected) = expected else {
@@ -687,7 +794,19 @@ pub fn check_report_data(tpm_msg: &[u8], expected: Option<&[u8]>) -> Result<Opti
     if expected.len() > 64 {
         return Err(AttestationError::ReportDataTooLarge { max: 64 });
     }
-    tpm_nonce_matches(tpm_msg, expected).map(Some)
+    let nonce = extract_tpm_nonce(tpm_msg)?;
+    check_nonce_matches(&nonce, Some(expected))
+}
+
+fn check_init_data_pcr(pcr8: Option<&[u8]>, expected: &[u8]) -> bool {
+    let Some(pcr8) = pcr8 else {
+        log::warn!(
+            "init_data check requires PCR[{INIT_DATA_PCR}], but it is not in the quote's signed PCR selection"
+        );
+        return false;
+    };
+    let extended = sha256_two(&[0u8; 32], expected);
+    constant_time_eq(pcr8, &extended)
 }
 
 /// Check TPM `PCR[8]` against expected init_data_hash, returning `None` if no expectation was provided.
@@ -717,10 +836,7 @@ pub fn check_init_data(
     };
     let selected_pcrs = parse_quote_info(tpm_msg)?.selected_pcrs;
     if !selected_pcrs.contains(&INIT_DATA_PCR) {
-        log::warn!(
-            "init_data check requires PCR[{INIT_DATA_PCR}], but it is not in the quote's signed PCR selection"
-        );
-        return Ok(Some(false));
+        return Ok(Some(check_init_data_pcr(None, expected)));
     }
     if tpm_pcrs.len() <= INIT_DATA_PCR {
         return Err(AttestationError::QuoteParseFailed(format!(
@@ -728,9 +844,10 @@ pub fn check_init_data(
             tpm_pcrs.len()
         )));
     }
-    // Compute TPM PCR extend: PCR[8] = SHA256(zeros_32 || init_data_hash)
-    let extended = sha256_two(&[0u8; 32], expected);
-    Ok(Some(constant_time_eq(&tpm_pcrs[INIT_DATA_PCR], &extended)))
+    Ok(Some(check_init_data_pcr(
+        Some(&tpm_pcrs[INIT_DATA_PCR]),
+        expected,
+    )))
 }
 
 /// The init-data hash checked against `PCR[8]` must be exactly 32 bytes.
@@ -742,6 +859,27 @@ pub fn check_init_data_len(expected: Option<&[u8]>) -> Result<()> {
         ))),
         _ => Ok(()),
     }
+}
+
+fn check_pcrs_with<'a>(
+    expected: &BTreeMap<u8, [u8; 32]>,
+    lookup: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Result<Option<bool>> {
+    if expected.is_empty() {
+        return Ok(None);
+    }
+    check_pcr_pin_indexes(expected)?;
+    let mut all_match = true;
+    for (&index, want) in expected {
+        let index = usize::from(index);
+        let Some(got) = lookup(index) else {
+            log::warn!("PCR[{index}] is pinned but not in the quote's signed PCR selection");
+            all_match = false;
+            continue;
+        };
+        all_match &= constant_time_eq(got, want);
+    }
+    Ok(Some(all_match))
 }
 
 /// Compare expected PCR values (SHA-256 bank) with the quote. Returns `None`
@@ -764,19 +902,13 @@ pub fn check_pcrs(
     }
     check_pcr_pin_indexes(expected)?;
     let selected_pcrs = parse_quote_info(tpm_msg)?.selected_pcrs;
-    let mut all_match = true;
-    for (&index, want) in expected {
-        let index = usize::from(index);
-        if !selected_pcrs.contains(&index) {
-            log::warn!("PCR[{index}] is pinned but not in the quote's signed PCR selection");
-            all_match = false;
-            continue;
+    check_pcrs_with(expected, |idx| {
+        if selected_pcrs.contains(&idx) {
+            tpm_pcrs.get(idx).map(Vec::as_slice)
+        } else {
+            None
         }
-        all_match &= tpm_pcrs
-            .get(index)
-            .is_some_and(|got| constant_time_eq(got, want));
-    }
-    Ok(Some(all_match))
+    })
 }
 
 /// PCR pins name TPM PCRs 0..=23.
@@ -789,6 +921,38 @@ pub fn check_pcr_pin_indexes(expected: &BTreeMap<u8, [u8; 32]>) -> Result<()> {
     }
 }
 
+fn apply_tpm_claims<'a>(
+    base_claims: Claims,
+    pcrs: impl IntoIterator<Item = (usize, &'a [u8])>,
+    nonce: Option<&[u8]>,
+) -> Claims {
+    let mut platform_data = base_claims.platform_data.clone();
+    let pcr_map: serde_json::Value = pcrs
+        .into_iter()
+        .map(|(i, pcr)| {
+            (
+                format!("pcr{i:02}"),
+                serde_json::Value::String(hex::encode(pcr)),
+            )
+        })
+        .collect::<serde_json::Map<String, serde_json::Value>>()
+        .into();
+    platform_data["tpm"] = pcr_map;
+
+    let mut signed_data = base_claims.signed_data.clone();
+    if let Some(nonce) = nonce {
+        platform_data["tpm"]["nonce"] = serde_json::Value::String(hex::encode(nonce));
+        // Strip nulls only for display claims, after constant-time nonce checks.
+        signed_data = strip_trailing_nulls(nonce).to_vec();
+    }
+
+    Claims {
+        signed_data,
+        platform_data,
+        ..base_claims
+    }
+}
+
 /// Add the TPM PCR values and nonce to the platform claims.
 ///
 /// Same trust rule as [`check_pcrs`]: only the PCRs in the quote's signed
@@ -798,46 +962,26 @@ pub fn check_pcr_pin_indexes(expected: &BTreeMap<u8, [u8; 32]>) -> Result<()> {
 /// Callers MUST have verified the quote signature and called `verify_tpm_pcrs`
 /// before calling this.
 pub fn tpm_claims(base_claims: Claims, tpm_pcrs: &[Vec<u8>], tpm_msg: &[u8]) -> Claims {
-    let mut platform_data = base_claims.platform_data.clone();
-
     let selected_pcrs = parse_quote_info(tpm_msg)
         .map(|quote| quote.selected_pcrs)
         .unwrap_or_else(|e| {
             log::warn!("no PCR claims published, the quote's PCR selection is unreadable: {e}");
             Vec::new()
         });
-    let pcr_map: serde_json::Value = selected_pcrs
-        .into_iter()
-        .filter_map(|i| {
-            let pcr = tpm_pcrs.get(i)?;
-            Some((
-                format!("pcr{i:02}"),
-                serde_json::Value::String(hex::encode(pcr)),
-            ))
-        })
-        .collect::<serde_json::Map<String, serde_json::Value>>()
-        .into();
-    platform_data["tpm"] = pcr_map;
-
-    let mut signed_data = base_claims.signed_data.clone();
-    match extract_tpm_nonce(tpm_msg) {
-        Ok(nonce) => {
-            platform_data["tpm"]["nonce"] = serde_json::Value::String(hex::encode(&nonce));
-            // Safety: strip_trailing_nulls runs AFTER the constant-time comparison
-            // in check_report_data, so stripping here is not security-sensitive.
-            // The stripped nonce is only used in the public verification result.
-            signed_data = strip_trailing_nulls(&nonce).to_vec();
-        }
+    let nonce = match extract_tpm_nonce(tpm_msg) {
+        Ok(nonce) => Some(nonce),
         Err(e) => {
             log::warn!("failed to extract TPM nonce for claims output: {e}");
+            None
         }
-    }
-
-    Claims {
-        signed_data,
-        platform_data,
-        ..base_claims
-    }
+    };
+    apply_tpm_claims(
+        base_claims,
+        selected_pcrs
+            .into_iter()
+            .filter_map(|i| tpm_pcrs.get(i).map(|pcr| (i, pcr.as_slice()))),
+        nonce.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -1875,16 +2019,7 @@ mod tests {
         use rsa::signature::{SignatureEncoding, Signer};
 
         let (signing_key, modulus) = test_ak_signing_key();
-        let jwk_var_data = serde_json::json!({
-            "keys": [{
-                "kid": "HCLAkPub",
-                "kty": "RSA",
-                "n": BASE64URL.encode(&modulus),
-                "e": BASE64URL.encode(RSA_DEFAULT_EXPONENT),
-            }]
-        })
-        .to_string()
-        .into_bytes();
+        let jwk_var_data = test_ak_jwk(&modulus);
         let tpm2b_var_data = build_tpm2b_public_rsa(&modulus);
 
         let pcrs = vec![vec![0x44u8; 32]; 24];
@@ -1904,5 +2039,172 @@ mod tests {
                 Err(AttestationError::QuoteParseFailed(_))
             ));
         }
+    }
+
+    fn test_ak_jwk(modulus: &[u8]) -> Vec<u8> {
+        serde_json::json!({
+            "keys": [{
+                "kid": "HCLAkPub",
+                "kty": "RSA",
+                "n": BASE64URL.encode(modulus),
+                "e": BASE64URL.encode(RSA_DEFAULT_EXPONENT),
+            }]
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn bound_tdx_fixture(nonce: &[u8], pcr_selection: &[u8], pcrs: &[Vec<u8>]) -> BoundTpmQuote {
+        use rsa::signature::{SignatureEncoding, Signer};
+
+        let (signing_key, modulus) = test_ak_signing_key();
+        let var_data = test_ak_jwk(&modulus);
+        let concat: Vec<u8> = decode_pcr_bitmap(&pcr_selection[1..])
+            .into_iter()
+            .flat_map(|idx| pcrs[idx].iter().copied())
+            .collect();
+        let msg = build_tpms_attest(nonce, pcr_selection, &sha256(&concat));
+        let quote = TpmQuote {
+            signature: hex::encode(signing_key.sign(&msg).to_vec()),
+            message: hex::encode(&msg),
+            pcrs: pcrs.iter().map(hex::encode).collect(),
+        };
+        let hcl = build_hcl_report(&[0u8; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_TDX, &var_data);
+        HclVarData::parse_tdx(&hcl)
+            .unwrap()
+            .verify_tpm_quote(&quote)
+            .unwrap()
+            .bind_to_tee(&sha256(&var_data))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_hcl_var_data_parse_enforces_report_type() {
+        let snp_hcl = build_hcl_report(&[0x11; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_SNP, b"{}");
+        let tdx_hcl = build_hcl_report(&[0x22; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_TDX, b"{}");
+        let unknown_hcl = build_hcl_report(&[0x33; HCL_TEE_REPORT_SIZE], 99, b"{}");
+
+        let (tee, var_data) = HclVarData::parse_snp(&snp_hcl).unwrap();
+        assert_eq!(tee, vec![0x11; HCL_TEE_REPORT_SIZE]);
+        assert_eq!(var_data.0, b"{}");
+        assert_eq!(HclVarData::parse_tdx(&tdx_hcl).unwrap().0, b"{}");
+
+        for err in [
+            HclVarData::parse_tdx(&snp_hcl).err(),
+            HclVarData::parse_snp(&tdx_hcl).err(),
+            HclVarData::parse_snp(&unknown_hcl).err(),
+            HclVarData::parse_tdx(&unknown_hcl).err(),
+        ] {
+            assert!(matches!(err, Some(AttestationError::QuoteParseFailed(_))));
+        }
+    }
+
+    #[test]
+    fn test_bound_tpm_quote_roundtrip_and_signed_selection_only() {
+        let init = [0xABu8; 32];
+        let (pcr0, pcr8, pcr11) = ([0x10u8; 32], sha256_two(&[0u8; 32], &init), [0xBB; 32]);
+        let mut pcrs = vec![vec![0x00u8; 32]; 24];
+        pcrs[0] = pcr0.to_vec();
+        pcrs[8] = pcr8.to_vec();
+        pcrs[11] = pcr11.to_vec();
+        let pin = |i, v| BTreeMap::from([(i, v)]);
+        let base = || Claims {
+            launch_digest: String::new(),
+            report_data: vec![],
+            signed_data: vec![],
+            init_data: vec![],
+            tcb: crate::types::TcbInfo::Tdx { tcb_svn: vec![] },
+            platform_data: serde_json::json!({}),
+        };
+
+        // Select only PCR[0] — unselected PCR[8] and PCR[11] must not match or publish.
+        let nonce = b"nonce\0\0\0";
+        let b = bound_tdx_fixture(nonce, &[3, 0x01, 0x00, 0x00], &pcrs);
+        assert_eq!(b.check_report_data(Some(nonce)).unwrap(), Some(true));
+        assert_eq!(b.check_report_data(Some(b"nonce")).unwrap(), Some(false));
+        assert_eq!(b.check_init_data(Some(&init)).unwrap(), Some(false));
+        assert_eq!(b.check_pcrs(&pin(0, pcr0)).unwrap(), Some(true));
+        assert_eq!(b.check_pcrs(&pin(11, pcr11)).unwrap(), Some(false));
+        let c = b.apply_claims(base());
+        assert_eq!(c.signed_data, b"nonce");
+        assert_eq!(c.platform_data["tpm"]["nonce"], hex::encode(nonce));
+        assert_eq!(c.platform_data["tpm"]["pcr00"], hex::encode(pcr0));
+        assert!(c.platform_data["tpm"].get("pcr08").is_none());
+        assert!(c.platform_data["tpm"].get("pcr11").is_none());
+
+        // Select PCR[0] and PCR[8] — both verify and publish.
+        let b = bound_tdx_fixture(nonce, &[3, 0x01, 0x01, 0x00], &pcrs);
+        assert_eq!(b.check_init_data(Some(&init)).unwrap(), Some(true));
+        assert_eq!(
+            b.apply_claims(base()).platform_data["tpm"]["pcr08"],
+            hex::encode(pcr8)
+        );
+
+        // Empty selection is valid and matches no PCR pins or init_data.
+        let b = bound_tdx_fixture(nonce, &[3, 0x00, 0x00, 0x00], &pcrs);
+        assert_eq!(b.check_init_data(Some(&init)).unwrap(), Some(false));
+        assert_eq!(b.check_pcrs(&pin(0, pcr0)).unwrap(), Some(false));
+        let c = b.apply_claims(base());
+        assert!(c.platform_data["tpm"].get("pcr00").is_none());
+        assert_eq!(c.platform_data["tpm"]["nonce"], hex::encode(nonce));
+    }
+
+    #[test]
+    fn test_signed_and_bound_tpm_quote_reject_invalid_inputs() {
+        use rsa::signature::{SignatureEncoding, Signer};
+
+        let (key, modulus) = test_ak_signing_key();
+        let hcl = build_hcl_report(
+            &[0; HCL_TEE_REPORT_SIZE],
+            HCL_REPORT_TYPE_TDX,
+            &test_ak_jwk(&modulus),
+        );
+        let pcrs = vec![vec![0x22u8; 32]; 24];
+        let valid_msg = build_tpms_attest(b"n", &[3, 0x01, 0x00, 0x00], &sha256(&pcrs[0]));
+        let verify = |msg: &[u8], p: &[Vec<u8>]| {
+            let quote = TpmQuote {
+                signature: hex::encode(key.sign(msg).to_vec()),
+                message: hex::encode(msg),
+                pcrs: p.iter().map(hex::encode).collect(),
+            };
+            HclVarData::parse_tdx(&hcl)
+                .unwrap()
+                .verify_tpm_quote(&quote)
+        };
+
+        let (mut bad_magic, mut trailing, mut bad_type) =
+            (valid_msg.clone(), valid_msg.clone(), valid_msg.clone());
+        bad_magic[0..4].copy_from_slice(&0u32.to_be_bytes());
+        trailing.push(0x00);
+        bad_type[4..6].copy_from_slice(&0x8017u16.to_be_bytes());
+        let bad_digest = build_tpms_attest(b"n", &[3, 0x01, 0x00, 0x00], &[0xFF; 32]);
+        let mut bad_len = pcrs.clone();
+        bad_len[23] = vec![0x22; 31];
+        let oob = build_tpms_attest(b"n", &[3, 0x00, 0x01, 0x00], &[0x00; 32]);
+
+        for (m, p) in [
+            (bad_magic.as_slice(), pcrs.as_slice()),
+            (&trailing, &pcrs),
+            (&bad_type, &pcrs),
+            (&bad_digest, &pcrs),
+            (&valid_msg, &[]),
+            (&valid_msg, &bad_len),
+            (&oob, &pcrs[..2]),
+        ] {
+            assert!(matches!(
+                verify(m, p),
+                Err(AttestationError::QuoteParseFailed(_))
+            ));
+        }
+
+        let bind = |rd: &[u8]| verify(&valid_msg, &pcrs).unwrap().bind_to_tee(rd);
+        assert!(matches!(
+            bind(&[0xFF; 64]),
+            Err(AttestationError::SignatureVerificationFailed(_))
+        ));
+        assert!(matches!(
+            bind(&[0x00; 31]),
+            Err(AttestationError::QuoteParseFailed(_))
+        ));
     }
 }
