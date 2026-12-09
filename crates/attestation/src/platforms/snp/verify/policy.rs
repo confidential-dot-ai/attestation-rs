@@ -76,6 +76,32 @@ pub(super) enum ReportDataMode<'a> {
     },
 }
 
+impl ReportDataMode<'_> {
+    pub(super) fn evaluate(
+        &self,
+        result: &mut SnpResult,
+        report_data: &[u8; 64],
+        event_log: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Direct(expected) => {
+                result.report_data_match = match_padded(*expected, &report_data[..])?;
+                Ok(())
+            }
+            Self::MeasurementRegisters {
+                caller_data,
+                expected,
+            } => measurement_registers::check_measurement_registers(
+                result,
+                report_data,
+                event_log,
+                caller_data,
+                expected,
+            ),
+        }
+    }
+}
+
 impl SnpParams {
     /// Reject params that cannot be applied. Runs before any collateral is
     /// fetched, so caller misuse is never reported as a retryable error.
@@ -92,29 +118,9 @@ impl SnpParams {
                 "host_data exceeds 32 bytes".into(),
             ));
         }
-        let mode = if let Some(expected) = &self.measurement_registers {
-            let caller_data = self.report_data.as_deref().and_then(|d| d.try_into().ok());
-            match caller_data {
-                Some(caller_data)
-                    if expected.len() <= measurement_registers::REGISTER_COUNT
-                        && self.launch_digest.is_some()
-                        && self.max_vmpl == 0 =>
-                {
-                    ReportDataMode::MeasurementRegisters {
-                        caller_data,
-                        expected,
-                    }
-                }
-                _ => {
-                    return Err(AttestationError::InvalidParams(
-                        "measurement_registers needs at most 16 values, a 64-byte report_data, \
-                         launch_digest and VMPL 0"
-                            .into(),
-                    ));
-                }
-            }
-        } else {
-            ReportDataMode::Direct(self.report_data.as_deref())
+        let mode = match &self.measurement_registers {
+            Some(expected) => self.validate_measurement_registers(expected)?,
+            None => ReportDataMode::Direct(self.report_data.as_deref()),
         };
         if let Some(pin) = &self.host_data_binding {
             pin.expected(PlatformType::Snp)
@@ -122,6 +128,30 @@ impl SnpParams {
         }
         crate::utils::check_allowed_set("launch_digest", self.launch_digest.as_deref())?;
         Ok(mode)
+    }
+
+    fn validate_measurement_registers<'a>(
+        &'a self,
+        expected: &'a [[u8; 48]],
+    ) -> Result<ReportDataMode<'a>> {
+        let caller_data = self.report_data.as_deref().and_then(|d| d.try_into().ok());
+        match caller_data {
+            Some(caller_data)
+                if expected.len() <= measurement_registers::REGISTER_COUNT
+                    && self.launch_digest.is_some()
+                    && self.max_vmpl == 0 =>
+            {
+                Ok(ReportDataMode::MeasurementRegisters {
+                    caller_data,
+                    expected,
+                })
+            }
+            _ => Err(AttestationError::InvalidParams(
+                "measurement_registers needs at most 16 values, a 64-byte report_data, \
+                 launch_digest and VMPL 0"
+                    .into(),
+            )),
+        }
     }
 }
 
@@ -213,21 +243,26 @@ pub fn evaluate_report(
         migrate_ma: report.policy.migrate_ma_allowed(),
         vmpl: report.vmpl,
         max_vmpl: params.max_vmpl,
-        min_tcb_met: params.min_tcb.as_ref().map(|min| {
-            [
-                &report.reported_tcb,
-                &report.committed_tcb,
-                &report.launch_tcb,
-            ]
-            .into_iter()
-            .all(|tcb| min_tcb_met(&snp_tcb(tcb), min))
-        }),
+        min_tcb_met: params
+            .min_tcb
+            .as_ref()
+            .map(|min| report_meets_min_tcb(report, min)),
         reported_tcb,
         crl_ok,
         measurement_registers: None,
         measurement_registers_match: None,
         host_data_binding_match: None,
     }
+}
+
+fn report_meets_min_tcb(report: &AttestationReport, min: &SnpTcb) -> bool {
+    [
+        &report.reported_tcb,
+        &report.committed_tcb,
+        &report.launch_tcb,
+    ]
+    .into_iter()
+    .all(|tcb| min_tcb_met(&snp_tcb(tcb), min))
 }
 
 pub(crate) fn snp_tcb(tcb: &sev::firmware::host::TcbVersion) -> SnpTcb {
@@ -240,7 +275,7 @@ pub(crate) fn snp_tcb(tcb: &sev::firmware::host::TcbVersion) -> SnpTcb {
     }
 }
 
-pub(super) fn match_padded(expected: Option<&[u8]>, actual: &[u8]) -> Result<Option<bool>> {
+fn match_padded(expected: Option<&[u8]>, actual: &[u8]) -> Result<Option<bool>> {
     expected
         .map(|e| {
             let padded = crate::utils::pad_report_data(e, actual.len())?;

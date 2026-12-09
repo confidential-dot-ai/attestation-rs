@@ -139,14 +139,21 @@ pub(super) fn check_measurement_registers(
     let registers = verify(report_data, &log, caller_data)?
         .filter(|_| result.launch_digest_match == Some(true));
     result.report_data_match = Some(registers.is_some());
-    result.measurement_registers_match = Some(registers.as_ref().is_some_and(|r| {
-        r.registers
-            .iter()
-            .enumerate()
-            .all(|(i, value)| *value == expected.get(i).copied().unwrap_or([0; 48]))
-    }));
+    result.measurement_registers_match = Some(
+        registers
+            .as_ref()
+            .is_some_and(|r| registers_match(&r.registers, expected)),
+    );
     result.measurement_registers = registers.filter(|_| result.passed());
     Ok(())
+}
+
+/// Trailing registers omitted from `expected` must remain zero.
+fn registers_match(actual: &[Register], expected: &[Register]) -> bool {
+    actual
+        .iter()
+        .enumerate()
+        .all(|(i, value)| *value == expected.get(i).copied().unwrap_or([0; 48]))
 }
 
 fn bad_log(msg: String) -> AttestationError {

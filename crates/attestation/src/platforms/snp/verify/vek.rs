@@ -94,23 +94,27 @@ impl<'a> ParsedVek<'a> {
     pub(super) fn parse(der: &'a [u8]) -> Result<Self> {
         let (_, cert) = X509Certificate::from_der(der)
             .map_err(|e| AttestationError::CertChainError(format!("VEK x509 parse: {e}")))?;
-        let cn = cert
-            .subject()
-            .iter_common_name()
-            .next()
-            .ok_or_else(|| {
-                AttestationError::CertChainError("VEK certificate has no Common Name".to_string())
-            })?
-            .as_str()
-            .map_err(|e| {
-                AttestationError::CertChainError(format!("VEK Common Name is not valid UTF-8: {e}"))
-            })?;
-        let key = if cn.contains("VLEK") {
+        let key = if cert_common_name(&cert)?.contains("VLEK") {
             AmdKey::Vlek
         } else {
             AmdKey::Vcek
         };
         Ok(Self { der, cert, key })
+    }
+
+    fn key_name(&self) -> &'static str {
+        match self.key {
+            AmdKey::Vcek => "VCEK",
+            AmdKey::Vlek => "VLEK",
+        }
+    }
+
+    fn extension(&self, oid: &str) -> Option<&[u8]> {
+        self.cert
+            .extensions()
+            .iter()
+            .find(|e| e.oid.to_string() == oid)
+            .map(|e| e.value)
     }
 
     pub(super) fn verify_endorsement(
@@ -119,6 +123,17 @@ impl<'a> ParsedVek<'a> {
         processor_gen: ProcessorGeneration,
         now: i64,
     ) -> Result<Certificate> {
+        let vek = self.verify_issuer_signature(processor_gen)?;
+        check_cert_validity(&self.cert, now)?;
+        self.check_binding(
+            &report.chip_id,
+            &snp_tcb(&report.reported_tcb),
+            processor_gen,
+        )?;
+        Ok(vek)
+    }
+
+    fn verify_issuer_signature(&self, processor_gen: ProcessorGeneration) -> Result<Certificate> {
         // The bundled ARK and its ASK/ASVK links are checked by a test, not here.
         let parse = |der, what| {
             Certificate::from_der(der)
@@ -129,12 +144,6 @@ impl<'a> ParsedVek<'a> {
         (&issuer, &vek)
             .verify()
             .map_err(|e| AttestationError::CertChainError(format!("VEK signature: {e}")))?;
-        check_cert_validity(&self.cert, now)?;
-        self.check_binding(
-            &report.chip_id,
-            &snp_tcb(&report.reported_tcb),
-            processor_gen,
-        )?;
         Ok(vek)
     }
 
@@ -145,103 +154,124 @@ impl<'a> ParsedVek<'a> {
         processor_gen: ProcessorGeneration,
     ) -> Result<()> {
         if self.key == AmdKey::Vcek {
-            let ext = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == HW_ID_OID)
-                .ok_or_else(|| {
-                    AttestationError::TcbMismatch(
-                        "VCEK missing required HW_ID OID extension".to_string(),
-                    )
-                })?;
-            let chip_id_bytes = get_oid_octets(ext.value).ok_or_else(|| {
-                AttestationError::TcbMismatch("VCEK HW_ID OID has unparseable value".to_string())
-            })?;
-            let report_chip_id = &chip_id[..];
-            let prefix_len = chip_id_bytes.len();
-
-            let ok = if processor_gen == ProcessorGeneration::Turin {
-                // Turin's VCEK HW_ID is shorter than the report's 64-byte chip_id
-                // field (8 meaningful bytes + 56 zero pad). Compare the meaningful
-                // prefix in constant time and confirm the remainder is zero.
-                const MIN_CHIP_ID_LEN: usize = 8;
-                prefix_len >= MIN_CHIP_ID_LEN
-                    && prefix_len <= report_chip_id.len()
-                    && crate::utils::constant_time_eq(chip_id_bytes, &report_chip_id[..prefix_len])
-                    && report_chip_id[prefix_len..].iter().all(|b| *b == 0)
-            } else {
-                // Milan/Genoa: require full 64-byte chip_id equality. No short path.
-                prefix_len == report_chip_id.len()
-                    && crate::utils::constant_time_eq(chip_id_bytes, report_chip_id)
-            };
-            if !ok {
-                return Err(AttestationError::TcbMismatch(
-                    "VCEK chip_id does not match report chip_id".to_string(),
-                ));
-            }
+            self.check_chip_id(chip_id, processor_gen)?;
         }
+        self.check_tcb_spls(tcb)?;
+        self.check_fmc_spl(tcb.fmc, processor_gen)
+    }
 
-        let key_name = match self.key {
-            AmdKey::Vcek => "VCEK",
-            AmdKey::Vlek => "VLEK",
-        };
+    fn check_chip_id(
+        &self,
+        report_chip_id: &[u8; 64],
+        processor_gen: ProcessorGeneration,
+    ) -> Result<()> {
+        let ext_value = self.extension(HW_ID_OID).ok_or_else(|| {
+            AttestationError::TcbMismatch("VCEK missing required HW_ID OID extension".to_string())
+        })?;
+        let cert_chip_id = get_oid_octets(ext_value).ok_or_else(|| {
+            AttestationError::TcbMismatch("VCEK HW_ID OID has unparseable value".to_string())
+        })?;
+        if !chip_id_matches(cert_chip_id, report_chip_id, processor_gen) {
+            return Err(AttestationError::TcbMismatch(
+                "VCEK chip_id does not match report chip_id".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_tcb_spls(&self, tcb: &SnpTcb) -> Result<()> {
         let checks: &[(&str, u8, &str)] = &[
             (LOADER_SPL_OID, tcb.bootloader, "bootloader"),
             (TEE_SPL_OID, tcb.tee, "tee"),
             (SNP_SPL_OID, tcb.snp, "snp"),
             (UCODE_SPL_OID, tcb.microcode, "microcode"),
         ];
-
-        for &(oid_str, expected, name) in checks {
-            let ext = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == oid_str)
-                .ok_or_else(|| {
-                    AttestationError::TcbMismatch(format!(
-                        "{key_name} missing required OID extension: {name}"
-                    ))
-                })?;
-            let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-                AttestationError::TcbMismatch(format!(
-                    "{key_name} {name} OID has unparseable value"
-                ))
-            })?;
-            if cert_val != expected {
-                return Err(AttestationError::TcbMismatch(format!(
-                    "{key_name} {name} SPL {cert_val} does not match report {expected}"
-                )));
-            }
+        for &(oid, expected, name) in checks {
+            self.check_spl_oid(oid, expected, name)?;
         }
+        Ok(())
+    }
 
-        if let Some(fmc_expected) = tcb.fmc {
-            if let Some(ext) = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == FMC_SPL_OID)
-            {
-                let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-                    AttestationError::TcbMismatch(format!(
-                        "{key_name} FMC OID has unparseable value"
-                    ))
-                })?;
-                if cert_val != fmc_expected {
-                    return Err(AttestationError::TcbMismatch(format!(
-                        "{key_name} fmc SPL {cert_val} does not match report {fmc_expected}"
-                    )));
-                }
-            } else if fmc_expected != 0 || processor_gen == ProcessorGeneration::Turin {
+    fn check_spl_oid(&self, oid: &str, expected: u8, name: &str) -> Result<()> {
+        let key_name = self.key_name();
+        let ext_value = self.extension(oid).ok_or_else(|| {
+            AttestationError::TcbMismatch(format!(
+                "{key_name} missing required OID extension: {name}"
+            ))
+        })?;
+        let cert_val = get_oid_int(ext_value).ok_or_else(|| {
+            AttestationError::TcbMismatch(format!("{key_name} {name} OID has unparseable value"))
+        })?;
+        if cert_val != expected {
+            return Err(AttestationError::TcbMismatch(format!(
+                "{key_name} {name} SPL {cert_val} does not match report {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_fmc_spl(&self, fmc: Option<u8>, processor_gen: ProcessorGeneration) -> Result<()> {
+        let Some(fmc_expected) = fmc else {
+            return Ok(());
+        };
+        let key_name = self.key_name();
+        let Some(ext_value) = self.extension(FMC_SPL_OID) else {
+            if fmc_expected != 0 || processor_gen == ProcessorGeneration::Turin {
                 return Err(AttestationError::TcbMismatch(format!(
                     "report FMC SPL is {fmc_expected} but {key_name} certificate lacks FMC OID extension"
                 )));
             }
+            return Ok(());
+        };
+        let cert_val = get_oid_int(ext_value).ok_or_else(|| {
+            AttestationError::TcbMismatch(format!("{key_name} FMC OID has unparseable value"))
+        })?;
+        if cert_val != fmc_expected {
+            return Err(AttestationError::TcbMismatch(format!(
+                "{key_name} fmc SPL {cert_val} does not match report {fmc_expected}"
+            )));
         }
-
         Ok(())
     }
+}
+
+fn cert_common_name<'a>(cert: &'a X509Certificate<'a>) -> Result<&'a str> {
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .ok_or_else(|| {
+            AttestationError::CertChainError("VEK certificate has no Common Name".to_string())
+        })?
+        .as_str()
+        .map_err(|e| {
+            AttestationError::CertChainError(format!("VEK Common Name is not valid UTF-8: {e}"))
+        })
+}
+
+fn chip_id_matches(
+    cert_chip_id: &[u8],
+    report_chip_id: &[u8; 64],
+    processor_gen: ProcessorGeneration,
+) -> bool {
+    match processor_gen {
+        ProcessorGeneration::Turin => turin_chip_id_matches(cert_chip_id, report_chip_id),
+        ProcessorGeneration::Milan | ProcessorGeneration::Genoa => {
+            cert_chip_id.len() == report_chip_id.len()
+                && crate::utils::constant_time_eq(cert_chip_id, report_chip_id)
+        }
+    }
+}
+
+/// Turin's VCEK HW_ID is shorter than the report's 64-byte chip_id field
+/// (8 meaningful bytes + 56 zero pad): compare the prefix in constant time
+/// and confirm the remainder is zero.
+fn turin_chip_id_matches(cert_chip_id: &[u8], report_chip_id: &[u8; 64]) -> bool {
+    const MIN_CHIP_ID_LEN: usize = 8;
+    let prefix_len = cert_chip_id.len();
+    prefix_len >= MIN_CHIP_ID_LEN
+        && prefix_len <= report_chip_id.len()
+        && crate::utils::constant_time_eq(cert_chip_id, &report_chip_id[..prefix_len])
+        && report_chip_id[prefix_len..].iter().all(|b| *b == 0)
 }
 
 /// Check if a VEK certificate is a VLEK (versioned loaded endorsement key)

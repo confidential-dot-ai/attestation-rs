@@ -101,53 +101,48 @@ pub(crate) fn verify_crl_signature(
     let sig_value = crl.signature_value.as_ref();
 
     match sig_alg_oid.as_str() {
-        OID_RSA_PSS => {
-            // Milan ASK uses RSA 4096 with PSS SHA-384
-            let spki_der = issuer_cert.public_key().raw;
-            let rsa_pub = rsa::RsaPublicKey::from_public_key_der(spki_der).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL issuer RSA key parse: {e}"))
-            })?;
-            // ALGORITHM: RSA-PSS SHA-384 verification. The AMD Milan ARK signs
-            // CRLs with RSASSA-PSS using SHA-384 as both hash and MGF1 hash,
-            // salt length = hash length (48 bytes).
-            let verifying_key = rsa::pss::VerifyingKey::<sha2::Sha384>::new(rsa_pub);
-            let sig = rsa::pss::Signature::try_from(sig_value).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL RSA-PSS signature parse: {e}"))
-            })?;
-            verifying_key.verify(tbs_der, &sig).map_err(|e| {
-                AttestationError::CertChainError(format!(
-                    "CRL RSA-PSS signature verification failed: {e}"
-                ))
-            })?;
-        }
-        OID_ECDSA_WITH_SHA384 => {
-            // Genoa/Turin ASK uses ECDSA P-384
-            let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(
-                &issuer_cert.public_key().subject_public_key.data,
-            )
-            .or_else(|_| {
-                p384::ecdsa::VerifyingKey::from_public_key_der(issuer_cert.public_key().raw)
-            })
-            .map_err(|e| {
-                AttestationError::CertChainError(format!("CRL issuer ECDSA key parse: {e}"))
-            })?;
-            let sig = p384::ecdsa::DerSignature::from_bytes(sig_value).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL ECDSA signature parse: {e}"))
-            })?;
-            verifying_key.verify(tbs_der, &sig).map_err(|e| {
-                AttestationError::CertChainError(format!(
-                    "CRL ECDSA signature verification failed: {e}"
-                ))
-            })?;
-        }
-        _ => {
-            return Err(AttestationError::CertChainError(format!(
-                "unsupported CRL signature algorithm OID: {sig_alg_oid}"
-            )));
-        }
+        OID_RSA_PSS => verify_crl_rsa_pss(issuer_cert, tbs_der, sig_value),
+        OID_ECDSA_WITH_SHA384 => verify_crl_ecdsa_p384(issuer_cert, tbs_der, sig_value),
+        _ => Err(AttestationError::CertChainError(format!(
+            "unsupported CRL signature algorithm OID: {sig_alg_oid}"
+        ))),
     }
+}
 
-    Ok(())
+/// Verify an RSA-PSS SHA-384 CRL signature (Milan ASK, RSA 4096, salt length = 48).
+fn verify_crl_rsa_pss(
+    issuer_cert: &X509Certificate,
+    tbs_der: &[u8],
+    sig_value: &[u8],
+) -> Result<()> {
+    let spki_der = issuer_cert.public_key().raw;
+    let rsa_pub = rsa::RsaPublicKey::from_public_key_der(spki_der)
+        .map_err(|e| AttestationError::CertChainError(format!("CRL issuer RSA key parse: {e}")))?;
+    let verifying_key = rsa::pss::VerifyingKey::<sha2::Sha384>::new(rsa_pub);
+    let sig = rsa::pss::Signature::try_from(sig_value).map_err(|e| {
+        AttestationError::CertChainError(format!("CRL RSA-PSS signature parse: {e}"))
+    })?;
+    verifying_key.verify(tbs_der, &sig).map_err(|e| {
+        AttestationError::CertChainError(format!("CRL RSA-PSS signature verification failed: {e}"))
+    })
+}
+
+/// Verify an ECDSA P-384 SHA-384 CRL signature (Genoa/Turin ASK).
+fn verify_crl_ecdsa_p384(
+    issuer_cert: &X509Certificate,
+    tbs_der: &[u8],
+    sig_value: &[u8],
+) -> Result<()> {
+    let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(
+        &issuer_cert.public_key().subject_public_key.data,
+    )
+    .or_else(|_| p384::ecdsa::VerifyingKey::from_public_key_der(issuer_cert.public_key().raw))
+    .map_err(|e| AttestationError::CertChainError(format!("CRL issuer ECDSA key parse: {e}")))?;
+    let sig = p384::ecdsa::DerSignature::from_bytes(sig_value)
+        .map_err(|e| AttestationError::CertChainError(format!("CRL ECDSA signature parse: {e}")))?;
+    verifying_key.verify(tbs_der, &sig).map_err(|e| {
+        AttestationError::CertChainError(format!("CRL ECDSA signature verification failed: {e}"))
+    })
 }
 
 #[cfg(test)]

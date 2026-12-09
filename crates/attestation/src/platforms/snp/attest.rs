@@ -117,14 +117,7 @@ fn aux_chain(table: &[u8], signer: ReportSigner) -> Option<SnpCertChain> {
     let certificates = (end_entry + 1) * ENTRY;
     let (mut vcek, mut ask, mut ark) = (None, None, None);
     for entry in &entries[..end_entry] {
-        let guid: [u8; 16] = entry[..16].try_into().ok()?;
-        let offset = u32::from_le_bytes(entry[16..20].try_into().ok()?) as usize;
-        let length = u32::from_le_bytes(entry[20..24].try_into().ok()?) as usize;
-        let cert = offset
-            .checked_add(length)
-            .and_then(|end| table.get(offset..end))
-            .filter(|cert| offset >= certificates && !cert.is_empty());
-        let Some(cert) = cert else {
+        let Some((guid, cert)) = parse_cert_table_entry(entry, table, certificates) else {
             log::warn!("ignoring an SNP certificate table whose entry names no certificate");
             return None;
         };
@@ -137,6 +130,21 @@ fn aux_chain(table: &[u8], signer: ReportSigner) -> Option<SnpCertChain> {
         }
     }
     vcek.map(|v| SnpCertChain { vcek: v, ask, ark })
+}
+
+fn parse_cert_table_entry<'a>(
+    entry: &[u8; 24],
+    table: &'a [u8],
+    certs_start: usize,
+) -> Option<([u8; 16], &'a [u8])> {
+    let guid: [u8; 16] = entry[..16].try_into().ok()?;
+    let offset = u32::from_le_bytes(entry[16..20].try_into().ok()?) as usize;
+    let length = u32::from_le_bytes(entry[20..24].try_into().ok()?) as usize;
+    let end = offset.checked_add(length)?;
+    let cert = table
+        .get(offset..end)
+        .filter(|cert| offset >= certs_start && !cert.is_empty())?;
+    Some((guid, cert))
 }
 
 /// The certificate chain for a TSM report: the host's, when its certificate
@@ -169,17 +177,7 @@ fn chain_that(
     signed: impl Fn(&[u8], &[u8]) -> bool,
 ) -> Result<Option<SnpCertChain>> {
     let signer = ReportSigner::of(report)?;
-    let chain = aux_chain(aux, signer).filter(|chain| {
-        let usable = BASE64
-            .decode(&chain.vcek)
-            .is_ok_and(|cert| signed(report, &cert));
-        if !usable {
-            log::warn!(
-                "ignoring an SNP certificate table whose certificate a verifier would not accept for the report"
-            );
-        }
-        usable
-    });
+    let chain = aux_chain(aux, signer).filter(|chain| aux_chain_is_usable(chain, report, &signed));
     match (signer, chain) {
         (ReportSigner::Vlek, None) => Err(AttestationError::HardwareAccessFailed(
             "the SNP report is signed with a VLEK and the host supplied no VLEK certificate that signed it"
@@ -187,6 +185,22 @@ fn chain_that(
         )),
         (_, chain) => Ok(chain),
     }
+}
+
+fn aux_chain_is_usable(
+    chain: &SnpCertChain,
+    report: &[u8],
+    signed: &impl Fn(&[u8], &[u8]) -> bool,
+) -> bool {
+    let usable = BASE64
+        .decode(&chain.vcek)
+        .is_ok_and(|cert| signed(report, &cert));
+    if !usable {
+        log::warn!(
+            "ignoring an SNP certificate table whose certificate a verifier would not accept for the report"
+        );
+    }
+    usable
 }
 
 /// The report alone from `/dev/sev-guest`: the guest asks for no certificate
@@ -229,17 +243,25 @@ fn tsm_is_available() -> bool {
 pub async fn generate_evidence(report_data: &[u8]) -> Result<SnpEvidence> {
     let data = report_data_block(report_data)?;
     let (report_bytes, cert_chain) = if tsm_is_available() {
-        let tsm::Report { report, aux } =
-            tsm::report(Path::new(tsm::REPORT_PATH), TSM_PROVIDER, &data)?;
-        log::info!("SNP report generated via ConfigFS TSM");
-        let chain = tsm_chain(&report, &aux)?;
-        (report, chain)
+        collect_tsm_report(data)?
     } else {
-        let report = device_report(data)?;
-        let chain = device_chain(&report)?;
-        (report, chain)
+        collect_device_report(data)?
     };
     with_event_log(&report_bytes, cert_chain)
+}
+
+fn collect_tsm_report(data: [u8; 64]) -> Result<(Vec<u8>, Option<SnpCertChain>)> {
+    let tsm::Report { report, aux } =
+        tsm::report(Path::new(tsm::REPORT_PATH), TSM_PROVIDER, &data)?;
+    log::info!("SNP report generated via ConfigFS TSM");
+    let chain = tsm_chain(&report, &aux)?;
+    Ok((report, chain))
+}
+
+fn collect_device_report(data: [u8; 64]) -> Result<(Vec<u8>, Option<SnpCertChain>)> {
+    let report = device_report(data)?;
+    let chain = device_chain(&report)?;
+    Ok((report, chain))
 }
 
 /// Generate SNP evidence for a site verifier: the raw VCEK-signed report and

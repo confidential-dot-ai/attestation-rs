@@ -15,8 +15,8 @@ use crate::types::{PlatformType, ProcessorGeneration, SnpTcb};
 
 use crl::issuer_revoked;
 pub(crate) use crl::{vek_revoked, verify_crl_signature};
+use policy::check_host_data_bindings;
 pub(crate) use policy::snp_tcb;
-use policy::{check_host_data_bindings, match_padded, ReportDataMode};
 pub use policy::{check_report_bindings, evaluate_report, min_tcb_met, SnpParams, SnpResult};
 pub(crate) use vek::is_vlek_cert;
 use vek::ParsedVek;
@@ -26,7 +26,6 @@ pub use vek::{
 };
 
 use super::evidence::SnpEvidence;
-use super::measurement_registers;
 
 /// SNP Attestation Report version (must be >= 3 for cpuid fields).
 const MIN_REPORT_VERSION: u32 = 3;
@@ -51,6 +50,21 @@ struct VerifiedInlineReport {
 }
 
 impl VerifiedInlineReport {
+    fn verify(
+        report: &AttestationReport,
+        vek: Vec<u8>,
+        gen: ProcessorGeneration,
+        now: i64,
+    ) -> Result<Self> {
+        let key = check_report(report, &vek, gen, now)?;
+        Ok(Self {
+            measurement: report.measurement,
+            gen,
+            vek,
+            key,
+        })
+    }
+
     async fn gather_crl_with<T, F, Fut>(
         self,
         store: &Store,
@@ -79,6 +93,21 @@ struct UnverifiedReport {
 }
 
 impl UnverifiedReport {
+    fn new(report: AttestationReport, gen: ProcessorGeneration) -> Result<Self> {
+        if report.chip_id.iter().all(|&b| b == 0) {
+            return Err(AttestationError::CertChainError(
+                "evidence carries no VEK and the report's CHIP_ID is masked".into(),
+            ));
+        }
+        let tcb = snp_tcb(&report.reported_tcb);
+        if gen == ProcessorGeneration::Turin && tcb.fmc.is_none() {
+            return Err(AttestationError::QuoteParseFailed(
+                "Turin report missing FMC TCB field".into(),
+            ));
+        }
+        Ok(Self { report, gen, tcb })
+    }
+
     async fn fetch_vcek_and_verify<T, F, Fut>(
         self,
         store: &Store,
@@ -112,31 +141,14 @@ enum PreparedSnpReport {
 impl PreparedSnpReport {
     fn prepare(evidence: &SnpEvidence, now: i64) -> Result<Self> {
         let (_, report, gen) = parse_evidence(evidence)?;
-        if let Some(vek) = inline_vek(evidence)? {
-            let key = check_report(&report, &vek, gen, now)?;
-            return Ok(Self::VerifiedInline(VerifiedInlineReport {
-                measurement: report.measurement,
-                gen,
-                vek,
-                key,
-            }));
+        match inline_vek(evidence)? {
+            Some(vek) => Ok(Self::VerifiedInline(VerifiedInlineReport::verify(
+                &report, vek, gen, now,
+            )?)),
+            None => Ok(Self::NeedsVcek(Box::new(UnverifiedReport::new(
+                report, gen,
+            )?))),
         }
-        if report.chip_id.iter().all(|&b| b == 0) {
-            return Err(AttestationError::CertChainError(
-                "evidence carries no VEK and the report's CHIP_ID is masked".into(),
-            ));
-        }
-        let tcb = snp_tcb(&report.reported_tcb);
-        if gen == ProcessorGeneration::Turin && tcb.fmc.is_none() {
-            return Err(AttestationError::QuoteParseFailed(
-                "Turin report missing FMC TCB field".into(),
-            ));
-        }
-        Ok(Self::NeedsVcek(Box::new(UnverifiedReport {
-            report,
-            gen,
-            tcb,
-        })))
     }
 }
 
@@ -206,28 +218,16 @@ impl Platform for Snp {
         let mode = params.validate_mode()?;
         let (_, report, gen) = parse_evidence(evidence)?;
         let key = check_report(&report, &collateral.vek, gen, now)?;
-
         let revoked = issuer_revoked(key, &collateral.crl, gen)?;
+
         let mut result = evaluate_report(&report, params, Some(!revoked));
         // Host-data pins must run before measurement_registers gates on result.passed().
         check_host_data_bindings(&mut result, &report, params)?;
-        match mode {
-            ReportDataMode::Direct(expected) => {
-                result.report_data_match = match_padded(expected, &report.report_data[..])?;
-            }
-            ReportDataMode::MeasurementRegisters {
-                caller_data,
-                expected,
-            } => {
-                measurement_registers::check_measurement_registers(
-                    &mut result,
-                    &report.report_data,
-                    evidence.event_log.as_deref(),
-                    caller_data,
-                    expected,
-                )?;
-            }
-        }
+        mode.evaluate(
+            &mut result,
+            &report.report_data,
+            evidence.event_log.as_deref(),
+        )?;
         Ok(result)
     }
 }
