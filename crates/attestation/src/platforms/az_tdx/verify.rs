@@ -132,45 +132,22 @@ fn verify_evidence(
     // Decode
     let hcl_report_bytes = decode_base64url(&evidence.hcl_report)
         .map_err(|e| AttestationError::EvidenceDeserialize(format!("HCL report base64: {e}")))?;
-    let hcl = tpm_common::parse_hcl_report(&hcl_report_bytes)?;
-    if hcl.report_type != tpm_common::HCL_REPORT_TYPE_TDX {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "HCL report_type is {} (expected {} for TDX)",
-            hcl.report_type,
-            tpm_common::HCL_REPORT_TYPE_TDX
-        )));
-    }
+    let var_data = tpm_common::HclVarData::parse_tdx(&hcl_report_bytes)?;
     let td_quote_bytes = decode_base64url(&evidence.td_quote)
         .map_err(|e| AttestationError::EvidenceDeserialize(format!("TD quote base64: {e}")))?;
-    let (tpm_sig, tpm_msg, tpm_pcrs) = tpm_common::decode_tpm_quote(&evidence.tpm_quote)?;
 
-    // TPM layer
-    //
-    // Verification order safety:
-    // 1. TPM sig uses the AK (attestation key) extracted from var_data in the HCL
-    //    report — an attacker cannot substitute a different AK without forging the
-    //    TPM signature (RSA-2048 with the TPM's internal signing key).
-    // 2. HCL binding then confirms var_data is bound to the TEE report via
-    //    report_data[..32] == SHA-256(var_data).
-    // 3. The TEE report itself is signed by Intel's QE (DCAP chain for TDX).
-    // Trust chain: TEE report → var_data → AK → TPM quote → nonce
-    tpm_common::verify_tpm_signature(&tpm_sig, &tpm_msg, &hcl.var_data)?;
+    // Trust chain: verified TD quote → var_data → AK → TPM quote → nonce & PCRs
+    let signed_tpm = var_data.verify_tpm_quote(&evidence.tpm_quote)?;
+    let (tdx_quote, mut tdx) = tdx_verify::verify_quote(&td_quote_bytes, params, now)?;
+    let bound_tpm = signed_tpm.bind_to_tee(&tdx_quote.body.report_data)?;
+
     if params.report_data.is_none() {
         log::warn!("az-tdx: no report_data provided; TPM nonce binding will not be verified");
     }
-    let report_data_match = tpm_common::check_report_data(&tpm_msg, params.report_data.as_deref())?;
-    tpm_common::verify_tpm_pcrs(&tpm_msg, &tpm_pcrs)?;
-    let pcrs_match = tpm_common::check_pcrs(&tpm_msg, &tpm_pcrs, pcrs)?;
-
-    // TDX DCAP layer: signature, chain, and the quote rules
-    let (tdx_quote, mut tdx) = tdx_verify::verify_quote(&td_quote_bytes, params, now)?;
-
-    // Bindings
-    tpm_common::verify_hcl_var_data_binding(&tdx_quote.body.report_data, &hcl.var_data)?;
-    tdx.report_data_match = report_data_match;
-    tdx.init_data_match =
-        tpm_common::check_init_data(&tpm_msg, &tpm_pcrs, params.init_data.as_deref())?;
-    tdx.claims = tpm_common::tpm_claims(tdx.claims, &tpm_pcrs, &tpm_msg);
+    let pcrs_match = bound_tpm.check_pcrs(pcrs)?;
+    tdx.report_data_match = bound_tpm.check_report_data(params.report_data.as_deref())?;
+    tdx.init_data_match = bound_tpm.check_init_data(params.init_data.as_deref())?;
+    tdx.claims = bound_tpm.apply_claims(tdx.claims);
     Ok((td_quote_bytes, tdx_quote, AzTdxResult { tdx, pcrs_match }))
 }
 
