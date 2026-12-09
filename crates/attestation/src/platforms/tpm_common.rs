@@ -92,22 +92,6 @@ const TPM_FIRMWARE_VERSION_SIZE: usize = 8;
 /// A zero exponent in TPM2B_PUBLIC means this default value.
 const RSA_DEFAULT_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01];
 
-/// Read a big-endian u16 from a byte slice at the given offset.
-fn read_be_u16(data: &[u8], offset: usize, field: &str) -> Result<u16> {
-    data.get(offset..offset + 2)
-        .and_then(|s| s.try_into().ok())
-        .map(u16::from_be_bytes)
-        .ok_or_else(|| AttestationError::QuoteParseFailed(format!("truncated at {field}")))
-}
-
-/// Read a big-endian u32 from a byte slice at the given offset.
-fn read_be_u32(data: &[u8], offset: usize, field: &str) -> Result<u32> {
-    data.get(offset..offset + 4)
-        .and_then(|s| s.try_into().ok())
-        .map(u32::from_be_bytes)
-        .ok_or_else(|| AttestationError::QuoteParseFailed(format!("truncated at {field}")))
-}
-
 struct ByteReader<'a> {
     remaining: &'a [u8],
 }
@@ -226,9 +210,7 @@ pub const HCL_REPORT_TYPE_SNP: u32 = 2;
 pub const HCL_REPORT_TYPE_TDX: u32 = 4;
 
 /// Verify HCL var_data binding: report_data[..32] == SHA-256(var_data).
-///
-/// Shared between Azure SNP and Azure TDX verification paths.
-pub fn verify_hcl_var_data_binding(report_data: &[u8], var_data: &[u8]) -> Result<()> {
+fn verify_hcl_var_data_binding(report_data: &[u8], var_data: &[u8]) -> Result<()> {
     let hash = sha256(var_data);
     let report_data_prefix = report_data.get(..32).ok_or_else(|| {
         AttestationError::QuoteParseFailed("report_data shorter than 32 bytes".to_string())
@@ -387,7 +369,13 @@ pub(crate) struct BoundTpmQuote(VerifiedQuoteData);
 
 impl BoundTpmQuote {
     pub(crate) fn check_report_data(&self, expected: Option<&[u8]>) -> Result<Option<bool>> {
-        check_nonce_matches(&self.0.nonce, expected)
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        if expected.len() > 64 {
+            return Err(AttestationError::ReportDataTooLarge { max: 64 });
+        }
+        Ok(Some(constant_time_eq(&self.0.nonce, expected)))
     }
 
     pub(crate) fn check_init_data(&self, expected: Option<&[u8]>) -> Result<Option<bool>> {
@@ -395,22 +383,59 @@ impl BoundTpmQuote {
         let Some(expected) = expected else {
             return Ok(None);
         };
-        Ok(Some(check_init_data_pcr(
-            self.0.pcrs.get(&INIT_DATA_PCR).map(AsRef::as_ref),
-            expected,
-        )))
+        let Some(pcr8) = self.0.pcrs.get(&INIT_DATA_PCR) else {
+            log::warn!(
+                "init_data check requires PCR[{INIT_DATA_PCR}], but it is not in the quote's signed PCR selection"
+            );
+            return Ok(Some(false));
+        };
+        // TPM PCR extend: PCR[8] = SHA256(0^32 || init_data_hash).
+        let extended = sha256_two(&[0u8; 32], expected);
+        Ok(Some(constant_time_eq(pcr8, &extended)))
     }
 
     pub(crate) fn check_pcrs(&self, expected: &BTreeMap<u8, [u8; 32]>) -> Result<Option<bool>> {
-        check_pcrs_with(expected, |idx| self.0.pcrs.get(&idx).map(AsRef::as_ref))
+        if expected.is_empty() {
+            return Ok(None);
+        }
+        check_pcr_pin_indexes(expected)?;
+        let mut all_match = true;
+        for (&index, want) in expected {
+            let index = usize::from(index);
+            let Some(got) = self.0.pcrs.get(&index) else {
+                log::warn!("PCR[{index}] is pinned but not in the quote's signed PCR selection");
+                all_match = false;
+                continue;
+            };
+            all_match &= constant_time_eq(got, want);
+        }
+        Ok(Some(all_match))
     }
 
     pub(crate) fn apply_claims(&self, base_claims: Claims) -> Claims {
-        apply_tpm_claims(
-            base_claims,
-            self.0.pcrs.iter().map(|(&idx, pcr)| (idx, pcr.as_slice())),
-            Some(&self.0.nonce),
-        )
+        let mut platform_data = base_claims.platform_data.clone();
+        let pcr_map: serde_json::Value = self
+            .0
+            .pcrs
+            .iter()
+            .map(|(&i, pcr)| {
+                (
+                    format!("pcr{i:02}"),
+                    serde_json::Value::String(hex::encode(pcr)),
+                )
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+            .into();
+        platform_data["tpm"] = pcr_map;
+        platform_data["tpm"]["nonce"] = serde_json::Value::String(hex::encode(&self.0.nonce));
+        // Strip nulls only for display claims, after constant-time nonce checks.
+        let signed_data = strip_trailing_nulls(&self.0.nonce).to_vec();
+
+        Claims {
+            signed_data,
+            platform_data,
+            ..base_claims
+        }
     }
 }
 
@@ -523,125 +548,39 @@ pub fn verify_tpm_signature(signature: &[u8], message: &[u8], var_data: &[u8]) -
 ///     - size: 2 bytes
 ///     - modulus: size bytes
 pub fn extract_ak_pub_from_var_data(var_data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    if var_data.len() < 14 {
-        return Err(AttestationError::QuoteParseFailed(
-            "var_data too short for TPM2B_PUBLIC".to_string(),
-        ));
-    }
+    let mut outer = ByteReader::new(var_data);
+    let body = outer.tpm2b("TPM2B_PUBLIC")?;
+    let mut reader = ByteReader::new(body);
 
-    let mut offset = 0;
-
-    // TPM2B_PUBLIC.size
-    let pub_size = read_be_u16(var_data, offset, "TPM2B_PUBLIC size")? as usize;
-    offset += 2;
-
-    if offset + pub_size > var_data.len() {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "TPM2B_PUBLIC declared size {} exceeds available data {}",
-            pub_size,
-            var_data.len() - offset
-        )));
-    }
-
-    // TPMT_PUBLIC.type
-    let alg_type = read_be_u16(var_data, offset, "TPM2B_PUBLIC type")?;
-    offset += 2;
-
+    let alg_type = reader.be_u16("TPM2B_PUBLIC type")?;
     if alg_type != TPM_ALG_RSA {
         return Err(AttestationError::SignatureVerificationFailed(format!(
             "AK key type 0x{alg_type:04x} is not RSA (expected 0x{TPM_ALG_RSA:04x})"
         )));
     }
+    let _name_alg = reader.be_u16("nameAlg")?;
+    reader.take(4, "objectAttributes")?;
+    let _auth_policy = reader.tpm2b("authPolicy")?;
 
-    // TPMT_PUBLIC.nameAlg
-    let _name_alg = read_be_u16(var_data, offset, "nameAlg")?;
-    offset += 2;
-
-    // objectAttributes
-    offset += 4;
-
-    // authPolicy (TPM2B_DIGEST): 2-byte size + data
-    let auth_size = read_be_u16(var_data, offset, "authPolicy size")? as usize;
-    offset = offset.checked_add(2 + auth_size).ok_or_else(|| {
-        AttestationError::QuoteParseFailed("authPolicy size overflow".to_string())
-    })?;
-
-    // TPMS_RSA_PARMS
-    if offset + 10 > var_data.len() {
-        return Err(AttestationError::QuoteParseFailed(
-            "var_data truncated at RSA params".to_string(),
-        ));
-    }
-
-    // symmetric (TPM_ALG_ID)
-    let sym_alg = read_be_u16(var_data, offset, "symmetric alg")?;
-    offset += 2;
-
-    // If symmetric is not NULL, skip the symmetric definition
+    let sym_alg = reader.be_u16("symmetric alg")?;
     if sym_alg != TPM_ALG_NULL {
-        // Skip symmetric algorithm, key bits, and mode (2 + 2 + 2 = 6 bytes)
-        offset += 6;
+        reader.take(4, "symmetric params")?;
     }
-
-    // scheme (TPMT_RSA_SCHEME): algorithm (2 bytes) + optional hash (2 bytes)
-    let scheme_alg = read_be_u16(var_data, offset, "scheme alg")?;
-    offset += 2;
+    let scheme_alg = reader.be_u16("scheme alg")?;
     if scheme_alg != TPM_ALG_NULL {
-        offset += 2; // skip hash algorithm
+        reader.take(2, "scheme hash alg")?;
     }
-
-    // keyBits
-    if offset + 6 > var_data.len() {
-        return Err(AttestationError::QuoteParseFailed(
-            "var_data truncated at keyBits".to_string(),
-        ));
-    }
-    let _key_bits = read_be_u16(var_data, offset, "keyBits")?;
-    offset += 2;
-
-    // exponent (4 bytes, 0 means default 65537)
-    let exp_val = read_be_u32(var_data, offset, "exponent")?;
-    offset += 4;
-
+    let _key_bits = reader.be_u16("keyBits")?;
+    let exp_val = reader.be_u32("exponent")?;
     let exponent = if exp_val == 0 {
         RSA_DEFAULT_EXPONENT.to_vec()
     } else {
         exp_val.to_be_bytes().to_vec()
     };
-
-    // TPM2B_PUBLIC_KEY_RSA (unique): 2-byte size + modulus
-    let mod_size = read_be_u16(var_data, offset, "modulus size")? as usize;
-    offset += 2;
-
-    if offset + mod_size > var_data.len() {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "var_data truncated at modulus: need {} bytes at offset {}, have {}",
-            mod_size,
-            offset,
-            var_data.len()
-        )));
-    }
-
-    let modulus = var_data[offset..offset + mod_size].to_vec();
+    let modulus = reader.tpm2b("modulus")?.to_vec();
+    reader.finish("TPM2B_PUBLIC")?;
 
     Ok((modulus, exponent))
-}
-
-/// Extract the TPM nonce (extraData / qualifyingData) from a TPMS_ATTEST message.
-///
-/// Parses the TPMS_ATTEST structure to reach the extraData field:
-///   magic (4) + type (2) + qualifiedSigner (TPM2B) + extraData (TPM2B) + ...
-///
-/// On Azure vTPM platforms the user's custom report_data is embedded here.
-pub fn extract_tpm_nonce(message: &[u8]) -> Result<Vec<u8>> {
-    let (header, _) = parse_attest_header(message)?;
-    Ok(header.extra_data.to_vec())
-}
-
-/// Whether the TPM nonce equals the expected report_data.
-pub fn tpm_nonce_matches(message: &[u8], expected: &[u8]) -> Result<bool> {
-    let nonce = extract_tpm_nonce(message)?;
-    Ok(constant_time_eq(&nonce, expected))
 }
 
 /// Verify TPM PCR digest integrity.
@@ -776,82 +715,8 @@ pub fn decode_tpm_quote(quote: &TpmQuote) -> Result<DecodedTpmQuote> {
     Ok((sig, msg, pcrs))
 }
 
-fn check_nonce_matches(nonce: &[u8], expected: Option<&[u8]>) -> Result<Option<bool>> {
-    let Some(expected) = expected else {
-        return Ok(None);
-    };
-    if expected.len() > 64 {
-        return Err(AttestationError::ReportDataTooLarge { max: 64 });
-    }
-    Ok(Some(constant_time_eq(nonce, expected)))
-}
-
-/// Check TPM nonce against expected report_data, returning `None` if no expectation was provided.
-pub fn check_report_data(tpm_msg: &[u8], expected: Option<&[u8]>) -> Result<Option<bool>> {
-    let Some(expected) = expected else {
-        return Ok(None);
-    };
-    if expected.len() > 64 {
-        return Err(AttestationError::ReportDataTooLarge { max: 64 });
-    }
-    let nonce = extract_tpm_nonce(tpm_msg)?;
-    check_nonce_matches(&nonce, Some(expected))
-}
-
-fn check_init_data_pcr(pcr8: Option<&[u8]>, expected: &[u8]) -> bool {
-    let Some(pcr8) = pcr8 else {
-        log::warn!(
-            "init_data check requires PCR[{INIT_DATA_PCR}], but it is not in the quote's signed PCR selection"
-        );
-        return false;
-    };
-    let extended = sha256_two(&[0u8; 32], expected);
-    constant_time_eq(pcr8, &extended)
-}
-
-/// Check TPM `PCR[8]` against expected init_data_hash, returning `None` if no expectation was provided.
-///
-/// TPM PCR extend semantics: `PCR[8] = SHA256(zeros_32 || init_data_hash)`.
-/// The guest extends `PCR[8]` from its initial zero state with the init_data hash,
-/// so we must replicate that extend operation before comparing.
-///
-/// `tpm_pcrs` is attacker-supplied data carried alongside the quote: a
-/// `TPM2_Quote` signs only a `pcrDigest` over the PCRs named in its `pcrSelect`,
-/// so `verify_tpm_pcrs` authenticates `tpm_pcrs[i]` only for `i` in that
-/// selection. Any entry outside it is unauthenticated. We therefore re-derive
-/// the signed selection from the (already signature-verified) quote message and
-/// require index 8 to be present before trusting `tpm_pcrs[8]`; without it the
-/// expected value cannot be confirmed and the result is `Some(false)`.
-///
-/// Callers MUST have verified the quote signature and called `verify_tpm_pcrs`
-/// before calling this.
-pub fn check_init_data(
-    tpm_msg: &[u8],
-    tpm_pcrs: &[Vec<u8>],
-    expected: Option<&[u8]>,
-) -> Result<Option<bool>> {
-    check_init_data_len(expected)?;
-    let Some(expected) = expected else {
-        return Ok(None);
-    };
-    let selected_pcrs = parse_quote_info(tpm_msg)?.selected_pcrs;
-    if !selected_pcrs.contains(&INIT_DATA_PCR) {
-        return Ok(Some(check_init_data_pcr(None, expected)));
-    }
-    if tpm_pcrs.len() <= INIT_DATA_PCR {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "init_data check requires PCR[{INIT_DATA_PCR}], but only {} PCR values were supplied",
-            tpm_pcrs.len()
-        )));
-    }
-    Ok(Some(check_init_data_pcr(
-        Some(&tpm_pcrs[INIT_DATA_PCR]),
-        expected,
-    )))
-}
-
 /// The init-data hash checked against `PCR[8]` must be exactly 32 bytes.
-pub fn check_init_data_len(expected: Option<&[u8]>) -> Result<()> {
+pub(crate) fn check_init_data_len(expected: Option<&[u8]>) -> Result<()> {
     match expected {
         Some(e) if e.len() != 32 => Err(AttestationError::InvalidParams(format!(
             "init data hash must be exactly 32 bytes on vTPM platforms, got {}",
@@ -861,127 +726,14 @@ pub fn check_init_data_len(expected: Option<&[u8]>) -> Result<()> {
     }
 }
 
-fn check_pcrs_with<'a>(
-    expected: &BTreeMap<u8, [u8; 32]>,
-    lookup: impl Fn(usize) -> Option<&'a [u8]>,
-) -> Result<Option<bool>> {
-    if expected.is_empty() {
-        return Ok(None);
-    }
-    check_pcr_pin_indexes(expected)?;
-    let mut all_match = true;
-    for (&index, want) in expected {
-        let index = usize::from(index);
-        let Some(got) = lookup(index) else {
-            log::warn!("PCR[{index}] is pinned but not in the quote's signed PCR selection");
-            all_match = false;
-            continue;
-        };
-        all_match &= constant_time_eq(got, want);
-    }
-    Ok(Some(all_match))
-}
-
-/// Compare expected PCR values (SHA-256 bank) with the quote. Returns `None`
-/// if no expectation was provided, otherwise whether all of them matched.
-///
-/// Same trust rule as [`check_init_data`]: `tpm_pcrs[i]` is authenticated only
-/// for `i` in the quote's signed `pcrSelect`, so an expected PCR outside that
-/// selection cannot be confirmed and counts as a mismatch, whatever
-/// `tpm_pcrs` says.
-///
-/// Callers MUST have verified the quote signature and called `verify_tpm_pcrs`
-/// before calling this.
-pub fn check_pcrs(
-    tpm_msg: &[u8],
-    tpm_pcrs: &[Vec<u8>],
-    expected: &BTreeMap<u8, [u8; 32]>,
-) -> Result<Option<bool>> {
-    if expected.is_empty() {
-        return Ok(None);
-    }
-    check_pcr_pin_indexes(expected)?;
-    let selected_pcrs = parse_quote_info(tpm_msg)?.selected_pcrs;
-    check_pcrs_with(expected, |idx| {
-        if selected_pcrs.contains(&idx) {
-            tpm_pcrs.get(idx).map(Vec::as_slice)
-        } else {
-            None
-        }
-    })
-}
-
 /// PCR pins name TPM PCRs 0..=23.
-pub fn check_pcr_pin_indexes(expected: &BTreeMap<u8, [u8; 32]>) -> Result<()> {
+pub(crate) fn check_pcr_pin_indexes(expected: &BTreeMap<u8, [u8; 32]>) -> Result<()> {
     match expected.keys().find(|&&i| i > 23) {
         Some(i) => Err(AttestationError::InvalidParams(format!(
             "PCR index {i} is out of range (0-23)"
         ))),
         None => Ok(()),
     }
-}
-
-fn apply_tpm_claims<'a>(
-    base_claims: Claims,
-    pcrs: impl IntoIterator<Item = (usize, &'a [u8])>,
-    nonce: Option<&[u8]>,
-) -> Claims {
-    let mut platform_data = base_claims.platform_data.clone();
-    let pcr_map: serde_json::Value = pcrs
-        .into_iter()
-        .map(|(i, pcr)| {
-            (
-                format!("pcr{i:02}"),
-                serde_json::Value::String(hex::encode(pcr)),
-            )
-        })
-        .collect::<serde_json::Map<String, serde_json::Value>>()
-        .into();
-    platform_data["tpm"] = pcr_map;
-
-    let mut signed_data = base_claims.signed_data.clone();
-    if let Some(nonce) = nonce {
-        platform_data["tpm"]["nonce"] = serde_json::Value::String(hex::encode(nonce));
-        // Strip nulls only for display claims, after constant-time nonce checks.
-        signed_data = strip_trailing_nulls(nonce).to_vec();
-    }
-
-    Claims {
-        signed_data,
-        platform_data,
-        ..base_claims
-    }
-}
-
-/// Add the TPM PCR values and nonce to the platform claims.
-///
-/// Same trust rule as [`check_pcrs`]: only the PCRs in the quote's signed
-/// `pcrSelect` are published; the rest of `tpm_pcrs` is left out. A quote
-/// that does not parse publishes no PCRs.
-///
-/// Callers MUST have verified the quote signature and called `verify_tpm_pcrs`
-/// before calling this.
-pub fn tpm_claims(base_claims: Claims, tpm_pcrs: &[Vec<u8>], tpm_msg: &[u8]) -> Claims {
-    let selected_pcrs = parse_quote_info(tpm_msg)
-        .map(|quote| quote.selected_pcrs)
-        .unwrap_or_else(|e| {
-            log::warn!("no PCR claims published, the quote's PCR selection is unreadable: {e}");
-            Vec::new()
-        });
-    let nonce = match extract_tpm_nonce(tpm_msg) {
-        Ok(nonce) => Some(nonce),
-        Err(e) => {
-            log::warn!("failed to extract TPM nonce for claims output: {e}");
-            None
-        }
-    };
-    apply_tpm_claims(
-        base_claims,
-        selected_pcrs
-            .into_iter()
-            .filter_map(|i| tpm_pcrs.get(i).map(|pcr| (i, pcr.as_slice()))),
-        nonce.as_deref(),
-    )
 }
 
 #[cfg(test)]
@@ -1046,53 +798,12 @@ mod tests {
         data
     }
 
-    // --- Nonce tests ---
+    // --- Attest header framing tests ---
 
     #[test]
-    fn test_tpm_nonce_parse_bad_magic() {
-        let msg = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert!(tpm_nonce_matches(&msg, b"test").is_err());
-    }
-
-    #[test]
-    fn test_tpm_nonce_parse_too_short() {
-        let msg = vec![0xFF, 0x54, 0x43, 0x47, 0x00];
-        assert!(tpm_nonce_matches(&msg, b"test").is_err());
-    }
-
-    #[test]
-    fn test_tpm_nonce_direct_match() {
-        // Azure vTPM puts raw report_data as the TPM nonce (qualifyingData).
-        // Verification uses direct byte comparison.
-        let report_data = b"hello world test nonce";
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(report_data, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-        assert!(
-            tpm_nonce_matches(&msg, report_data).unwrap(),
-            "nonce should match via direct comparison"
-        );
-    }
-
-    #[test]
-    fn test_tpm_nonce_mismatch() {
-        let nonce = b"correct data nonce value";
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(nonce, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-        assert!(
-            !tpm_nonce_matches(&msg, b"wrong___data nonce value").unwrap(),
-            "nonce should not match for different data"
-        );
-    }
-
-    #[test]
-    fn test_tpm_nonce_length_mismatch() {
-        let nonce = b"short";
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(nonce, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-        assert!(
-            !tpm_nonce_matches(&msg, b"much longer expected data").unwrap(),
-            "different length nonce must not match"
-        );
+    fn test_attest_header_rejects_bad_magic_and_truncation() {
+        assert!(parse_attest_header(&[0u8; 10]).is_err());
+        assert!(parse_attest_header(&[0xFF, 0x54, 0x43, 0x47, 0x00]).is_err());
     }
 
     // --- PCR verification tests ---
@@ -1304,6 +1015,37 @@ mod tests {
         assert_eq!(extracted_exp, vec![0x01, 0x00, 0x01]);
     }
 
+    #[test]
+    fn test_extract_ak_pub_non_null_symmetric_and_trailing_bytes() {
+        let modulus = vec![0x55; 256];
+        let mut content = vec![
+            0x00, 0x01, // RSA
+            0x00, 0x0B, // SHA-256
+            0, 0, 0, 0, // objectAttributes
+            0x00, 0x00, // authPolicy size=0
+            0x00, 0x06, 0x00, 0x80, 0x00, 0x43, // AES-128-CFB (2-byte alg + 4-byte params)
+            0x00, 0x10, // scheme=NULL
+            0x08, 0x00, // keyBits=2048
+            0, 0, 0, 0, // exponent=0
+        ];
+        content.extend_from_slice(&(modulus.len() as u16).to_be_bytes());
+        content.extend_from_slice(&modulus);
+        let mut var_data = (content.len() as u16).to_be_bytes().to_vec();
+        var_data.extend_from_slice(&content);
+
+        let (m, e) = extract_ak_pub_from_var_data(&var_data).unwrap();
+        assert_eq!(m, modulus);
+        assert_eq!(e, vec![0x01, 0x00, 0x01]);
+
+        content.push(0x00);
+        let mut trailing = (content.len() as u16).to_be_bytes().to_vec();
+        trailing.extend_from_slice(&content);
+        assert!(matches!(
+            extract_ak_pub_from_var_data(&trailing),
+            Err(AttestationError::QuoteParseFailed(_))
+        ));
+    }
+
     // --- decode_tpm_quote tests ---
 
     #[test]
@@ -1481,364 +1223,126 @@ mod tests {
         );
     }
 
-    // --- Regression: TPM nonce must NOT be zero-padded ---
-    // Azure vTPMs have a TPM2B_DATA max size smaller than 64 bytes.
-    // Passing zero-padded report_data to vtpm::get_quote() causes TPM_RC_SIZE.
-    // The attest path must pass unpadded data; the verify path must match
-    // the original unpadded data against the unpadded nonce in the quote.
-
-    #[test]
-    fn test_check_report_data_unpadded_nonce_matches_original() {
-        // Simulate: attester passes unpadded "hello" as TPM nonce.
-        // Verifier checks with the same unpadded "hello" → should match.
-        let nonce = b"hello";
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(nonce, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-
-        let result = check_report_data(&msg, Some(b"hello"));
-        assert!(
-            result.is_ok(),
-            "unpadded nonce should match: {:?}",
-            result.err()
-        );
-        assert_eq!(result.unwrap(), Some(true));
+    fn bound_from(nonce: &[u8], pcrs: BTreeMap<usize, [u8; 32]>) -> BoundTpmQuote {
+        BoundTpmQuote(VerifiedQuoteData {
+            nonce: nonce.to_vec(),
+            pcrs,
+        })
     }
 
+    // --- Nonce & claims tests ---
+
     #[test]
-    fn test_check_report_data_unpadded_nonce_rejects_padded_expected() {
-        // Simulate: attester passes unpadded "hello" (5 bytes) as TPM nonce.
-        // Verifier checks with zero-padded 64-byte version → should fail
-        // because lengths differ.
-        let nonce = b"hello";
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(nonce, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-
-        let mut padded_expected = vec![0u8; 64];
-        padded_expected[..5].copy_from_slice(b"hello");
-
-        let result = check_report_data(&msg, Some(&padded_expected)).unwrap();
+    fn test_bound_check_report_data_exact_length_and_bounds() {
+        let unpadded = bound_from(b"hello", BTreeMap::new());
+        assert_eq!(unpadded.check_report_data(None).unwrap(), None);
         assert_eq!(
-            result,
-            Some(false),
-            "padded expected should not match unpadded nonce"
+            unpadded.check_report_data(Some(b"hello")).unwrap(),
+            Some(true)
         );
-    }
-
-    #[test]
-    fn test_check_report_data_padded_nonce_rejects_unpadded_expected() {
-        // Simulate the bug scenario: attester mistakenly passes zero-padded
-        // 64-byte nonce to TPM. Verifier checks with original unpadded data.
-        // This should fail because the nonce in the quote is 64 bytes but
-        // the expected is 5 bytes.
-        let mut padded_nonce = vec![0u8; 64];
-        padded_nonce[..5].copy_from_slice(b"hello");
-        let pcr_digest = [0u8; 32];
-        let msg = build_tpms_attest(&padded_nonce, &[3, 0xFF, 0xFF, 0xFF], &pcr_digest);
-
-        let result = check_report_data(&msg, Some(b"hello")).unwrap();
         assert_eq!(
-            result,
-            Some(false),
-            "unpadded expected should not match padded nonce (length mismatch)"
+            unpadded.check_report_data(Some(b"world")).unwrap(),
+            Some(false)
+        );
+        assert!(matches!(
+            unpadded.check_report_data(Some(&[0u8; 65])),
+            Err(AttestationError::ReportDataTooLarge { max: 64 })
+        ));
+
+        let mut padded = vec![0u8; 64];
+        padded[..5].copy_from_slice(b"hello");
+        assert_eq!(
+            unpadded.check_report_data(Some(&padded)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            bound_from(&padded, BTreeMap::new())
+                .check_report_data(Some(b"hello"))
+                .unwrap(),
+            Some(false)
         );
     }
 
     #[test]
-    fn test_check_report_data_none_returns_none() {
-        let msg = build_tpms_attest(b"any", &[3, 0xFF, 0xFF, 0xFF], &[0u8; 32]);
-        let result = check_report_data(&msg, None).unwrap();
-        assert_eq!(result, None, "no expected data should return None");
-    }
-
-    #[test]
-    fn test_tpm_claims_sets_signed_data_to_nonce() {
-        use crate::types::{Claims, TcbInfo};
-
-        let nonce = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        let pcr_sel = &[0x03, 0x00, 0x00, 0x00];
-        let pcr_digest = vec![0u8; 32];
-        let tpm_msg = build_tpms_attest(&nonce, pcr_sel, &pcr_digest);
-        let tpm_pcrs: Vec<Vec<u8>> = (0..24).map(|_| vec![0u8; 32]).collect();
-
+    fn test_bound_apply_claims_preserves_report_data_and_publishes_full_selection() {
         let base_claims = Claims {
             launch_digest: "abcd".to_string(),
             report_data: vec![0xFF; 64],
             signed_data: vec![0xFF; 64],
             init_data: vec![0x00; 32],
-            tcb: TcbInfo::Snp {
-                bootloader: 1,
-                tee: 0,
-                snp: 1,
-                microcode: 1,
-                fmc: None,
-            },
+            tcb: crate::types::TcbInfo::Tdx { tcb_svn: vec![] },
             platform_data: serde_json::json!({}),
         };
-
-        let claims = tpm_claims(base_claims, &tpm_pcrs, &tpm_msg);
-
-        assert_eq!(
-            claims.signed_data, nonce,
-            "signed_data should be the TPM nonce"
-        );
-        assert_eq!(
-            claims.report_data,
-            vec![0xFF; 64],
-            "report_data should be unchanged"
-        );
-        assert_eq!(
-            claims.platform_data["tpm"]["nonce"].as_str().unwrap(),
-            hex::encode(&nonce),
-        );
-    }
-
-    #[test]
-    fn test_tpm_claims_strips_trailing_nulls_from_signed_data() {
-        use crate::types::{Claims, TcbInfo};
-
-        // Simulate a nonce that was zero-padded to 64 bytes (as attest does)
+        let pcrs: BTreeMap<usize, [u8; 32]> = (0..24).map(|i| (i, [i as u8; 32])).collect();
         let mut padded_nonce = vec![0u8; 64];
         padded_nonce[..5].copy_from_slice(b"hello");
 
-        let pcr_sel = &[0x03, 0x00, 0x00, 0x00];
-        let pcr_digest = vec![0u8; 32];
-        let tpm_msg = build_tpms_attest(&padded_nonce, pcr_sel, &pcr_digest);
-        let tpm_pcrs: Vec<Vec<u8>> = (0..24).map(|_| vec![0u8; 32]).collect();
-
-        let base_claims = Claims {
-            launch_digest: "abcd".to_string(),
-            report_data: vec![0xFF; 64],
-            signed_data: vec![0xFF; 64],
-            init_data: vec![0x00; 32],
-            tcb: TcbInfo::Snp {
-                bootloader: 1,
-                tee: 0,
-                snp: 1,
-                microcode: 1,
-                fmc: None,
-            },
-            platform_data: serde_json::json!({}),
-        };
-
-        let claims = tpm_claims(base_claims, &tpm_pcrs, &tpm_msg);
-
+        let claims = bound_from(&padded_nonce, pcrs).apply_claims(base_claims);
+        assert_eq!(claims.report_data, vec![0xFF; 64]);
+        assert_eq!(claims.signed_data, b"hello");
         assert_eq!(
-            claims.signed_data,
-            b"hello".to_vec(),
-            "signed_data should have trailing nulls stripped"
+            claims.platform_data["tpm"]["nonce"],
+            hex::encode(&padded_nonce)
         );
-        // platform_data nonce should still contain the full padded value
+        let pcr_count = claims.platform_data["tpm"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("pcr"))
+            .count();
+        assert_eq!(pcr_count, 24);
+        assert_eq!(claims.platform_data["tpm"]["pcr00"], hex::encode([0u8; 32]));
+    }
+
+    // --- init_data tests ---
+
+    #[test]
+    fn test_bound_check_init_data_extend_formula_and_errors() {
+        let init_hash = [0xAA; 32];
+        let extended: [u8; 32] = sha256_two(&[0u8; 32], &init_hash).try_into().unwrap();
+        let bound = bound_from(b"", BTreeMap::from([(INIT_DATA_PCR, extended)]));
+        assert_eq!(bound.check_init_data(None).unwrap(), None);
+        assert_eq!(bound.check_init_data(Some(&init_hash)).unwrap(), Some(true));
         assert_eq!(
-            claims.platform_data["tpm"]["nonce"].as_str().unwrap(),
-            hex::encode(&padded_nonce),
+            bound.check_init_data(Some(&[0xDD; 32])).unwrap(),
+            Some(false)
         );
-    }
-
-    #[test]
-    fn test_tpm_claims_publishes_only_signed_selection() {
-        use crate::types::{Claims, TcbInfo};
-        use crate::utils::sha256;
-
-        let base_claims = Claims {
-            launch_digest: "abcd".to_string(),
-            report_data: vec![0xFF; 64],
-            signed_data: vec![0xFF; 64],
-            init_data: vec![0x00; 32],
-            tcb: TcbInfo::Snp {
-                bootloader: 1,
-                tee: 0,
-                snp: 1,
-                microcode: 1,
-                fmc: None,
-            },
-            platform_data: serde_json::json!({}),
-        };
-        let nonce = b"nonce".to_vec();
-        let mut pcrs: Vec<Vec<u8>> = (0..24).map(|_| vec![0u8; 32]).collect();
-        pcrs[0] = vec![0xaa; 32];
-        pcrs[4] = vec![0xbb; 32];
-        pcrs[8] = vec![0x88; 32];
-        let pcr_keys = |claims: &Claims| -> Vec<String> {
-            claims.platform_data["tpm"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .filter(|k| k.starts_with("pcr"))
-                .cloned()
-                .collect()
-        };
-
-        let narrow = build_tpms_attest(&nonce, &[3, 0x00, 0x01, 0x00], &sha256(&pcrs[8]));
-        verify_tpm_pcrs(&narrow, &pcrs).unwrap();
-        let claims = tpm_claims(base_claims.clone(), &pcrs, &narrow);
-        assert_eq!(pcr_keys(&claims), ["pcr08"], "narrow selection");
-        assert_eq!(claims.platform_data["tpm"]["pcr08"], hex::encode(&pcrs[8]));
-        assert_eq!(claims.platform_data["tpm"]["nonce"], hex::encode(&nonce));
-
-        let full = build_tpms_attest(&nonce, &[3, 0xFF, 0xFF, 0xFF], &sha256(&pcrs.concat()));
-        verify_tpm_pcrs(&full, &pcrs).unwrap();
-        let claims = tpm_claims(base_claims.clone(), &pcrs, &full);
-        assert_eq!(pcr_keys(&claims).len(), 24, "full selection");
-        assert_eq!(claims.platform_data["tpm"]["pcr00"], hex::encode(&pcrs[0]));
-
-        let empty = build_tpms_attest(&nonce, &[3, 0, 0, 0], &sha256(&[]));
-        let claims = tpm_claims(base_claims.clone(), &pcrs, &empty);
-        assert!(pcr_keys(&claims).is_empty(), "empty selection");
-        assert_eq!(claims.platform_data["tpm"]["nonce"], hex::encode(&nonce));
-
-        let claims = tpm_claims(base_claims, &pcrs, &[]);
-        assert!(pcr_keys(&claims).is_empty(), "unparsable quote");
-    }
-
-    // --- check_init_data tests ---
-
-    /// A quote message whose signed PCR selection covers PCRs 0-8.
-    fn attest_selecting_pcr8() -> Vec<u8> {
-        // sizeofSelect=3, bitmap [0xFF, 0x01, 0x00]: PCRs 0-7 plus PCR 8.
-        build_tpms_attest(&[0u8; 32], &[3, 0xFF, 0x01, 0x00], &[0u8; 32])
-    }
-
-    #[test]
-    fn test_check_init_data_none_expected() {
-        let pcrs = vec![vec![0u8; 32]; 16];
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, None);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), None);
-    }
-
-    #[test]
-    fn test_check_init_data_pcr_extend_formula() {
-        // Simulate TPM PCR extend: PCR[8] = SHA256(zeros_32 || init_data_hash)
-        let init_data_hash = [0xAA; 32];
-        let extended = crate::utils::sha256_two(&[0u8; 32], &init_data_hash);
-
-        let mut pcrs = vec![vec![0u8; 32]; 16];
-        pcrs[8] = extended;
-
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&init_data_hash));
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), Some(true));
-    }
-
-    #[test]
-    fn test_check_init_data_raw_hash_mismatch() {
-        // If PCR[8] contains the raw hash (not extended), it should NOT match.
-        let init_data_hash = [0xBB; 32];
-
-        let mut pcrs = vec![vec![0u8; 32]; 16];
-        pcrs[8] = init_data_hash.to_vec(); // raw, not extended
-
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&init_data_hash));
+        assert!(matches!(
+            bound.check_init_data(Some(&[0u8; 16])),
+            Err(AttestationError::InvalidParams(_))
+        ));
+        // Raw (unextended) hash in PCR[8] must not match.
+        let raw_pcr8 = bound_from(b"", BTreeMap::from([(INIT_DATA_PCR, init_hash)]));
         assert_eq!(
-            result.unwrap(),
-            Some(false),
-            "raw hash should not match extended PCR value"
+            raw_pcr8.check_init_data(Some(&init_hash)).unwrap(),
+            Some(false)
         );
-    }
-
-    #[test]
-    fn test_check_init_data_wrong_hash() {
-        let init_data_hash = [0xCC; 32];
-        let wrong_hash = [0xDD; 32];
-        let extended = crate::utils::sha256_two(&[0u8; 32], &wrong_hash);
-
-        let mut pcrs = vec![vec![0u8; 32]; 16];
-        pcrs[8] = extended;
-
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&init_data_hash));
-        assert_eq!(result.unwrap(), Some(false));
-    }
-
-    #[test]
-    fn test_check_init_data_wrong_length() {
-        let pcrs = vec![vec![0u8; 32]; 16];
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&[0u8; 16]));
-        assert!(result.is_err(), "non-32-byte hash should be rejected");
-    }
-
-    #[test]
-    fn test_check_init_data_too_few_pcrs() {
-        let pcrs = vec![vec![0u8; 32]; 8]; // only PCR[0..7]
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&[0u8; 32]));
-        assert!(result.is_err(), "should fail with too few PCRs");
-    }
-
-    /// Regression PoC: an unselected `PCR[8]` must never be trusted.
-    ///
-    /// An attacker on a genuine Azure CVM issues a real AK-signed TPM2_Quote
-    /// whose selection excludes PCR 8, then appends a forged
-    /// pcrs[8] = SHA-256(0^32 || attacker_init_data). verify_tpm_pcrs passes
-    /// (it only hashes the selected PCRs), so before this fix check_init_data
-    /// reported InitDataMatch=true for init-data the TEE never measured.
-    #[test]
-    fn test_check_init_data_rejects_unselected_pcr8() {
-        let attacker_init_data = [0x42; 32];
-        let forged = crate::utils::sha256_two(&[0u8; 32], &attacker_init_data);
-
-        let mut pcrs = vec![vec![0u8; 32]; 24];
-        pcrs[8] = forged;
-
-        // The quote is genuine and internally consistent: its selection covers
-        // PCRs 0-7, whose values are untouched, so the PCR digest check passes.
-        let mut pcr_concat = Vec::new();
-        for pcr in pcrs.iter().take(8) {
-            pcr_concat.extend_from_slice(pcr);
-        }
-        let digest = crate::utils::sha256(&pcr_concat);
-        let msg = build_tpms_attest(&[0u8; 32], &[3, 0xFF, 0x00, 0x00], &digest);
-
-        assert!(
-            verify_tpm_pcrs(&msg, &pcrs).is_ok(),
-            "precondition: the quote's own PCR digest must verify, so that the \
-             only thing standing between the forged PCR[8] and a true result is \
-             the selection-membership check"
-        );
-
-        let result = check_init_data(&msg, &pcrs, Some(&attacker_init_data));
-        assert_eq!(
-            result.unwrap(),
-            Some(false),
-            "PCR[8] outside the signed selection is unauthenticated and must be \
-             reported as a mismatch, never as a match"
-        );
-    }
-
-    /// The same forged value is accepted once PCR 8 is genuinely in the signed
-    /// selection — confirming the test above fails for the right reason.
-    #[test]
-    fn test_check_init_data_accepts_selected_pcr8() {
-        let init_data = [0x42; 32];
-        let extended = crate::utils::sha256_two(&[0u8; 32], &init_data);
-
-        let mut pcrs = vec![vec![0u8; 32]; 24];
-        pcrs[8] = extended;
-
-        let result = check_init_data(&attest_selecting_pcr8(), &pcrs, Some(&init_data));
-        assert_eq!(result.unwrap(), Some(true));
     }
 
     // --- check_pcrs tests (real Azure TDX vTPM quote from a confos v0.1.2 boot) ---
 
-    /// PCR values confos predicts from the image build; this boot measured them.
     const CONFOS_PCR4: &str = "01a877a78619b163df80fb2cc469de09a74682efcc19b282e211285719cfa51a";
     const CONFOS_PCR9: &str = "aabf3cb9ccf46c2742a0358c5d8d6466c8b7798584dc985ba7dd1b417cd0c0a9";
     const CONFOS_PCR11: &str = "bb522ef6ca6baa0497820cc06c22c3c2ba9ec0c9055c00b758a05172b5ff3921";
 
-    /// Load the real quote and check it the way az-tdx/az-snp verify does
-    /// before `check_pcrs`: AK signature, then PCR digest.
-    fn confos_quote() -> (Vec<u8>, Vec<Vec<u8>>) {
+    fn confos_quote(extra_pcr: Option<[u8; 32]>) -> BoundTpmQuote {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../test_data/az_tdx/confos-boot-evidence.json"
         ))
         .unwrap();
-        let quote: TpmQuote = serde_json::from_value(fixture["tpm_quote"].clone()).unwrap();
+        let mut quote: TpmQuote = serde_json::from_value(fixture["tpm_quote"].clone()).unwrap();
+        if let Some(pcr) = extra_pcr {
+            quote.pcrs.push(hex::encode(pcr));
+        }
         let hcl_bytes =
             crate::utils::decode_base64url(fixture["hcl_report"].as_str().unwrap()).unwrap();
-        let hcl = parse_hcl_report(&hcl_bytes).unwrap();
-        let (sig, msg, pcrs) = decode_tpm_quote(&quote).unwrap();
-        verify_tpm_signature(&sig, &msg, &hcl.var_data).unwrap();
-        verify_tpm_pcrs(&msg, &pcrs).unwrap();
-        (msg, pcrs)
+        let var_data = HclVarData::parse_tdx(&hcl_bytes).unwrap();
+        let tee_hash = sha256(&var_data.0);
+        var_data
+            .verify_tpm_quote(&quote)
+            .unwrap()
+            .bind_to_tee(&tee_hash)
+            .unwrap()
     }
 
     fn pins(entries: &[(u8, &str)]) -> BTreeMap<u8, [u8; 32]> {
@@ -1850,63 +1354,41 @@ mod tests {
 
     #[test]
     fn test_check_pcrs_against_real_quote() {
-        let (msg, pcrs) = confos_quote();
-        assert_eq!(check_pcrs(&msg, &pcrs, &BTreeMap::new()).unwrap(), None);
+        let bound = confos_quote(None);
+        assert_eq!(bound.check_pcrs(&BTreeMap::new()).unwrap(), None);
 
         let mut expected = pins(&[(4, CONFOS_PCR4), (9, CONFOS_PCR9), (11, CONFOS_PCR11)]);
-        assert_eq!(check_pcrs(&msg, &pcrs, &expected).unwrap(), Some(true));
+        assert_eq!(bound.check_pcrs(&expected).unwrap(), Some(true));
 
         expected.get_mut(&9).unwrap()[0] ^= 0x01;
-        assert_eq!(check_pcrs(&msg, &pcrs, &expected).unwrap(), Some(false));
+        assert_eq!(bound.check_pcrs(&expected).unwrap(), Some(false));
     }
 
-    /// The real quote selects PCRs 0-23. A pin on PCR 24 is not covered by the
-    /// signature, so a value appended to the attacker-supplied `pcrs` array must
-    /// not count, even though the quote still verifies.
     #[test]
     fn test_check_pcrs_rejects_out_of_range_pin_real_quote() {
-        let (msg, mut pcrs) = confos_quote();
         let forged = [0x42u8; 32];
-        pcrs.push(forged.to_vec());
-        assert!(verify_tpm_pcrs(&msg, &pcrs).is_ok());
-
+        let bound = confos_quote(Some(forged));
         let mut expected = pins(&[(4, CONFOS_PCR4)]);
         expected.insert(24, forged);
         assert!(matches!(
-            check_pcrs(&msg, &pcrs, &expected),
+            bound.check_pcrs(&expected),
             Err(AttestationError::InvalidParams(_))
         ));
     }
 
-    /// Same rule for an in-range index: a genuine quote that selects only PCRs
-    /// 0-7, with `pcrs[11]` edited to equal the pin.
     #[test]
-    fn test_check_pcrs_rejects_unselected_pcr_edited_to_pin() {
-        let pin = pins(&[(11, CONFOS_PCR11)]);
-        let mut pcrs = vec![vec![0u8; 32]; 24];
-        pcrs[11] = pin[&11].to_vec();
-        let digest = crate::utils::sha256(&pcrs[..8].concat());
-        let msg = build_tpms_attest(&[0u8; 32], &[3, 0xFF, 0x00, 0x00], &digest);
-        assert!(verify_tpm_pcrs(&msg, &pcrs).is_ok());
-
-        assert_eq!(check_pcrs(&msg, &pcrs, &pin).unwrap(), Some(false));
-    }
-
-    #[test]
-    fn test_check_pcrs_requires_a_sha256_quote() {
-        let pin = BTreeMap::from([(0u8, [0u8; 32])]);
-        let pcrs = vec![vec![0u8; 32]; 3];
+    fn test_parse_quote_info_requires_quote_type_and_sha256_bank() {
         let quote = build_tpms_attest(&[0u8; 32], &[3, 0x07, 0x00, 0x00], &[0xBB; 32]);
-        assert!(check_pcrs(&quote, &pcrs, &pin).is_ok());
+        assert!(parse_quote_info(&quote).is_ok());
 
         let mut certify = quote.clone();
         certify[4..6].copy_from_slice(&0x8017u16.to_be_bytes());
-        let mut sha1_bank = quote.clone();
+        let mut sha1_bank = quote;
         let alg = 4 + 2 + 2 + 2 + 32 + 17 + 8 + 4;
         sha1_bank[alg..alg + 2].copy_from_slice(&0x0004u16.to_be_bytes());
         for msg in [certify, sha1_bank] {
             assert!(matches!(
-                check_pcrs(&msg, &pcrs, &pin),
+                parse_quote_info(&msg),
                 Err(AttestationError::QuoteParseFailed(_))
             ));
         }
@@ -1969,13 +1451,12 @@ mod tests {
         let pcrs = vec![vec![0x11u8; 32]; 24];
         let digest = sha256(&pcrs.concat());
         let valid = build_tpms_attest(&digest, ALL_24_PCRS_SELECTION, &digest);
-        let pin = BTreeMap::from([(0u8, [0x11u8; 32])]);
 
         for bad_magic in [0x0000_0000u32, 0xFF54_4346u32] {
             let mut forged = valid.clone();
             forged[0..4].copy_from_slice(&bad_magic.to_be_bytes());
             assert!(matches!(
-                extract_tpm_nonce(&forged),
+                parse_attest_header(&forged),
                 Err(AttestationError::QuoteParseFailed(_))
             ));
             assert!(matches!(
@@ -1984,14 +1465,6 @@ mod tests {
             ));
             assert!(matches!(
                 verify_tpm_pcrs(&forged, &pcrs),
-                Err(AttestationError::QuoteParseFailed(_))
-            ));
-            assert!(matches!(
-                check_pcrs(&forged, &pcrs, &pin),
-                Err(AttestationError::QuoteParseFailed(_))
-            ));
-            assert!(matches!(
-                check_init_data(&forged, &pcrs, Some(&[0x55u8; 32])),
                 Err(AttestationError::QuoteParseFailed(_))
             ));
         }
