@@ -1,3 +1,7 @@
+#[cfg(all(feature = "attest", target_os = "linux"))]
+mod device;
+mod hcl;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
 use rsa::pkcs1v15::VerifyingKey as RsaVerifyingKey;
 use rsa::signature::Verifier;
@@ -5,74 +9,20 @@ use rsa::RsaPublicKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[cfg(all(feature = "attest", target_os = "linux"))]
-use std::sync::Once;
-
 use crate::error::{AttestationError, Result};
 use crate::types::Claims;
 use crate::utils::{constant_time_eq, sha256, sha256_two, strip_trailing_nulls};
+
+#[cfg(all(feature = "attest", target_os = "linux"))]
+pub use device::azure_vtpm_available;
+pub(crate) use hcl::HclVarData;
+pub use hcl::{parse_hcl_report, HclReportData, HCL_REPORT_TYPE_SNP, HCL_REPORT_TYPE_TDX};
 
 /// Decoded TPM quote components: (signature, message, pcr_values).
 pub type DecodedTpmQuote = (Vec<u8>, Vec<u8>, Vec<Vec<u8>>);
 
 /// The PCR index that init-data is measured into (`PCR[8]` = SHA256(0^32 || init_data_hash)).
 const INIT_DATA_PCR: usize = 8;
-
-/// The vTPM device path `az_cvm_vtpm` opens (`TctiNameConf::Device` default).
-#[cfg(all(feature = "attest", target_os = "linux"))]
-const VTPM_DEVICE_PATH: &str = "/dev/tpm0";
-
-/// Azure sets this fixed value on all its VMs
-#[cfg(all(feature = "attest", target_os = "linux"))]
-const AZURE_CHASSIS_ASSET_TAG: &str = "7783-7084-3265-9085-8269-3286-77";
-
-/// Whether an Azure vTPM is present and usable for SNP/TDX detection.
-///
-/// For mysterious reasons, Azure offers TEE attestation via a vTPM,
-/// at device `/dev/tmp0`, exactly like a real bare metal machine with
-/// a real TPM. To avoid sending Azure TEE messages to the real TPMs and
-/// causing ERROR log lines, we see if we are on an Azure VM first.
-#[cfg(all(feature = "attest", target_os = "linux"))]
-pub fn azure_vtpm_available() -> bool {
-    is_azure_cvm() && vtpm_device_accessible()
-}
-
-#[cfg(all(feature = "attest", target_os = "linux"))]
-fn is_azure_cvm() -> bool {
-    std::fs::read_to_string("/sys/class/dmi/id/chassis_asset_tag")
-        .map(|tag| tag.trim() == AZURE_CHASSIS_ASSET_TAG)
-        .unwrap_or(false)
-}
-
-#[cfg(all(feature = "attest", target_os = "linux"))]
-static WARN_FOUND: Once = Once::new();
-
-/// Whether the vTPM device exists and is readable/writable.
-/// Warns if we can see a device but don't have permissions.
-/// Uses a Once guard to avoid one warning each for snp and tdx.
-#[cfg(all(feature = "attest", target_os = "linux"))]
-fn vtpm_device_accessible() -> bool {
-    let access = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(VTPM_DEVICE_PATH);
-    let access_ok = access.is_ok();
-
-    if access.is_err() {
-        let exists = std::fs::exists(VTPM_DEVICE_PATH).unwrap_or(false);
-        if exists {
-            WARN_FOUND.call_once(|| {
-                let e = access.unwrap_err();
-                eprintln!(
-                    "WARNING: found TPM device {} with error {}",
-                    VTPM_DEVICE_PATH, e
-                )
-            });
-        }
-    };
-
-    access_ok
-}
 
 // --- TPM algorithm constants ---
 
@@ -189,157 +139,14 @@ fn decode_pcr_bitmap(bitmap: &[u8]) -> Vec<usize> {
     selected
 }
 
-// --- HCL report parsing ---
-
-/// HCL report header magic: "HCLA".
-const HCL_MAGIC: [u8; 4] = *b"HCLA";
-
-/// Offset of the TEE report within the HCL report.
-const HCL_TEE_REPORT_OFFSET: usize = 0x20;
-
-/// Size of the TEE report area (both SNP and TDX use 1184 bytes).
-const HCL_TEE_REPORT_SIZE: usize = 1184;
-
-/// Size of the var_data header after the TEE report (5 × u32 LE).
-const HCL_VARDATA_HEADER_SIZE: usize = 20;
-
-/// HCL report type: AMD SEV-SNP.
-pub const HCL_REPORT_TYPE_SNP: u32 = 2;
-
-/// HCL report type: Intel TDX.
-pub const HCL_REPORT_TYPE_TDX: u32 = 4;
-
-/// Verify HCL var_data binding: report_data[..32] == SHA-256(var_data).
-fn verify_hcl_var_data_binding(report_data: &[u8], var_data: &[u8]) -> Result<()> {
-    let hash = sha256(var_data);
-    let report_data_prefix = report_data.get(..32).ok_or_else(|| {
-        AttestationError::QuoteParseFailed("report_data shorter than 32 bytes".to_string())
-    })?;
-    if !constant_time_eq(report_data_prefix, &hash) {
-        return Err(AttestationError::SignatureVerificationFailed(
-            "HCL var_data binding failed: report_data[..32] != SHA-256(var_data)".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Parsed HCL report data.
-pub struct HclReportData {
-    /// Raw TEE report bytes (1184 bytes).
-    pub tee_report: Vec<u8>,
-    /// Report type (2=SNP, 4=TDX).
-    pub report_type: u32,
-    /// Null-trimmed var_data content (JSON with JWK keys).
-    pub var_data: Vec<u8>,
-}
-
-/// Parse an HCL report blob into its raw `(tee_report, report_type, var_data)` slices.
-fn parse_hcl_raw(hcl_report: &[u8]) -> Result<(&[u8], u32, &[u8])> {
-    let tee_report_end = HCL_TEE_REPORT_OFFSET + HCL_TEE_REPORT_SIZE;
-    let content_start = tee_report_end + HCL_VARDATA_HEADER_SIZE;
-
-    if hcl_report.len() < content_start {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "HCL report too short: {} < {}",
-            hcl_report.len(),
-            content_start
-        )));
-    }
-
-    if hcl_report[..4] != HCL_MAGIC {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "invalid HCL magic: {:02X}{:02X}{:02X}{:02X}",
-            hcl_report[0], hcl_report[1], hcl_report[2], hcl_report[3]
-        )));
-    }
-
-    let tee_report = &hcl_report[HCL_TEE_REPORT_OFFSET..tee_report_end];
-
-    // Parse var_data header (all fields are little-endian u32)
-    let header = &hcl_report[tee_report_end..content_start];
-    let report_type = u32::from_le_bytes(
-        header[8..12]
-            .try_into()
-            .map_err(|_| AttestationError::QuoteParseFailed("HCL header slice".to_string()))?,
-    );
-    let content_length =
-        u32::from_le_bytes(header[16..20].try_into().map_err(|_| {
-            AttestationError::QuoteParseFailed("HCL content_length slice".to_string())
-        })?) as usize;
-
-    // Validate content_length against available data
-    let available = hcl_report.len() - content_start;
-    if content_length > available {
-        return Err(AttestationError::QuoteParseFailed(format!(
-            "HCL content_length ({content_length}) exceeds available data ({available})"
-        )));
-    }
-
-    // Extract content and trim trailing nulls
-    let content = &hcl_report[content_start..content_start + content_length];
-    let trimmed_len = content.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-
-    if trimmed_len == 0 {
-        return Err(AttestationError::QuoteParseFailed(
-            "HCL var_data is empty after null trimming".to_string(),
-        ));
-    }
-
-    Ok((tee_report, report_type, &content[..trimmed_len]))
-}
-
-/// Parse an HCL report blob into its components.
-///
-/// The HCL report structure:
-/// - Bytes 0x00..0x1F: Header (starts with "HCLA" magic)
-/// - Bytes 0x20..0x4BF: TEE report (1184 bytes, SNP or TDX)
-/// - Bytes 0x4C0..0x4D3: var_data header (20 bytes, 5 × LE u32)
-///   - total_remaining, count, report_type, version, content_length
-/// - Bytes 0x4D4..end: var_data content (JSON with JWK keys, null-padded)
-pub fn parse_hcl_report(hcl_report: &[u8]) -> Result<HclReportData> {
-    let (tee_report, report_type, var_data) = parse_hcl_raw(hcl_report)?;
-    Ok(HclReportData {
-        tee_report: tee_report.to_vec(),
-        report_type,
-        var_data: var_data.to_vec(),
-    })
-}
-
-/// Null-trimmed HCL `var_data` validated for its expected TEE platform.
-#[must_use]
-pub(crate) struct HclVarData(Vec<u8>);
-
 impl HclVarData {
-    fn parse_for_type<'a>(hcl: &'a [u8], expected: u32, label: &str) -> Result<(&'a [u8], Self)> {
-        let (tee_report, report_type, var_data) = parse_hcl_raw(hcl)?;
-        if report_type != expected {
-            return Err(AttestationError::QuoteParseFailed(format!(
-                "HCL report_type is {report_type} (expected {expected} for {label})"
-            )));
-        }
-        Ok((tee_report, Self(var_data.to_vec())))
-    }
-
-    #[cfg(any(feature = "az-snp", test))]
-    pub(crate) fn parse_snp(hcl_report: &[u8]) -> Result<(Vec<u8>, Self)> {
-        let (tee, var_data) = Self::parse_for_type(hcl_report, HCL_REPORT_TYPE_SNP, "SNP")?;
-        Ok((tee.to_vec(), var_data))
-    }
-
-    #[cfg(any(feature = "az-tdx", test))]
-    pub(crate) fn parse_tdx(hcl_report: &[u8]) -> Result<Self> {
-        Ok(Self::parse_for_type(hcl_report, HCL_REPORT_TYPE_TDX, "TDX")?.1)
-    }
-
     /// Verify `quote` against this AK and keep only its signed PCR selection.
     pub(crate) fn verify_tpm_quote(self, quote: &TpmQuote) -> Result<SignedTpmQuote> {
+        let var_data = self.into_bytes();
         let (sig, msg, raw_pcrs) = decode_tpm_quote(quote)?;
-        verify_tpm_signature(&sig, &msg, &self.0)?;
+        verify_tpm_signature(&sig, &msg, &var_data)?;
         let quote = verify_and_extract_pcrs(&msg, &raw_pcrs)?;
-        Ok(SignedTpmQuote {
-            var_data: self.0,
-            quote,
-        })
+        Ok(SignedTpmQuote { var_data, quote })
     }
 }
 
@@ -358,7 +165,7 @@ pub(crate) struct SignedTpmQuote {
 impl SignedTpmQuote {
     /// Require `verified_tee_report_data[..32] == SHA-256(var_data)`.
     pub(crate) fn bind_to_tee(self, verified_tee_report_data: &[u8]) -> Result<BoundTpmQuote> {
-        verify_hcl_var_data_binding(verified_tee_report_data, &self.var_data)?;
+        hcl::verify_hcl_var_data_binding(verified_tee_report_data, &self.var_data)?;
         Ok(BoundTpmQuote(self.quote))
     }
 }
@@ -1103,73 +910,6 @@ mod tests {
         assert!(parse_quote_info(&[0xFF, 0x54, 0x43, 0x47, 0x80, 0x18]).is_err());
     }
 
-    // --- HCL report parsing tests ---
-
-    /// Build a minimal HCL report for testing.
-    fn build_hcl_report(tee_report: &[u8], report_type: u32, content: &[u8]) -> Vec<u8> {
-        let tee_end = 0x20 + 1184;
-        let content_start = tee_end + 20;
-        let mut hcl = vec![0u8; content_start + content.len()];
-
-        hcl[0..4].copy_from_slice(b"HCLA");
-        let copy_len = tee_report.len().min(1184);
-        hcl[0x20..0x20 + copy_len].copy_from_slice(&tee_report[..copy_len]);
-
-        let total = (20 + content.len()) as u32;
-        hcl[tee_end..tee_end + 4].copy_from_slice(&total.to_le_bytes());
-        hcl[tee_end + 4..tee_end + 8].copy_from_slice(&1u32.to_le_bytes());
-        hcl[tee_end + 8..tee_end + 12].copy_from_slice(&report_type.to_le_bytes());
-        hcl[tee_end + 12..tee_end + 16].copy_from_slice(&1u32.to_le_bytes());
-        hcl[tee_end + 16..tee_end + 20].copy_from_slice(&(content.len() as u32).to_le_bytes());
-        hcl[content_start..].copy_from_slice(content);
-        hcl
-    }
-
-    #[test]
-    fn test_parse_hcl_report_valid_snp() {
-        let content = br#"{"keys":[]}"#;
-        let hcl = build_hcl_report(&[0u8; 1184], HCL_REPORT_TYPE_SNP, content);
-
-        let parsed = parse_hcl_report(&hcl).unwrap();
-        assert_eq!(parsed.tee_report.len(), 1184);
-        assert_eq!(parsed.report_type, HCL_REPORT_TYPE_SNP);
-        assert_eq!(parsed.var_data, content);
-    }
-
-    #[test]
-    fn test_parse_hcl_report_valid_tdx() {
-        let content = br#"{"keys":[]}"#;
-        let hcl = build_hcl_report(&[0u8; 1184], HCL_REPORT_TYPE_TDX, content);
-
-        let parsed = parse_hcl_report(&hcl).unwrap();
-        assert_eq!(parsed.report_type, HCL_REPORT_TYPE_TDX);
-        assert_eq!(parsed.var_data, content);
-    }
-
-    #[test]
-    fn test_parse_hcl_report_trims_nulls() {
-        let content = b"test data";
-        let mut hcl = build_hcl_report(&[0u8; 1184], HCL_REPORT_TYPE_SNP, content);
-        // Extend with null padding
-        hcl.extend_from_slice(&[0u8; 100]);
-
-        let parsed = parse_hcl_report(&hcl).unwrap();
-        assert_eq!(parsed.var_data, content);
-    }
-
-    #[test]
-    fn test_parse_hcl_report_too_short() {
-        let hcl = vec![0u8; 100];
-        assert!(parse_hcl_report(&hcl).is_err());
-    }
-
-    #[test]
-    fn test_parse_hcl_report_bad_magic() {
-        let mut hcl = build_hcl_report(&[0u8; 1184], HCL_REPORT_TYPE_SNP, b"{}");
-        hcl[0..4].copy_from_slice(b"BAAD");
-        assert!(parse_hcl_report(&hcl).is_err());
-    }
-
     // --- JWK JSON extraction tests ---
 
     #[test]
@@ -1327,7 +1067,7 @@ mod tests {
 
     fn confos_quote(extra_pcr: Option<[u8; 32]>) -> BoundTpmQuote {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../test_data/az_tdx/confos-boot-evidence.json"
+            "../../../test_data/az_tdx/confos-boot-evidence.json"
         ))
         .unwrap();
         let mut quote: TpmQuote = serde_json::from_value(fixture["tpm_quote"].clone()).unwrap();
@@ -1337,7 +1077,7 @@ mod tests {
         let hcl_bytes =
             crate::utils::decode_base64url(fixture["hcl_report"].as_str().unwrap()).unwrap();
         let var_data = HclVarData::parse_tdx(&hcl_bytes).unwrap();
-        let tee_hash = sha256(&var_data.0);
+        let tee_hash = sha256(var_data.as_bytes());
         var_data
             .verify_tpm_quote(&quote)
             .unwrap()
@@ -1542,34 +1282,17 @@ mod tests {
             message: hex::encode(&msg),
             pcrs: pcrs.iter().map(hex::encode).collect(),
         };
-        let hcl = build_hcl_report(&[0u8; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_TDX, &var_data);
+        let hcl = hcl::build_hcl_report(
+            &[0u8; hcl::HCL_TEE_REPORT_SIZE],
+            HCL_REPORT_TYPE_TDX,
+            &var_data,
+        );
         HclVarData::parse_tdx(&hcl)
             .unwrap()
             .verify_tpm_quote(&quote)
             .unwrap()
             .bind_to_tee(&sha256(&var_data))
             .unwrap()
-    }
-
-    #[test]
-    fn test_hcl_var_data_parse_enforces_report_type() {
-        let snp_hcl = build_hcl_report(&[0x11; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_SNP, b"{}");
-        let tdx_hcl = build_hcl_report(&[0x22; HCL_TEE_REPORT_SIZE], HCL_REPORT_TYPE_TDX, b"{}");
-        let unknown_hcl = build_hcl_report(&[0x33; HCL_TEE_REPORT_SIZE], 99, b"{}");
-
-        let (tee, var_data) = HclVarData::parse_snp(&snp_hcl).unwrap();
-        assert_eq!(tee, vec![0x11; HCL_TEE_REPORT_SIZE]);
-        assert_eq!(var_data.0, b"{}");
-        assert_eq!(HclVarData::parse_tdx(&tdx_hcl).unwrap().0, b"{}");
-
-        for err in [
-            HclVarData::parse_tdx(&snp_hcl).err(),
-            HclVarData::parse_snp(&tdx_hcl).err(),
-            HclVarData::parse_snp(&unknown_hcl).err(),
-            HclVarData::parse_tdx(&unknown_hcl).err(),
-        ] {
-            assert!(matches!(err, Some(AttestationError::QuoteParseFailed(_))));
-        }
     }
 
     #[test]
@@ -1627,8 +1350,8 @@ mod tests {
         use rsa::signature::{SignatureEncoding, Signer};
 
         let (key, modulus) = test_ak_signing_key();
-        let hcl = build_hcl_report(
-            &[0; HCL_TEE_REPORT_SIZE],
+        let hcl = hcl::build_hcl_report(
+            &[0; hcl::HCL_TEE_REPORT_SIZE],
             HCL_REPORT_TYPE_TDX,
             &test_ak_jwk(&modulus),
         );
