@@ -122,7 +122,7 @@ pub(crate) mod local {
     use crate::types::{NvidiaGpuEvidenceBundle, NvidiaGpuParams, NvidiaGpuResult};
 
     pub(crate) fn check_ready(store: &Store) -> Result<()> {
-        if store.vendor().is_some() {
+        if store.has_vendor() {
             return Err(AttestationError::InvalidParams(
                 "local GPU verification needs a context that fetches nothing from vendors".into(),
             ));
