@@ -111,12 +111,21 @@ impl Platform for GcpSnp {
     ) -> Result<(GcpSnpCollateralSet, Vec<CollateralUsed>)> {
         let (report, gen, inline) = genuine_report(evidence, now)?;
         let measurement = (Self::KIND, report.measurement.to_vec());
-        let (snp, endorsement) = futures_util::join!(
-            SnpCollateralSet::gather(&report, gen, inline, store, now),
-            store.get_if_published::<GceEndorsement>(&measurement, now)
-        );
-        let (snp, mut used) = snp?;
-        let endorsement = endorsement?.map(|(endorsement, u)| {
+        let (snp, mut used, endorsement) = if inline.is_some() {
+            let (snp, endorsement) = futures_util::join!(
+                SnpCollateralSet::gather(&report, gen, inline, store, now),
+                store.get_if_published::<GceEndorsement>(&measurement, now)
+            );
+            let (snp, used) = snp?;
+            (snp, used, endorsement?)
+        } else {
+            let (snp, used) = SnpCollateralSet::gather(&report, gen, None, store, now).await?;
+            let endorsement = store
+                .get_if_published::<GceEndorsement>(&measurement, now)
+                .await?;
+            (snp, used, endorsement)
+        };
+        let endorsement = endorsement.map(|(endorsement, u)| {
             used.push(u);
             endorsement
         });
@@ -320,5 +329,100 @@ mod tests {
             .unwrap();
         assert!(!err.is_retryable(), "{err}");
         assert!(ctx.store().missing().is_empty());
+    }
+
+    fn gcp_evidence_without_inline_vek() -> (SnpEvidence, (String, Vec<u8>, Option<String>), String)
+    {
+        use crate::collateral::{Collateral, Vcek};
+        use crate::platforms::snp::verify::snp_tcb;
+
+        let envelope: serde_json::Value = serde_json::from_str(GCP_EVIDENCE).unwrap();
+        let mut evidence: SnpEvidence =
+            serde_json::from_value(envelope["evidence"].clone()).unwrap();
+        let vcek_der = BASE64
+            .decode(&evidence.cert_chain.take().unwrap().vcek)
+            .unwrap();
+        let report = gcp_endorsement::snp_report(&evidence).unwrap();
+        let vcek_url = Vcek::url(&(
+            ProcessorGeneration::Milan,
+            report.chip_id,
+            snp_tcb(&report.reported_tcb),
+        ));
+        let endorsement_url =
+            GceEndorsement::url(&(PlatformType::GcpSnp, report.measurement.to_vec()));
+        (evidence, (vcek_url, vcek_der, None), endorsement_url)
+    }
+
+    #[tokio::test]
+    async fn an_unverified_report_without_inline_vek_never_fetches_endorsement() {
+        let (base, vcek, endorsement_url) = gcp_evidence_without_inline_vek();
+        let mut report = BASE64.decode(&base.attestation_report).unwrap();
+        report[0x50] ^= 1;
+        let forged = SnpEvidence {
+            attestation_report: BASE64.encode(&report),
+            ..base.clone()
+        };
+
+        // Held VCEK + CRL, no endorsement: signature check rejects before endorsement lookup.
+        let ctx = crate::context::Context::held([
+            vcek.clone(),
+            testing::amd_crl(ProcessorGeneration::Milan),
+        ]);
+        let err = GcpSnp::gather(&forged, ctx.store(), testing::NOW)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, AttestationError::SignatureVerificationFailed(_)),
+            "{err}"
+        );
+        assert!(ctx.store().missing().is_empty());
+
+        // Empty store: only VCEK + CRL are requested, never the unverified endorsement URL.
+        let empty = crate::context::Context::held([]);
+        let err = GcpSnp::gather(&forged, empty.store(), testing::NOW)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is_retryable(), "{err}");
+        assert!(!empty.store().missing().contains(&endorsement_url));
+
+        // Masked CHIP_ID: rejected before any collateral lookup.
+        let mut masked_report = BASE64.decode(&base.attestation_report).unwrap();
+        masked_report[0x1a0..0x1e0].fill(0);
+        let masked = SnpEvidence {
+            attestation_report: BASE64.encode(masked_report),
+            ..base
+        };
+        let empty = crate::context::Context::held([]);
+        let err = GcpSnp::gather(&masked, empty.store(), testing::NOW)
+            .await
+            .err()
+            .unwrap();
+        assert!(!err.is_retryable(), "{err}");
+        assert!(empty.store().missing().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_valid_report_without_inline_vek_fetches_endorsement_after_vcek_check() {
+        let (evidence, vcek, endorsement_url) = gcp_evidence_without_inline_vek();
+        let ctx = testing::context(vec![
+            vcek,
+            testing::amd_crl(ProcessorGeneration::Milan),
+            (endorsement_url, ENDORSEMENT.to_vec(), None),
+        ]);
+        let (collateral, used) = GcpSnp::gather(&evidence, ctx.store(), testing::NOW)
+            .await
+            .unwrap();
+        assert_eq!(used.len(), 3);
+        let r = GcpSnp::evaluate(
+            &evidence,
+            &GcpSnpParams::default(),
+            &collateral,
+            testing::NOW,
+        )
+        .unwrap();
+        assert_eq!(r.endorsement_match, Some(true));
+        assert!(r.passed());
     }
 }
