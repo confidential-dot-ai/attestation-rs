@@ -258,6 +258,15 @@ pub(crate) enum LookupPolicy {
     CachedKeepFailing,
 }
 
+impl LookupPolicy {
+    fn keeps_failing(self) -> bool {
+        match self {
+            Self::Standard | Self::CachedKeepFailing => true,
+            Self::CachedOnly => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum StoreBackend {
     HeldOnly {
@@ -295,8 +304,8 @@ fn keep_or_err<C>(
     policy: LookupPolicy,
     err: Failure,
 ) -> std::result::Result<VerifiedCopy<C>, Failure> {
-    match (on_hand, policy) {
-        (Some(kept), LookupPolicy::Standard | LookupPolicy::CachedKeepFailing) => Ok(kept),
+    match on_hand {
+        Some(kept) if policy.keeps_failing() => Ok(kept),
         _ => Err(err),
     }
 }
@@ -1127,21 +1136,20 @@ mod native {
             let online = match &self.network {
                 Network::Offline => {
                     if let Some(entry) = self.mem.get(&url).await {
-                        return match policy {
-                            LookupPolicy::CachedOnly if !acceptable(&entry) => {
-                                Err(Failure::Unavailable(Unavailable::offline()))
-                            }
-                            LookupPolicy::Standard
-                            | LookupPolicy::CachedOnly
-                            | LookupPolicy::CachedKeepFailing => Ok((entry, Source::Memory)),
-                        };
+                        if !acceptable(&entry) && !policy.keeps_failing() {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        return Ok((entry, Source::Memory));
                     }
-                    let fits = |e: &Entry| match policy {
-                        LookupPolicy::Standard => true,
-                        LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => acceptable(e),
-                    };
-                    if let Some(on_disk) = self.read_disk::<C>(&url, id).filter(fits) {
-                        return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                    if let Some(on_disk) = self.read_disk::<C>(&url, id) {
+                        let ok = acceptable(&on_disk);
+                        if !ok && !policy.keeps_failing() {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        if ok || policy == LookupPolicy::Standard {
+                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                        }
+                        return Ok((on_disk, Source::Disk));
                     }
                     return Err(Failure::Unavailable(Unavailable::offline()));
                 }
@@ -1153,9 +1161,10 @@ mod native {
                         return Ok((entry, Source::Memory));
                     }
                     match policy {
-                        LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
+                        LookupPolicy::CachedOnly => {
                             return Err(Failure::Unavailable(Unavailable::offline()));
                         }
+                        LookupPolicy::CachedKeepFailing => return Ok((entry, Source::Memory)),
                         LookupPolicy::Standard => {}
                     }
                     match self
@@ -1175,15 +1184,21 @@ mod native {
                 Some(entry) => Ok((entry, Source::Memory)),
                 None => match policy {
                     LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
+                        if let Some(on_disk) = self.read_disk::<C>(&url, id) {
+                            if acceptable(&on_disk) {
+                                return Ok(self.insert_disk_if_newer(url, on_disk).await);
+                            }
+                            if policy.keeps_failing() {
+                                // Keep failing disk copies out of mem so online lookups still refetch.
+                                return Ok((on_disk, Source::Disk));
+                            }
+                        }
                         if let Some((at, f @ Failure::NotPublished(_))) =
                             online.failed.get(&url).await
                         {
                             if at.elapsed() < online.recheck {
                                 return Err(f);
                             }
-                        }
-                        if let Some(on_disk) = self.read_disk::<C>(&url, id).filter(acceptable) {
-                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
                         }
                         Err(Failure::Unavailable(Unavailable::offline()))
                     }
@@ -2583,6 +2598,146 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.is_retryable(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn offline_keep_failing_keeps_expired_memory_copy_past_recheck() {
+        let v = vendor(
+            vec![pcs(
+                "2026-10-14/td_qe_identity_2026-03-16_eval18_expired.json",
+            )],
+            Duration::ZERO,
+        )
+        .await;
+        let ctx = self::ctx(&v);
+        let (_, used) = ctx.store().get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert!(!used.acceptable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+
+        let strict = ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedOnly);
+        assert!(strict
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+
+        let keep = ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedKeepFailing);
+        let (_, kept) = keep.get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert_eq!((kept.version, kept.from), (Some(18), Source::Memory));
+        assert!(!kept.acceptable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn offline_keep_failing_keeps_below_floor_memory_copy_past_recheck() {
+        let v = vendor(vec![pcs("2026-10-14/td_qe_identity.json")], Duration::ZERO).await;
+        let ctx = self::ctx(&v);
+        let (qe, _) = ctx.store().get::<QeIdentity>(&(), NOW).await.unwrap();
+        let due_at = qe.dates().next_update.unwrap() - 3600;
+        let raised = VersionFloors {
+            intel_qe_identity: 21,
+            ..VersionFloors::default()
+        };
+
+        let strict = ctx.store().view(&raised, LookupPolicy::CachedOnly);
+        assert!(strict
+            .get::<QeIdentity>(&(), due_at)
+            .await
+            .unwrap_err()
+            .is_retryable());
+
+        let keep = ctx.store().view(&raised, LookupPolicy::CachedKeepFailing);
+        let (_, kept) = keep.get::<QeIdentity>(&(), due_at).await.unwrap();
+        assert_eq!((kept.version, kept.from), (Some(20), Source::Memory));
+        assert!(!kept.acceptable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn offline_keep_failing_keeps_expired_disk_copy_without_caching_it_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, chain) = raw(
+            "2026-10-14/td_qe_identity_2026-03-16_eval18_expired.json",
+            Some(CHAIN),
+        );
+        let url = QeIdentity::url(&());
+        crate::collateral::save_to_cache_dir(dir.path(), &url, &body, chain.as_deref());
+
+        let v = vendor(vec![pcs("2026-10-14/td_qe_identity.json")], Duration::ZERO).await;
+        let ctx = Context::new()
+            .with_test_vendor(&v.base)
+            .with_cache_dir(dir.path())
+            .with_recheck(Duration::from_secs(300));
+
+        let strict = ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedOnly);
+        assert!(strict
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        assert!(!ctx.store().holds(&url));
+
+        let keep = ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedKeepFailing);
+        let (_, kept) = keep.get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert_eq!((kept.version, kept.from), (Some(18), Source::Disk));
+        assert!(!kept.acceptable());
+        assert!(!ctx.store().holds(&url));
+        assert_eq!(v.hits.load(Ordering::SeqCst), 0);
+
+        let offline_ctx = offline(dir.path());
+        let offline_strict = offline_ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedOnly);
+        assert!(offline_strict
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        let offline_keep = offline_ctx
+            .store()
+            .view(&VersionFloors::default(), LookupPolicy::CachedKeepFailing);
+        let (_, offline_kept) = offline_keep.get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert_eq!(
+            (offline_kept.version, offline_kept.from),
+            (Some(18), Source::Disk)
+        );
+        assert!(!offline_kept.acceptable());
+        assert!(!offline_ctx.store().holds(&url));
+
+        let (_, offline_loaded) = offline_ctx
+            .store()
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            (offline_loaded.version, offline_loaded.from),
+            (Some(18), Source::Disk)
+        );
+        assert!(offline_ctx.store().holds(&url));
+        assert!(offline_strict
+            .get::<QeIdentity>(&(), NOW)
+            .await
+            .unwrap_err()
+            .is_retryable());
+        let (_, offline_mem_kept) = offline_keep.get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert_eq!(
+            (offline_mem_kept.version, offline_mem_kept.from),
+            (Some(18), Source::Memory)
+        );
+        assert!(!offline_mem_kept.acceptable());
+
+        let (_, fetched) = ctx.store().get::<QeIdentity>(&(), NOW).await.unwrap();
+        assert_eq!((fetched.version, fetched.from), (Some(20), Source::Vendor));
+        assert!(fetched.acceptable());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(feature = "nvidia-gpu")]
