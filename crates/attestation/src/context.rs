@@ -22,15 +22,20 @@ pub struct Context {
 }
 
 impl Context {
+    fn from_store(store: Store) -> Self {
+        Self {
+            store,
+            time: None,
+            #[cfg(feature = "nvidia-gpu")]
+            gpu_verification: GpuVerification::Nras,
+        }
+    }
+
     /// Collateral from memory and the vendors, evaluated at the current time.
     /// On wasm32 there is no network: only held responses ([`Self::with_held`]).
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let store = Store::online();
-        #[cfg(target_arch = "wasm32")]
-        let store = Store::held_only();
-        Self::from_store(store)
+        Self::from_store(Store::online())
     }
 
     /// No network: collateral only from what is held, in memory or on disk. A
@@ -38,11 +43,7 @@ impl Context {
     /// [`CollateralUnavailable`](AttestationError::CollateralUnavailable).
     #[must_use]
     pub fn offline() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let store = Store::offline();
-        #[cfg(target_arch = "wasm32")]
-        let store = Store::held_only();
-        Self::from_store(store)
+        Self::from_store(Store::offline())
     }
 
     /// Only `responses`: no memory, disk or network. The store records the
@@ -50,16 +51,6 @@ impl Context {
     #[must_use]
     pub fn held(responses: impl IntoIterator<Item = HeldResponse>) -> Self {
         Self::from_store(Store::held_only()).with_held(responses)
-    }
-
-    /// Keep collateral in `dir` across processes, and read it from there.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[must_use]
-    pub fn with_cache_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
-        if let Some(native) = self.store.native_mut() {
-            native.disk = Some(crate::collateral::disk::Disk::new(dir));
-        }
-        self
     }
 
     /// Use these vendor responses before any other source. Each is verified
@@ -70,95 +61,6 @@ impl Context {
             self.store.hold(url, body, issuer_chain);
         }
         self
-    }
-
-    /// Fetch collateral from an attestation-cache instead of the vendors:
-    /// `https://{host}/{path}` is fetched as `{upstream}/{host}/{path}`, and
-    /// checked like a vendor's answer. `upstream` is an `https://` base URL,
-    /// plain `http://` only on loopback, or `vsock://CID:PORT` (the VM host
-    /// is CID 2). Anything else is [`AttestationError::InvalidParams`].
-    ///
-    /// Without it, inside a confidential VM, this context looks for the
-    /// host's cache (`GET /health` at vsock port
-    /// [`VSOCK_PORT`](crate::collateral::VSOCK_PORT)), again every minute
-    /// while nothing answers there, and uses the vendors until it does; once
-    /// found, this context uses it for good. Each context looks on its own.
-    /// With an upstream, the vendors are never asked directly. A cache's "not
-    /// found" is never taken as the vendor's: it is
-    /// [`AttestationError::CollateralUnavailable`]. On an offline context,
-    /// which fetches nothing, the upstream has no effect.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn with_upstream(mut self, upstream: &str) -> Result<Self> {
-        let parsed = crate::collateral::vendor::Upstream::parse(upstream).ok_or_else(|| {
-            AttestationError::InvalidParams(format!("invalid collateral upstream {upstream:?}"))
-        })?;
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.vendor.upstream = parsed;
-        }
-        Ok(self)
-    }
-
-    /// Send `key` as a bearer token to an `https://` (or loopback) upstream
-    /// cache that requires one.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[must_use]
-    pub fn with_upstream_key(mut self, key: Option<String>) -> Self {
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.vendor.upstream_key = key;
-        }
-        self
-    }
-
-    /// Fetch collateral from the vendors themselves, without looking for a
-    /// host cache (for an attestation-cache without an upstream).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[must_use]
-    pub fn with_vendors(mut self) -> Self {
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.vendor.upstream = crate::collateral::vendor::Upstream::Vendors;
-        }
-        self
-    }
-
-    /// Fetch collateral from a fake vendor at `base` (`{base}/{host}/{path}`),
-    /// whose answers count as the vendor's own. Only for tests.
-    #[cfg(all(any(test, feature = "test-vendor"), not(target_arch = "wasm32")))]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_test_vendor(mut self, base: &str) -> Self {
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.vendor.upstream =
-                crate::collateral::vendor::Upstream::TestVendor(base.trim_end_matches('/').into());
-        }
-        self
-    }
-
-    #[cfg(all(test, feature = "tdx", not(target_arch = "wasm32")))]
-    pub(crate) fn with_recheck(mut self, recheck: std::time::Duration) -> Self {
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.recheck = recheck;
-        }
-        self
-    }
-
-    /// Send NVIDIA GPU evidence to these NRAS endpoints instead of the
-    /// default ones (or `NV_NRAS_GPU_URL` / `NV_NRAS_SWITCH_URL`). A URL
-    /// that is not `https` with a host (or plain `http` on loopback) is
-    /// [`AttestationError::InvalidParams`].
-    #[cfg(all(feature = "nvidia-gpu", not(target_arch = "wasm32")))]
-    pub fn with_nras_urls(mut self, gpu_url: String, switch_url: String) -> Result<Self> {
-        for url in [&gpu_url, &switch_url] {
-            if !crate::collateral::vendor::allowed(url) {
-                return Err(AttestationError::InvalidParams(format!(
-                    "invalid NRAS URL {url:?}"
-                )));
-            }
-        }
-        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
-            online.vendor.nras.gpu_url = gpu_url;
-            online.vendor.nras.switch_url = switch_url;
-        }
-        Ok(self)
     }
 
     /// Evaluate certificate, CRL and token validity at a fixed time (Unix
@@ -194,16 +96,106 @@ impl Context {
     }
 }
 
-#[cfg(feature = "nvidia-gpu")]
+#[cfg(not(target_arch = "wasm32"))]
 impl Context {
-    fn from_store(store: Store) -> Self {
-        Self {
-            store,
-            time: None,
-            gpu_verification: GpuVerification::Nras,
+    /// Keep collateral in `dir` across processes, and read it from there.
+    #[must_use]
+    pub fn with_cache_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        if let Some(native) = self.store.native_mut() {
+            native.disk = Some(crate::collateral::disk::Disk::new(dir));
         }
+        self
     }
 
+    /// Fetch collateral from an attestation-cache instead of the vendors:
+    /// `https://{host}/{path}` is fetched as `{upstream}/{host}/{path}`, and
+    /// checked like a vendor's answer. `upstream` is an `https://` base URL,
+    /// plain `http://` only on loopback, or `vsock://CID:PORT` (the VM host
+    /// is CID 2). Anything else is [`AttestationError::InvalidParams`].
+    ///
+    /// Without it, inside a confidential VM, this context looks for the
+    /// host's cache (`GET /health` at vsock port
+    /// [`VSOCK_PORT`](crate::collateral::VSOCK_PORT)), again every minute
+    /// while nothing answers there, and uses the vendors until it does; once
+    /// found, this context uses it for good. Each context looks on its own.
+    /// With an upstream, the vendors are never asked directly. A cache's "not
+    /// found" is never taken as the vendor's: it is
+    /// [`AttestationError::CollateralUnavailable`]. On an offline context,
+    /// which fetches nothing, the upstream has no effect.
+    pub fn with_upstream(mut self, upstream: &str) -> Result<Self> {
+        let parsed = crate::collateral::vendor::Upstream::parse(upstream).ok_or_else(|| {
+            AttestationError::InvalidParams(format!("invalid collateral upstream {upstream:?}"))
+        })?;
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream = parsed;
+        }
+        Ok(self)
+    }
+
+    /// Send `key` as a bearer token to an `https://` (or loopback) upstream
+    /// cache that requires one.
+    #[must_use]
+    pub fn with_upstream_key(mut self, key: Option<String>) -> Self {
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream_key = key;
+        }
+        self
+    }
+
+    /// Fetch collateral from the vendors themselves, without looking for a
+    /// host cache (for an attestation-cache without an upstream).
+    #[must_use]
+    pub fn with_vendors(mut self) -> Self {
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream = crate::collateral::vendor::Upstream::Vendors;
+        }
+        self
+    }
+
+    /// Fetch collateral from a fake vendor at `base` (`{base}/{host}/{path}`),
+    /// whose answers count as the vendor's own. Only for tests.
+    #[cfg(any(test, feature = "test-vendor"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_vendor(mut self, base: &str) -> Self {
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.upstream =
+                crate::collateral::vendor::Upstream::TestVendor(base.trim_end_matches('/').into());
+        }
+        self
+    }
+
+    #[cfg(all(test, feature = "tdx"))]
+    pub(crate) fn with_recheck(mut self, recheck: std::time::Duration) -> Self {
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.recheck = recheck;
+        }
+        self
+    }
+
+    /// Send NVIDIA GPU evidence to these NRAS endpoints instead of the
+    /// default ones (or `NV_NRAS_GPU_URL` / `NV_NRAS_SWITCH_URL`). A URL
+    /// that is not `https` with a host (or plain `http` on loopback) is
+    /// [`AttestationError::InvalidParams`].
+    #[cfg(feature = "nvidia-gpu")]
+    pub fn with_nras_urls(mut self, gpu_url: String, switch_url: String) -> Result<Self> {
+        for url in [&gpu_url, &switch_url] {
+            if !crate::collateral::vendor::allowed(url) {
+                return Err(AttestationError::InvalidParams(format!(
+                    "invalid NRAS URL {url:?}"
+                )));
+            }
+        }
+        if let Some(online) = self.store.native_mut().and_then(|n| n.fetcher_mut()) {
+            online.vendor.nras.gpu_url = gpu_url;
+            online.vendor.nras.switch_url = switch_url;
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(feature = "nvidia-gpu")]
+impl Context {
     pub(crate) fn gpu_verification(&self) -> GpuVerification {
         self.gpu_verification
     }
@@ -219,13 +211,6 @@ impl Context {
         local::check_ready(&self.store)?;
         self.gpu_verification = GpuVerification::Sdk;
         Ok(self)
-    }
-}
-
-#[cfg(not(feature = "nvidia-gpu"))]
-impl Context {
-    fn from_store(store: Store) -> Self {
-        Self { store, time: None }
     }
 }
 

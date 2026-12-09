@@ -6,11 +6,7 @@
 //! by the vendor URL. In memory a piece is kept until a newer valid copy
 //! replaces it; a failed refetch keeps the old copy.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::any::Any;
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -99,56 +95,6 @@ impl CollateralUsed {
 
 type IssuerChain = Option<Arc<str>>;
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RefreshSchedule {
-    /// Unix seconds.
-    At(i64),
-    Periodic,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RefreshSchedule {
-    /// Jittered time in the last quarter of the lifetime, at least a day before `next_update`.
-    fn for_dates(dates: &Dates) -> Self {
-        const DAY: i64 = 24 * 3600;
-        let Some(next) = dates.next_update else {
-            return Self::Periodic;
-        };
-        let latest = next - DAY;
-        let earliest = dates
-            .this_update
-            .map_or(latest, |this| this + (next - this) / 4 * 3);
-        if earliest >= latest {
-            return Self::At(latest);
-        }
-        let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), next);
-        Self::At(earliest + (random % (latest - earliest) as u64) as i64)
-    }
-
-    fn is_due(self, now: i64, age: std::time::Duration, max_age: std::time::Duration) -> bool {
-        match self {
-            Self::At(at) => now >= at,
-            Self::Periodic => age >= max_age,
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-struct Entry {
-    body: Vec<u8>,
-    issuer_chain: IssuerChain,
-    dates: Dates,
-    origin: Source,
-    /// `(id, piece)`: what `body` verified as, and for which id.
-    parsed: Arc<dyn Any + Send + Sync>,
-    refresh: RefreshSchedule,
-    checked_at: std::time::Instant,
-    /// A background refresh of this copy is running.
-    refreshing: Arc<AtomicBool>,
-}
-
 #[derive(Clone)]
 pub(super) enum Failure {
     Unavailable(Unavailable),
@@ -174,37 +120,6 @@ impl Failure {
                 AttestationError::CertChainError(format!("{name} refused: {why}"))
             }
         }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn check<C: Collateral>(
-    id: &C::Id,
-    body: Vec<u8>,
-    issuer_chain: Option<String>,
-    origin: Source,
-) -> std::result::Result<Entry, Failure> {
-    let piece = C::verify(&body, issuer_chain.as_deref(), id).map_err(Failure::refused)?;
-    let dates = piece.dates();
-    Ok(Entry {
-        body,
-        issuer_chain: issuer_chain.map(Arc::from),
-        refresh: RefreshSchedule::for_dates(&dates),
-        dates,
-        origin,
-        parsed: Arc::new((id.clone(), piece)),
-        refreshing: Arc::default(),
-        checked_at: std::time::Instant::now(),
-    })
-}
-
-/// The piece `entry` holds: as verified when stored if for this type and id,
-/// else verified now (`Collateral::verify` is pure in body, chain and id).
-#[cfg(not(target_arch = "wasm32"))]
-fn piece<C: Collateral>(entry: &Entry, id: &C::Id) -> std::result::Result<C, Failure> {
-    match entry.parsed.downcast_ref::<(C::Id, C)>() {
-        Some((verified_for, piece)) if verified_for == id => Ok(piece.clone()),
-        _ => C::verify(&entry.body, entry.issuer_chain.as_deref(), id).map_err(Failure::refused),
     }
 }
 
@@ -272,8 +187,16 @@ enum StoreBackend {
     HeldOnly {
         missing: Arc<Mutex<Vec<String>>>,
     },
-    #[cfg(not(target_arch = "wasm32"))]
-    Native(Arc<native::Native>),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Native(native::Handle),
+}
+
+impl StoreBackend {
+    fn held_only() -> Self {
+        Self::HeldOnly {
+            missing: Arc::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -329,9 +252,25 @@ impl Store {
     pub(crate) fn held_only() -> Self {
         Self {
             held: Arc::default(),
-            backend: StoreBackend::HeldOnly {
-                missing: Arc::default(),
-            },
+            backend: StoreBackend::held_only(),
+            view: VerdictView::default(),
+        }
+    }
+
+    /// Held-only on wasm32.
+    pub(crate) fn online() -> Self {
+        Self {
+            held: Arc::default(),
+            backend: native::online_backend(),
+            view: VerdictView::default(),
+        }
+    }
+
+    /// Held-only on wasm32.
+    pub(crate) fn offline() -> Self {
+        Self {
+            held: Arc::default(),
+            backend: native::offline_backend(),
             view: VerdictView::default(),
         }
     }
@@ -441,7 +380,6 @@ impl Store {
             StoreBackend::HeldOnly { missing } => {
                 missing.lock().unwrap_or_else(|e| e.into_inner()).clone()
             }
-            #[cfg(not(target_arch = "wasm32"))]
             StoreBackend::Native(_) => Vec::new(),
         }
     }
@@ -496,23 +434,6 @@ impl Store {
         (hit.piece, hit.used)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) async fn lookup_for_serve<C: Collateral>(
-        &self,
-        id: &C::Id,
-        now: i64,
-    ) -> std::result::Result<LookupHit<C>, Failure> {
-        let empty = HashMap::new();
-        self.lookup_in::<C>(
-            id,
-            now,
-            &empty,
-            &VersionFloors::default(),
-            LookupPolicy::Standard,
-        )
-        .await
-    }
-
     async fn lookup_in<C: Collateral>(
         &self,
         id: &C::Id,
@@ -530,17 +451,11 @@ impl Store {
         let chosen = match on_hand {
             Some(copy) if acceptable(&copy.piece) => copy,
             on_hand => match &self.backend {
-                #[cfg(not(target_arch = "wasm32"))]
                 StoreBackend::Native(native) => {
                     match native.entry::<C>(url.clone(), id, now, floor, policy).await {
                         Ok((entry, from)) => match on_hand {
-                            Some(kept) if kept.piece.dates().not_older_than(&entry.dates) => kept,
-                            _ => VerifiedCopy {
-                                piece: piece::<C>(&entry, id)?,
-                                body: entry.body,
-                                chain: entry.issuer_chain,
-                                from,
-                            },
+                            Some(kept) if kept.piece.dates().not_older_than(&entry.dates()) => kept,
+                            _ => entry.into_verified_copy::<C>(id, from)?,
                         },
                         Err(e) => keep_or_err(on_hand, policy, e)?,
                     }
@@ -591,16 +506,9 @@ impl Store {
             });
         }
         if let Some((body, chain)) = attached.get(url) {
-            #[cfg(not(target_arch = "wasm32"))]
             if let StoreBackend::Native(native) = &self.backend {
-                if let Some(entry) = native.cached::<C>(url, id).await {
-                    let cached_piece = piece::<C>(&entry, id)?;
-                    consider(VerifiedCopy {
-                        piece: cached_piece,
-                        body: entry.body,
-                        chain: entry.issuer_chain,
-                        from: entry.origin,
-                    });
+                if let Some((entry, from)) = native.cached::<C>(url, id).await {
+                    consider(entry.into_verified_copy::<C>(id, from)?);
                 }
             }
             let piece = C::verify(body, chain.as_deref(), id).map_err(Failure::refused)?;
@@ -617,86 +525,13 @@ impl Store {
     /// Where NRAS publishes its key set, from the configured NRAS URL.
     #[cfg(feature = "nvidia-gpu")]
     pub(crate) fn nras_jwks_url(&self) -> Result<String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu_url = self.vendor().map(|v| v.nras.gpu_url.as_str());
-        #[cfg(target_arch = "wasm32")]
-        let gpu_url = None;
-        let gpu_url = gpu_url.unwrap_or(crate::platforms::nvidia_gpu::provider::NRAS_GPU_URL);
+        let gpu_url = match &self.backend {
+            StoreBackend::Native(native) => native.nras_gpu_url(),
+            StoreBackend::HeldOnly { .. } => None,
+        }
+        .unwrap_or(crate::platforms::nvidia_gpu::provider::NRAS_GPU_URL);
         crate::platforms::nvidia_gpu::jwks_url_for_endpoint(gpu_url)
             .map_err(|_| AttestationError::InvalidParams(format!("invalid NRAS URL {gpu_url:?}")))
-    }
-
-    /// Refetch the piece `id` names (the NRAS key set when a token names an
-    /// unknown key), unless it was checked with the vendor in the last few
-    /// minutes; replace the copy in memory only with a valid copy that is
-    /// not older. `Err` says why the refetch failed (the old copy, if any,
-    /// is kept). An offline or held-only store returns
-    /// [`AttestationError::CollateralUnavailable`]; on an online store, a piece
-    /// not in memory is left alone.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    pub async fn refresh<C: Collateral>(&self, id: &C::Id, now: i64) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let (StoreBackend::Native(native), LookupPolicy::Standard) =
-            (&self.backend, self.view.policy)
-        {
-            if let Some(online) = native.fetcher() {
-                let url = C::url(id);
-                if native.mem.contains_key(&url) {
-                    return match native
-                        .refresh::<C>(online, &url, id, native::RefreshTrigger::Forced, now)
-                        .await
-                    {
-                        native::RefreshOutcome::Replaced(_) | native::RefreshOutcome::Kept(_) => {
-                            Ok(())
-                        }
-                        native::RefreshOutcome::Failed { failure, .. } => {
-                            Err(failure.into_error(&C::name(id)))
-                        }
-                    };
-                }
-                return Ok(());
-            }
-        }
-        Err(Failure::Unavailable(Unavailable::offline()).into_error(&C::name(id)))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Store {
-    pub(crate) fn online() -> Self {
-        Self {
-            held: Arc::default(),
-            backend: StoreBackend::Native(Arc::new(native::Native::online())),
-            view: VerdictView::default(),
-        }
-    }
-
-    pub(crate) fn offline() -> Self {
-        Self {
-            held: Arc::default(),
-            backend: StoreBackend::Native(Arc::new(native::Native::offline())),
-            view: VerdictView::default(),
-        }
-    }
-
-    fn native(&self) -> Option<&Arc<native::Native>> {
-        match &self.backend {
-            StoreBackend::Native(native) => Some(native),
-            StoreBackend::HeldOnly { .. } => None,
-        }
-    }
-
-    /// Only while the context is being built, before any view shares it.
-    pub(crate) fn native_mut(&mut self) -> Option<&mut native::Native> {
-        match &mut self.backend {
-            StoreBackend::Native(native) => Arc::get_mut(native),
-            StoreBackend::HeldOnly { .. } => None,
-        }
-    }
-
-    #[cfg(feature = "nvidia-gpu")]
-    pub(crate) fn vendor(&self) -> Option<&crate::collateral::vendor::Vendor> {
-        self.native()?.fetcher().map(|o| &o.vendor)
     }
 
     /// NRAS's answer for `request`, asked now unless offline.
@@ -708,18 +543,77 @@ impl Store {
         if let (StoreBackend::Native(native), LookupPolicy::Standard) =
             (&self.backend, self.view.policy)
         {
-            if let Some(online) = native.fetcher() {
-                return online.nras(request).await;
+            if let Some(result) = native.nras_attest(request).await {
+                return result;
             }
         }
         Err(Unavailable::offline().into_error("NRAS attestation"))
+    }
+
+    /// Refetch the piece `id` names (the NRAS key set when a token names an
+    /// unknown key), unless it was checked with the vendor in the last few
+    /// minutes; replace the copy in memory only with a valid copy that is
+    /// not older. `Err` says why the refetch failed (the old copy, if any,
+    /// is kept). An offline or held-only store returns
+    /// [`AttestationError::CollateralUnavailable`]; on an online store, a piece
+    /// not in memory is left alone.
+    pub async fn refresh<C: Collateral>(&self, id: &C::Id, now: i64) -> Result<()> {
+        if let (StoreBackend::Native(native), LookupPolicy::Standard) =
+            (&self.backend, self.view.policy)
+        {
+            if let Some(result) = native.refresh_piece::<C>(id, now).await {
+                return result;
+            }
+        }
+        Err(Failure::Unavailable(Unavailable::offline()).into_error(&C::name(id)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Store {
+    pub(super) async fn lookup_for_serve<C: Collateral>(
+        &self,
+        id: &C::Id,
+        now: i64,
+    ) -> std::result::Result<LookupHit<C>, Failure> {
+        let empty = HashMap::new();
+        self.lookup_in::<C>(
+            id,
+            now,
+            &empty,
+            &VersionFloors::default(),
+            LookupPolicy::Standard,
+        )
+        .await
+    }
+
+    fn native(&self) -> Option<&native::Native> {
+        match &self.backend {
+            StoreBackend::Native(native) => Some(native.as_native()),
+            StoreBackend::HeldOnly { .. } => None,
+        }
+    }
+
+    /// Only while the context is being built, before any view shares it.
+    pub(crate) fn native_mut(&mut self) -> Option<&mut native::Native> {
+        match &mut self.backend {
+            StoreBackend::Native(native) => native.as_native_mut(),
+            StoreBackend::HeldOnly { .. } => None,
+        }
+    }
+
+    #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+    pub(crate) fn has_vendor(&self) -> bool {
+        self.native().is_some_and(|n| n.fetcher().is_some())
     }
 
     /// Keep `response` in memory as the vendor's answer for `id`.
     #[cfg(all(test, feature = "tdx"))]
     pub(crate) async fn keep<C: Collateral>(&self, id: &C::Id, response: HeldResponse) {
         let (url, body, chain) = response;
-        let entry = check::<C>(id, body, chain, Source::Vendor).ok().unwrap();
+        let entry = native::check::<C>(id, body, chain, Source::Vendor)
+            .ok()
+            .unwrap();
         self.native().unwrap().mem.insert(url, entry).await;
     }
 
@@ -734,9 +628,86 @@ impl Store {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+mod native {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    #[derive(Clone)]
+    pub(super) struct Handle(Infallible);
+
+    pub(super) struct Entry(Infallible);
+
+    pub(super) fn online_backend() -> StoreBackend {
+        StoreBackend::held_only()
+    }
+
+    pub(super) fn offline_backend() -> StoreBackend {
+        StoreBackend::held_only()
+    }
+
+    impl Entry {
+        pub(super) fn dates(&self) -> Dates {
+            match self.0 {}
+        }
+
+        pub(super) fn into_verified_copy<C: Collateral>(
+            self,
+            _id: &C::Id,
+            _from: Source,
+        ) -> std::result::Result<VerifiedCopy<C>, Failure> {
+            match self.0 {}
+        }
+    }
+
+    impl Handle {
+        pub(super) async fn entry<C: Collateral>(
+            &self,
+            _url: String,
+            _id: &C::Id,
+            _now: i64,
+            _floor: Option<u64>,
+            _policy: LookupPolicy,
+        ) -> std::result::Result<(Entry, Source), Failure> {
+            match self.0 {}
+        }
+
+        pub(super) async fn cached<C: Collateral>(
+            &self,
+            _url: &str,
+            _id: &C::Id,
+        ) -> Option<(Entry, Source)> {
+            match self.0 {}
+        }
+
+        pub(super) async fn refresh_piece<C: Collateral>(
+            &self,
+            _id: &C::Id,
+            _now: i64,
+        ) -> Option<Result<()>> {
+            match self.0 {}
+        }
+
+        #[cfg(feature = "nvidia-gpu")]
+        pub(super) fn nras_gpu_url(&self) -> Option<&str> {
+            match self.0 {}
+        }
+
+        #[cfg(feature = "nvidia-gpu")]
+        pub(super) async fn nras_attest(
+            &self,
+            _request: &crate::platforms::nvidia_gpu::provider::NrasRequest,
+        ) -> Option<Result<Vec<u8>>> {
+            match self.0 {}
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::sync::atomic::Ordering;
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use moka::ops::compute::{CompResult, Op};
@@ -748,6 +719,110 @@ mod native {
     use super::*;
     use crate::collateral::disk::Disk;
     use crate::collateral::vendor::Vendor;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RefreshSchedule {
+        /// Unix seconds.
+        At(i64),
+        Periodic,
+    }
+
+    impl RefreshSchedule {
+        /// Jittered time in the last quarter of the lifetime, at least a day before `next_update`.
+        pub(super) fn for_dates(dates: &Dates) -> Self {
+            const DAY: i64 = 24 * 3600;
+            let Some(next) = dates.next_update else {
+                return Self::Periodic;
+            };
+            let latest = next - DAY;
+            let earliest = dates
+                .this_update
+                .map_or(latest, |this| this + (next - this) / 4 * 3);
+            if earliest >= latest {
+                return Self::At(latest);
+            }
+            let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), next);
+            Self::At(earliest + (random % (latest - earliest) as u64) as i64)
+        }
+
+        pub(super) fn is_due(self, now: i64, age: Duration, max_age: Duration) -> bool {
+            match self {
+                Self::At(at) => now >= at,
+                Self::Periodic => age >= max_age,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Entry {
+        body: Vec<u8>,
+        issuer_chain: IssuerChain,
+        dates: Dates,
+        origin: Source,
+        /// `(id, piece)`: what `body` verified as, and for which id.
+        parsed: Arc<dyn Any + Send + Sync>,
+        refresh: RefreshSchedule,
+        checked_at: Instant,
+        /// A background refresh of this copy is running.
+        refreshing: Arc<AtomicBool>,
+    }
+
+    impl Entry {
+        pub(super) fn dates(&self) -> Dates {
+            self.dates
+        }
+
+        /// The piece `self` holds: as verified when stored if for this type and id,
+        /// else verified now (`Collateral::verify` is pure in body, chain and id).
+        pub(super) fn into_verified_copy<C: Collateral>(
+            self,
+            id: &C::Id,
+            from: Source,
+        ) -> std::result::Result<VerifiedCopy<C>, Failure> {
+            let piece = match self.parsed.downcast_ref::<(C::Id, C)>() {
+                Some((verified_for, piece)) if verified_for == id => piece.clone(),
+                _ => C::verify(&self.body, self.issuer_chain.as_deref(), id)
+                    .map_err(Failure::refused)?,
+            };
+            Ok(VerifiedCopy {
+                piece,
+                body: self.body,
+                chain: self.issuer_chain,
+                from,
+            })
+        }
+    }
+
+    pub(super) fn check<C: Collateral>(
+        id: &C::Id,
+        body: Vec<u8>,
+        issuer_chain: Option<String>,
+        origin: Source,
+    ) -> std::result::Result<Entry, Failure> {
+        let piece = C::verify(&body, issuer_chain.as_deref(), id).map_err(Failure::refused)?;
+        let dates = piece.dates();
+        Ok(Entry {
+            body,
+            issuer_chain: issuer_chain.map(Arc::from),
+            refresh: RefreshSchedule::for_dates(&dates),
+            dates,
+            origin,
+            parsed: Arc::new((id.clone(), piece)),
+            refreshing: Arc::default(),
+            checked_at: Instant::now(),
+        })
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Handle(Arc<Native>);
+
+    pub(super) fn online_backend() -> StoreBackend {
+        StoreBackend::Native(Handle(Arc::new(Native::online())))
+    }
+
+    pub(super) fn offline_backend() -> StoreBackend {
+        StoreBackend::Native(Handle(Arc::new(Native::offline())))
+    }
 
     /// How long a failed fetch stands before the upstream is asked again
     /// (never longer than `recheck`).
@@ -1066,23 +1141,6 @@ mod native {
             let ceil_secs = effective.as_secs() + u64::from(effective.subsec_nanos() > 0);
             ceil_secs.max(1)
         }
-
-        #[cfg(feature = "nvidia-gpu")]
-        pub(super) async fn nras(&self, request: &NrasRequest) -> Result<Vec<u8>> {
-            let refused = |f: Failure| f.into_error("NRAS attestation");
-            let url = self.vendor.nras_url(request.arch);
-            let _slot = self.admit(url, RateBudget::Nras).map_err(refused)?;
-            let mut answer = self.vendor.nras_attest(request).await;
-            if let Err(AttestationError::CollateralUnavailable {
-                retry_after: Some(s),
-                ..
-            }) = &mut answer
-            {
-                let pause = self.pause(url, Some(*s));
-                *s = (*s).max(pause);
-            }
-            answer
-        }
     }
 
     pub(crate) struct Native {
@@ -1119,106 +1177,6 @@ mod native {
             match &mut self.network {
                 Network::Online(online) => Some(online),
                 Network::Offline => None,
-            }
-        }
-
-        pub(super) async fn entry<C: Collateral>(
-            self: &Arc<Self>,
-            url: String,
-            id: &C::Id,
-            now: i64,
-            floor: Option<u64>,
-            policy: LookupPolicy,
-        ) -> std::result::Result<(Entry, Source), Failure> {
-            let acceptable = |e: &Entry| {
-                CollateralUsed::new(String::new(), Source::Memory, e.dates, floor, now).acceptable()
-            };
-            let online = match &self.network {
-                Network::Offline => {
-                    if let Some(entry) = self.mem.get(&url).await {
-                        if !acceptable(&entry) && !policy.keeps_failing() {
-                            return Err(Failure::Unavailable(Unavailable::offline()));
-                        }
-                        return Ok((entry, Source::Memory));
-                    }
-                    if let Some(on_disk) = self.read_disk::<C>(&url, id) {
-                        let ok = acceptable(&on_disk);
-                        if !ok && !policy.keeps_failing() {
-                            return Err(Failure::Unavailable(Unavailable::offline()));
-                        }
-                        if ok || policy == LookupPolicy::Standard {
-                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
-                        }
-                        return Ok((on_disk, Source::Disk));
-                    }
-                    return Err(Failure::Unavailable(Unavailable::offline()));
-                }
-                Network::Online(online) => online.as_ref(),
-            };
-            match self.mem.get(&url).await {
-                Some(entry) if online.due(&entry, now, RefreshTrigger::Scheduled) => {
-                    if acceptable(&entry) && self.refresh_later::<C>(&entry, &url, id, now) {
-                        return Ok((entry, Source::Memory));
-                    }
-                    match policy {
-                        LookupPolicy::CachedOnly => {
-                            return Err(Failure::Unavailable(Unavailable::offline()));
-                        }
-                        LookupPolicy::CachedKeepFailing => return Ok((entry, Source::Memory)),
-                        LookupPolicy::Standard => {}
-                    }
-                    match self
-                        .refresh::<C>(online, &url, id, RefreshTrigger::Scheduled, now)
-                        .await
-                    {
-                        RefreshOutcome::Replaced(new) => {
-                            let origin = new.origin;
-                            Ok((new, origin))
-                        }
-                        RefreshOutcome::Kept(kept) => Ok((kept, Source::Memory)),
-                        RefreshOutcome::Failed { kept, .. } => {
-                            Ok((kept.unwrap_or(entry), Source::Memory))
-                        }
-                    }
-                }
-                Some(entry) => Ok((entry, Source::Memory)),
-                None => match policy {
-                    LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
-                        if let Some(on_disk) = self.read_disk::<C>(&url, id) {
-                            if acceptable(&on_disk) {
-                                return Ok(self.insert_disk_if_newer(url, on_disk).await);
-                            }
-                            if policy.keeps_failing() {
-                                // Keep failing disk copies out of mem so online lookups still refetch.
-                                return Ok((on_disk, Source::Disk));
-                            }
-                        }
-                        if let Some((at, f @ Failure::NotPublished(_))) =
-                            online.failed.get(&url).await
-                        {
-                            if at.elapsed() < online.recheck {
-                                return Err(f);
-                            }
-                        }
-                        Err(Failure::Unavailable(Unavailable::offline()))
-                    }
-                    LookupPolicy::Standard => {
-                        if let Some(on_disk) = self
-                            .read_disk::<C>(&url, id)
-                            .filter(|e| e.dates.current(now))
-                        {
-                            return Ok(self.insert_disk_if_newer(url, on_disk).await);
-                        }
-                        let _waiting = online.slot(&url, SlotKind::Waiter)?;
-                        let loaded = self
-                            .mem
-                            .try_get_with(url.clone(), self.load::<C>(online, &url, id, now));
-                        loaded
-                            .await
-                            .map(|e| (e.clone(), e.origin))
-                            .map_err(|e| (*e).clone())
-                    }
-                },
             }
         }
 
@@ -1292,15 +1250,6 @@ mod native {
                     None
                 }
             }
-        }
-
-        /// The copy in memory, else a valid copy on disk.
-        pub(super) async fn cached<C: Collateral>(&self, url: &str, id: &C::Id) -> Option<Entry> {
-            if let Some(mut e) = self.mem.get(url).await {
-                e.origin = Source::Memory;
-                return Some(e);
-            }
-            self.read_disk::<C>(url, id)
         }
         fn store(&self, url: &str, entry: &Entry) {
             if let Some(disk) = &self.disk {
@@ -1405,6 +1354,181 @@ mod native {
             }
         }
     }
+
+    impl Handle {
+        pub(super) fn as_native(&self) -> &Native {
+            &self.0
+        }
+
+        pub(super) fn as_native_mut(&mut self) -> Option<&mut Native> {
+            Arc::get_mut(&mut self.0)
+        }
+
+        #[cfg(feature = "nvidia-gpu")]
+        pub(super) fn nras_gpu_url(&self) -> Option<&str> {
+            self.0.fetcher().map(|o| o.vendor.nras.gpu_url.as_str())
+        }
+
+        #[cfg(feature = "nvidia-gpu")]
+        pub(super) async fn nras_attest(&self, request: &NrasRequest) -> Option<Result<Vec<u8>>> {
+            let online = self.0.fetcher()?;
+            let refused = |f: Failure| f.into_error("NRAS attestation");
+            let url = online.vendor.nras_url(request.arch);
+            let _slot = match online.admit(url, RateBudget::Nras) {
+                Ok(slot) => slot,
+                Err(f) => return Some(Err(refused(f))),
+            };
+            let mut answer = online.vendor.nras_attest(request).await;
+            if let Err(AttestationError::CollateralUnavailable {
+                retry_after: Some(s),
+                ..
+            }) = &mut answer
+            {
+                let pause = online.pause(url, Some(*s));
+                *s = (*s).max(pause);
+            }
+            Some(answer)
+        }
+
+        pub(super) async fn refresh_piece<C: Collateral>(
+            &self,
+            id: &C::Id,
+            now: i64,
+        ) -> Option<Result<()>> {
+            let online = self.0.fetcher()?;
+            let url = C::url(id);
+            if self.0.mem.contains_key(&url) {
+                return Some(
+                    match self
+                        .0
+                        .refresh::<C>(online, &url, id, RefreshTrigger::Forced, now)
+                        .await
+                    {
+                        RefreshOutcome::Replaced(_) | RefreshOutcome::Kept(_) => Ok(()),
+                        RefreshOutcome::Failed { failure, .. } => {
+                            Err(failure.into_error(&C::name(id)))
+                        }
+                    },
+                );
+            }
+            Some(Ok(()))
+        }
+
+        /// The copy in memory, else a valid copy on disk.
+        pub(super) async fn cached<C: Collateral>(
+            &self,
+            url: &str,
+            id: &C::Id,
+        ) -> Option<(Entry, Source)> {
+            if let Some(entry) = self.0.mem.get(url).await {
+                return Some((entry, Source::Memory));
+            }
+            self.0.read_disk::<C>(url, id).map(|e| (e, Source::Disk))
+        }
+
+        pub(super) async fn entry<C: Collateral>(
+            &self,
+            url: String,
+            id: &C::Id,
+            now: i64,
+            floor: Option<u64>,
+            policy: LookupPolicy,
+        ) -> std::result::Result<(Entry, Source), Failure> {
+            let acceptable = |e: &Entry| {
+                CollateralUsed::new(String::new(), Source::Memory, e.dates, floor, now).acceptable()
+            };
+            let online = match &self.0.network {
+                Network::Offline => {
+                    if let Some(entry) = self.0.mem.get(&url).await {
+                        if !acceptable(&entry) && !policy.keeps_failing() {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        return Ok((entry, Source::Memory));
+                    }
+                    if let Some(on_disk) = self.0.read_disk::<C>(&url, id) {
+                        let ok = acceptable(&on_disk);
+                        if !ok && !policy.keeps_failing() {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        if ok || policy == LookupPolicy::Standard {
+                            return Ok(self.0.insert_disk_if_newer(url, on_disk).await);
+                        }
+                        return Ok((on_disk, Source::Disk));
+                    }
+                    return Err(Failure::Unavailable(Unavailable::offline()));
+                }
+                Network::Online(online) => online.as_ref(),
+            };
+            match self.0.mem.get(&url).await {
+                Some(entry) if online.due(&entry, now, RefreshTrigger::Scheduled) => {
+                    if acceptable(&entry) && self.0.refresh_later::<C>(&entry, &url, id, now) {
+                        return Ok((entry, Source::Memory));
+                    }
+                    match policy {
+                        LookupPolicy::CachedOnly => {
+                            return Err(Failure::Unavailable(Unavailable::offline()));
+                        }
+                        LookupPolicy::CachedKeepFailing => return Ok((entry, Source::Memory)),
+                        LookupPolicy::Standard => {}
+                    }
+                    match self
+                        .0
+                        .refresh::<C>(online, &url, id, RefreshTrigger::Scheduled, now)
+                        .await
+                    {
+                        RefreshOutcome::Replaced(new) => {
+                            let origin = new.origin;
+                            Ok((new, origin))
+                        }
+                        RefreshOutcome::Kept(kept) => Ok((kept, Source::Memory)),
+                        RefreshOutcome::Failed { kept, .. } => {
+                            Ok((kept.unwrap_or(entry), Source::Memory))
+                        }
+                    }
+                }
+                Some(entry) => Ok((entry, Source::Memory)),
+                None => match policy {
+                    LookupPolicy::CachedOnly | LookupPolicy::CachedKeepFailing => {
+                        if let Some(on_disk) = self.0.read_disk::<C>(&url, id) {
+                            if acceptable(&on_disk) {
+                                return Ok(self.0.insert_disk_if_newer(url, on_disk).await);
+                            }
+                            if policy.keeps_failing() {
+                                // Keep failing disk copies out of mem so online lookups still refetch.
+                                return Ok((on_disk, Source::Disk));
+                            }
+                        }
+                        if let Some((at, f @ Failure::NotPublished(_))) =
+                            online.failed.get(&url).await
+                        {
+                            if at.elapsed() < online.recheck {
+                                return Err(f);
+                            }
+                        }
+                        Err(Failure::Unavailable(Unavailable::offline()))
+                    }
+                    LookupPolicy::Standard => {
+                        if let Some(on_disk) = self
+                            .0
+                            .read_disk::<C>(&url, id)
+                            .filter(|e| e.dates.current(now))
+                        {
+                            return Ok(self.0.insert_disk_if_newer(url, on_disk).await);
+                        }
+                        let _waiting = online.slot(&url, SlotKind::Waiter)?;
+                        let loaded = self
+                            .0
+                            .mem
+                            .try_get_with(url.clone(), self.0.load::<C>(online, &url, id, now));
+                        loaded
+                            .await
+                            .map(|e| (e.clone(), e.origin))
+                            .map_err(|e| (*e).clone())
+                    }
+                },
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "tdx", not(target_arch = "wasm32")))]
@@ -1416,6 +1540,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::native::RefreshSchedule;
     use super::*;
     use crate::collateral::{PckCa, PckCrl, QeIdentity, Source, TcbInfo};
     use crate::context::Context;
