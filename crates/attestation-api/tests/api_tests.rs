@@ -441,6 +441,22 @@ async fn verify_refuses_collateral_floors_or_gpu_checks_below_the_defaults() {
             StatusCode::BAD_REQUEST,
         ),
         (
+            serde_json::json!({ "nvidia_gpu": { "device_policy": { "min_vbios_versions": [] } } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "nvidia_gpu": { "device_policy": { "min_vbios_versions": ["not-a-vbios"] } } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "nvidia_gpu": { "device_policy": { "min_driver_versions": ["570"] } } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "nvidia_gpu": { "device_policy": { "min_vbios_versions": ["97.00.E4.00.17"], "min_driver_versions": ["595.71.05"] } } }),
+            StatusCode::OK,
+        ),
+        (
             serde_json::json!({ "floors": { "intel_tcb_info": shipped + 1 } }),
             StatusCode::OK,
         ),

@@ -350,6 +350,11 @@ fn check_server_floors(
             "nvidia_gpu.device_policy must require secboot and measres success".to_string(),
         ));
     }
+    if let Some(gpu_policy) = gpu {
+        gpu_policy
+            .validate()
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
     Ok(())
 }
 

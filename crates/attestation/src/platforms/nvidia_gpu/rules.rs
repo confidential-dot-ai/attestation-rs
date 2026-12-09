@@ -169,6 +169,7 @@ pub(crate) fn check_preconditions(
     if !allowed.contains(&bundle.binding) {
         return Err(AttestationError::NvidiaGpuBindingNotAllowed);
     }
+    validate_device_policy(&params.device_policy)?;
 
     Ok(())
 }
@@ -265,6 +266,148 @@ fn check_device_arch(name: &str, dc: &NvidiaGpuDeviceClaims) -> Result<()> {
     }
 }
 
+/// Parse an NVIDIA VBIOS version string (`XX.XX.XX.XX.XX`, 5 dot-separated
+/// 2-digit ASCII hex octets, case-insensitive, no whitespace).
+pub(crate) fn parse_vbios_version(s: &str) -> Option<[u8; 5]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 5];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *slot = u8::from_str_radix(part, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parse an NVIDIA driver version string (2 to 4 dot-separated decimal
+/// components, each 1 to 6 ASCII digits, no whitespace). Missing trailing
+/// components default to `0` so e.g. `"570.124"` compares below `"570.124.06"`.
+pub(crate) fn parse_driver_version(s: &str) -> Option<[u32; 4]> {
+    let mut out = [0u32; 4];
+    let mut count = 0usize;
+    for part in s.split('.') {
+        if count >= 4 || !(1..=6).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        out[count] = part.parse::<u32>().ok()?;
+        count += 1;
+    }
+    if count < 2 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validate [`crate::types::NvidiaGpuDevicePolicy`] fields before verifying any
+/// device evidence.
+pub(crate) fn validate_device_policy(policy: &crate::types::NvidiaGpuDevicePolicy) -> Result<()> {
+    let has_floors = policy.min_vbios_versions.is_some() || policy.min_driver_versions.is_some();
+    if has_floors && !policy.require_measres_success {
+        return Err(AttestationError::InvalidParams(
+            "min_vbios_versions/min_driver_versions require require_measres_success: true".into(),
+        ));
+    }
+    if let Some(floors) = &policy.min_vbios_versions {
+        if floors.is_empty() {
+            return Err(AttestationError::InvalidParams(
+                "min_vbios_versions must not be empty".into(),
+            ));
+        }
+        let mut seen_lines = std::collections::BTreeSet::new();
+        for entry in floors {
+            let parsed = parse_vbios_version(entry).ok_or_else(|| {
+                AttestationError::InvalidParams(format!(
+                    "invalid min_vbios_versions entry {entry:?}: expected XX.XX.XX.XX.XX hex"
+                ))
+            })?;
+            let line = (parsed[0], parsed[1]);
+            if !seen_lines.insert(line) {
+                return Err(AttestationError::InvalidParams(format!(
+                    "duplicate VBIOS line {:02X}.{:02X} in min_vbios_versions",
+                    line.0, line.1
+                )));
+            }
+        }
+    }
+    if let Some(floors) = &policy.min_driver_versions {
+        if floors.is_empty() {
+            return Err(AttestationError::InvalidParams(
+                "min_driver_versions must not be empty".into(),
+            ));
+        }
+        let mut seen_branches = std::collections::BTreeSet::new();
+        for entry in floors {
+            let parsed = parse_driver_version(entry).ok_or_else(|| {
+                AttestationError::InvalidParams(format!(
+                    "invalid min_driver_versions entry {entry:?}: expected 2 to 4 dot-separated decimal components"
+                ))
+            })?;
+            if !seen_branches.insert(parsed[0]) {
+                return Err(AttestationError::InvalidParams(format!(
+                    "duplicate driver branch {} in min_driver_versions",
+                    parsed[0]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_vbios_floors(
+    vbios_version: Option<&str>,
+    floors: &[String],
+) -> std::result::Result<(), &'static str> {
+    let Some(version) = vbios_version.and_then(parse_vbios_version) else {
+        return Err("vbios_version is missing or malformed");
+    };
+    let line = (version[0], version[1]);
+    let mut matched_floor = None;
+    for entry in floors {
+        let Some(floor) = parse_vbios_version(entry) else {
+            return Err("invalid min_vbios_versions policy");
+        };
+        if (floor[0], floor[1]) == line {
+            matched_floor = Some(floor);
+            break;
+        }
+    }
+    match matched_floor {
+        None => Err("vbios_version is not on an allowed VBIOS line"),
+        Some(floor) if version < floor => Err("vbios_version is below policy floor"),
+        Some(_) => Ok(()),
+    }
+}
+
+fn check_driver_floors(
+    driver_version: Option<&str>,
+    floors: &[String],
+) -> std::result::Result<(), &'static str> {
+    let Some(version) = driver_version.and_then(parse_driver_version) else {
+        return Err("driver_version is missing or malformed");
+    };
+    let mut matched_floor = None;
+    for entry in floors {
+        let Some(floor) = parse_driver_version(entry) else {
+            return Err("invalid min_driver_versions policy");
+        };
+        if floor[0] == version[0] {
+            matched_floor = Some(floor);
+            break;
+        }
+    }
+    match matched_floor {
+        None => Err("driver_version is not on an allowed driver branch"),
+        Some(floor) if version < floor => Err("driver_version is below policy floor"),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Check per-device policy against a submodule's claims, independent of NRAS's
 /// opaque overall boolean. Each gate fails closed by default (see
 /// [`crate::types::NvidiaGpuDevicePolicy`]). A claim that is absent when its
@@ -275,12 +418,28 @@ pub(crate) fn device_policy_holds(
     dc: &NvidiaGpuDeviceClaims,
     policy: &crate::types::NvidiaGpuDevicePolicy,
 ) -> bool {
+    let is_switch = dc.arch == Some(NvidiaGpuArch::Ls10);
+    let has_floors = policy.min_vbios_versions.is_some() || policy.min_driver_versions.is_some();
     let failed = if !policy.allow_debug && dc.dbgstat.as_deref() != Some("disabled") {
         Some("dbgstat is not \"disabled\"")
     } else if policy.require_secboot && dc.secboot != Some(true) {
         Some("secboot is not true")
     } else if policy.require_measres_success && dc.measres.as_deref() != Some("success") {
         Some("measres is not \"success\"")
+    } else if has_floors && !policy.require_measres_success {
+        Some("version floors require require_measres_success")
+    } else if !is_switch {
+        if let Some(floors) = policy.min_vbios_versions.as_deref() {
+            if let Err(reason) = check_vbios_floors(dc.vbios_version.as_deref(), floors) {
+                log::warn!("GPU device {name} failed policy: {reason}");
+                return false;
+            }
+        }
+        if let Some(floors) = policy.min_driver_versions.as_deref() {
+            check_driver_floors(dc.driver_version.as_deref(), floors).err()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -627,11 +786,288 @@ mod tests {
             allow_debug: true,
             require_secboot: false,
             require_measres_success: false,
+            ..Default::default()
         };
         let dc = NvidiaGpuDeviceClaims::default();
         assert!(
             device_policy_holds("GPU-0", &dc, &policy),
             "all-gates-off policy must accept any device"
         );
+    }
+
+    #[test]
+    fn vbios_version_parsing_accepts_valid_and_rejects_malformed() {
+        assert_eq!(
+            parse_vbios_version("97.00.E4.00.17"),
+            Some([0x97, 0x00, 0xE4, 0x00, 0x17])
+        );
+        assert_eq!(
+            parse_vbios_version("97.00.e4.00.17"),
+            Some([0x97, 0x00, 0xE4, 0x00, 0x17])
+        );
+        assert_eq!(
+            parse_vbios_version("96.00.89.00.01"),
+            Some([0x96, 0x00, 0x89, 0x00, 0x01])
+        );
+        for bad in [
+            "",
+            "97.00.E4.00",
+            "97.00.E4.00.17.00",
+            "97.0.E4.00.17",
+            "97.000.E4.00.17",
+            "+9.00.E4.00.17",
+            " 97.00.E4.00.17",
+            "97.00.E4.00.17 ",
+            "97.00.GG.00.17",
+            "0x97.00.E4.00.17",
+        ] {
+            assert_eq!(parse_vbios_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn driver_version_parsing_and_ordering() {
+        assert_eq!(parse_driver_version("570.124"), Some([570, 124, 0, 0]));
+        assert_eq!(parse_driver_version("570.124.06"), Some([570, 124, 6, 0]));
+        assert_eq!(parse_driver_version("595.71.05.01"), Some([595, 71, 5, 1]));
+        assert!(parse_driver_version("570.9.0") < parse_driver_version("570.10.0"));
+        assert!(parse_driver_version("570.124") < parse_driver_version("570.124.06"));
+        assert_eq!(
+            parse_driver_version("570.124.06"),
+            parse_driver_version("570.124.6")
+        );
+        for bad in [
+            "",
+            "570",
+            "570.124.06.01.00",
+            "570..06",
+            "+570.124.06",
+            "570.+124.06",
+            " 570.124.06",
+            "570.124.06 ",
+            "570.1234567.06",
+            "570.12a.06",
+        ] {
+            assert_eq!(parse_driver_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn device_policy_validation_checks_floors() {
+        let valid = crate::types::NvidiaGpuDevicePolicy {
+            min_vbios_versions: Some(vec!["96.00.89.00.01".into(), "97.00.E4.00.17".into()]),
+            min_driver_versions: Some(vec!["570.124.06".into(), "595.71.05".into()]),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+        assert!(crate::types::NvidiaGpuDevicePolicy::default()
+            .validate()
+            .is_ok());
+
+        let invalid_cases = [
+            crate::types::NvidiaGpuDevicePolicy {
+                min_vbios_versions: Some(vec![]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                min_vbios_versions: Some(vec!["97.00.GG.00.17".into()]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                min_vbios_versions: Some(vec!["97.00.E4.00.17".into(), "97.00.E5.00.01".into()]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                min_driver_versions: Some(vec![]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                min_driver_versions: Some(vec!["570".into()]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                min_driver_versions: Some(vec!["570.124.06".into(), "570.133.20".into()]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                require_measres_success: false,
+                min_vbios_versions: Some(vec!["97.00.E4.00.17".into()]),
+                ..Default::default()
+            },
+            crate::types::NvidiaGpuDevicePolicy {
+                require_measres_success: false,
+                min_driver_versions: Some(vec!["595.71.05".into()]),
+                ..Default::default()
+            },
+        ];
+        for (i, policy) in invalid_cases.iter().enumerate() {
+            assert!(
+                matches!(policy.validate(), Err(AttestationError::InvalidParams(_))),
+                "invalid case #{i} should fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn device_policy_enforces_per_line_vbios_and_driver_floors() {
+        let policy = crate::types::NvidiaGpuDevicePolicy {
+            min_vbios_versions: Some(vec!["96.00.89.00.01".into(), "97.00.E4.00.17".into()]),
+            min_driver_versions: Some(vec!["570.124.06".into(), "595.71.05".into()]),
+            ..Default::default()
+        };
+
+        let gpu = |arch, vbios: Option<&str>, driver: Option<&str>| NvidiaGpuDeviceClaims {
+            arch,
+            vbios_version: vbios.map(String::from),
+            driver_version: driver.map(String::from),
+            ..compliant_device()
+        };
+
+        // Exact floor match (including lowercase hex) and newer versions pass.
+        assert!(device_policy_holds(
+            "GPU-0",
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.e4.00.17"),
+                Some("595.71.05")
+            ),
+            &policy
+        ));
+        assert!(device_policy_holds(
+            "GPU-0",
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.E4.00.18"),
+                Some("595.71.06")
+            ),
+            &policy
+        ));
+        assert!(device_policy_holds(
+            "GPU-0",
+            &gpu(
+                Some(NvidiaGpuArch::Hopper),
+                Some("96.00.8A.00.00"),
+                Some("570.124.06")
+            ),
+            &policy
+        ));
+
+        // Below floor, unlisted line/branch, missing, or malformed fail closed.
+        for (label, dc) in [
+            (
+                "vbios below floor",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.16"),
+                    Some("595.71.05"),
+                ),
+            ),
+            (
+                "vbios hex octet below floor",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.D9.FF.FF"),
+                    Some("595.71.05"),
+                ),
+            ),
+            (
+                "vbios unlisted line",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("98.00.01.00.00"),
+                    Some("595.71.05"),
+                ),
+            ),
+            (
+                "vbios missing",
+                gpu(Some(NvidiaGpuArch::Blackwell), None, Some("595.71.05")),
+            ),
+            (
+                "vbios malformed",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4"),
+                    Some("595.71.05"),
+                ),
+            ),
+            (
+                "driver below floor",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.17"),
+                    Some("595.71.04"),
+                ),
+            ),
+            (
+                "driver missing trailing component below floor",
+                gpu(
+                    Some(NvidiaGpuArch::Hopper),
+                    Some("96.00.89.00.01"),
+                    Some("570.124"),
+                ),
+            ),
+            (
+                "driver unlisted branch",
+                gpu(
+                    Some(NvidiaGpuArch::Hopper),
+                    Some("96.00.89.00.01"),
+                    Some("580.82.07"),
+                ),
+            ),
+            (
+                "driver missing",
+                gpu(Some(NvidiaGpuArch::Blackwell), Some("97.00.E4.00.17"), None),
+            ),
+            (
+                "driver malformed",
+                gpu(
+                    Some(NvidiaGpuArch::Blackwell),
+                    Some("97.00.E4.00.17"),
+                    Some("595"),
+                ),
+            ),
+            (
+                "unknown arch still checked and fails when missing",
+                gpu(None, None, None),
+            ),
+        ] {
+            assert!(
+                !device_policy_holds("GPU-0", &dc, &policy),
+                "expected failure for {label}"
+            );
+        }
+
+        // Cross-line safety: a Blackwell VBIOS must not satisfy a Hopper-only floor.
+        let hopper_only = crate::types::NvidiaGpuDevicePolicy {
+            min_vbios_versions: Some(vec!["96.00.89.00.01".into()]),
+            ..Default::default()
+        };
+        assert!(!device_policy_holds(
+            "GPU-0",
+            &gpu(
+                Some(NvidiaGpuArch::Blackwell),
+                Some("97.00.00.00.01"),
+                Some("595.71.05")
+            ),
+            &hopper_only
+        ));
+
+        // NVSwitch (Ls10) devices do not carry GPU VBIOS/driver claims and are exempt.
+        assert!(device_policy_holds(
+            "SWITCH-0",
+            &gpu(Some(NvidiaGpuArch::Ls10), None, None),
+            &policy
+        ));
+    }
+
+    #[test]
+    fn device_policy_json_backward_compatible() {
+        let policy: crate::types::NvidiaGpuDevicePolicy =
+            serde_json::from_str("{}").expect("empty object deserializes");
+        assert!(policy.min_vbios_versions.is_none());
+        assert!(policy.min_driver_versions.is_none());
+        assert!(policy.require_secboot);
+        assert!(policy.require_measres_success);
+        assert!(!policy.allow_debug);
     }
 }

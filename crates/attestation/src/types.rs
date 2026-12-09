@@ -244,6 +244,31 @@ pub struct NvidiaGpuDevicePolicy {
     /// If true, require every device's `measres` claim to equal `"success"`.
     /// Default true.
     pub require_measres_success: bool,
+    /// Optional minimum NVIDIA GPU VBIOS version floors, one per VBIOS line
+    /// (keyed by the first two hex octets, e.g. `"96.00.89.00.01"` or
+    /// `"97.00.E4.00.17"`). Each entry must be 5 dot-separated 2-digit ASCII
+    /// hex octets (`XX.XX.XX.XX.XX`, case-insensitive).
+    ///
+    /// When `Some`, every non-switch GPU device must report a valid
+    /// `vbios_version` whose first two octets match one of the configured
+    /// floors and whose full 5-octet version is `>=` that floor. Devices on an
+    /// unlisted VBIOS line, or with a missing or malformed `vbios_version`,
+    /// fail the policy. Pair with [`NvidiaGpuParams::expected_archs`] when
+    /// pinning a specific GPU generation. `None` disables the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vbios_versions: Option<Vec<String>>,
+    /// Optional minimum NVIDIA GPU driver version floors, one per major driver
+    /// branch (keyed by the first decimal component, e.g. `"570.124.06"` or
+    /// `"595.71.05"`). Each entry must be 2 to 4 dot-separated decimal
+    /// integers (1 to 6 ASCII digits each).
+    ///
+    /// When `Some`, every non-switch GPU device must report a valid
+    /// `driver_version` whose major branch matches one of the configured floors
+    /// and whose version is `>=` that floor (missing trailing components are
+    /// treated as `0`). Devices on an unlisted branch, or with a missing or
+    /// malformed `driver_version`, fail the policy. `None` disables the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_driver_versions: Option<Vec<String>>,
 }
 
 #[cfg(feature = "nvidia-gpu")]
@@ -253,7 +278,19 @@ impl Default for NvidiaGpuDevicePolicy {
             allow_debug: false,
             require_secboot: true,
             require_measres_success: true,
+            min_vbios_versions: None,
+            min_driver_versions: None,
         }
+    }
+}
+
+#[cfg(feature = "nvidia-gpu")]
+impl NvidiaGpuDevicePolicy {
+    /// Validate policy fields (such as version floor syntax, uniqueness per
+    /// VBIOS line / driver branch, and requirement that `require_measres_success`
+    /// is enabled when version floors are configured).
+    pub fn validate(&self) -> crate::Result<()> {
+        crate::platforms::nvidia_gpu::rules::validate_device_policy(self)
     }
 }
 
