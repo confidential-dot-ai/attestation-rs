@@ -97,6 +97,8 @@ impl ReportSigner {
     }
 }
 
+const CERT_TABLE_ENTRY_LEN: usize = 24;
+
 /// The certificate chain in the table a TSM report carries beside it: entries
 /// of a GUID, an offset and a length, ended by an all-zero entry, then the
 /// certificates. The host writes the table, so every offset is checked
@@ -104,20 +106,11 @@ impl ReportSigner {
 /// fetches the chain; a table that does not parse is treated the same way.
 /// `signer` selects the matching entry when a table carries both VCEK and VLEK.
 fn aux_chain(table: &[u8], signer: ReportSigner) -> Option<SnpCertChain> {
-    const ENTRY: usize = 24;
+    let (entries, certs_start) = cert_table_entries(table)?;
     let signer_guid = signer.cert_guid();
-    let entries = table.as_chunks::<ENTRY>().0;
-    let Some(end_entry) = entries.iter().position(|entry| entry[..16] == [0; 16]) else {
-        if !table.is_empty() {
-            log::warn!("ignoring an SNP certificate table with no end entry");
-        }
-        return None;
-    };
-    // Certificates follow the end entry; none may lie in the entries.
-    let certificates = (end_entry + 1) * ENTRY;
     let (mut vcek, mut ask, mut ark) = (None, None, None);
-    for entry in &entries[..end_entry] {
-        let Some((guid, cert)) = parse_cert_table_entry(entry, table, certificates) else {
+    for entry in entries {
+        let Some((guid, cert)) = parse_cert_table_entry(entry, table, certs_start) else {
             log::warn!("ignoring an SNP certificate table whose entry names no certificate");
             return None;
         };
@@ -132,8 +125,20 @@ fn aux_chain(table: &[u8], signer: ReportSigner) -> Option<SnpCertChain> {
     vcek.map(|v| SnpCertChain { vcek: v, ask, ark })
 }
 
+fn cert_table_entries(table: &[u8]) -> Option<(&[[u8; CERT_TABLE_ENTRY_LEN]], usize)> {
+    let entries = table.as_chunks::<CERT_TABLE_ENTRY_LEN>().0;
+    let Some(end) = entries.iter().position(|entry| entry[..16] == [0; 16]) else {
+        if !table.is_empty() {
+            log::warn!("ignoring an SNP certificate table with no end entry");
+        }
+        return None;
+    };
+    // Certificates follow the end entry; none may lie in the entries.
+    Some((&entries[..end], (end + 1) * CERT_TABLE_ENTRY_LEN))
+}
+
 fn parse_cert_table_entry<'a>(
-    entry: &[u8; 24],
+    entry: &[u8; CERT_TABLE_ENTRY_LEN],
     table: &'a [u8],
     certs_start: usize,
 ) -> Option<([u8; 16], &'a [u8])> {

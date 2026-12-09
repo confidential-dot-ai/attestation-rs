@@ -69,33 +69,33 @@ pub fn report_data(
 /// `None` when the log has fewer entries. A log that is not whole entries
 /// naming registers 0 to 15 is malformed, whatever the count.
 pub fn replay(log: &[u8], event_count: u32) -> Result<Option<[Register; REGISTER_COUNT]>> {
+    let entries = parse_log_entries(log)?;
+    let Some(prefix) = entries.get(..event_count as usize) else {
+        return Ok(None);
+    };
+    let mut registers = [[0u8; 48]; REGISTER_COUNT];
+    for entry in prefix {
+        extend(&mut registers[entry[0] as usize], &entry[1..]);
+    }
+    Ok(Some(registers))
+}
+
+fn parse_log_entries(log: &[u8]) -> Result<&[[u8; ENTRY_LEN]]> {
     if !log.len().is_multiple_of(ENTRY_LEN) {
         return Err(bad_log(format!(
             "length {} is not whole entries",
             log.len()
         )));
     }
-    if let Some(entry) = log
-        .as_chunks::<ENTRY_LEN>()
-        .0
-        .iter()
-        .find(|e| e[0] as usize >= REGISTER_COUNT)
-    {
-        return Err(bad_log(format!("register index {} above 15", entry[0])));
+    let entries = log.as_chunks::<ENTRY_LEN>().0;
+    if let Some(entry) = entries.iter().find(|e| e[0] as usize >= REGISTER_COUNT) {
+        return Err(bad_log(format!(
+            "register index {} above {}",
+            entry[0],
+            REGISTER_COUNT - 1
+        )));
     }
-    if log.len() / ENTRY_LEN < event_count as usize {
-        return Ok(None);
-    }
-    let mut registers = [[0u8; 48]; REGISTER_COUNT];
-    for entry in log
-        .as_chunks::<ENTRY_LEN>()
-        .0
-        .iter()
-        .take(event_count as usize)
-    {
-        extend(&mut registers[entry[0] as usize], &entry[1..]);
-    }
-    Ok(Some(registers))
+    Ok(entries)
 }
 
 /// The registers that `reported` (a report's `REPORT_DATA`) commits to with
