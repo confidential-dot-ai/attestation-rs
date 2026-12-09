@@ -469,7 +469,7 @@ pub(crate) fn supported_report(
 
 /// The VEK chains to the bundled AMD roots (VLEK auto-detected), is valid at
 /// `now` and names the report's chip and TCB, and it signed the report.
-fn check_report(
+pub(super) fn check_report(
     report: &AttestationReport,
     vek: &[u8],
     gen: ProcessorGeneration,
