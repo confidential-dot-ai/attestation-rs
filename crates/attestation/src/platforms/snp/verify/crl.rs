@@ -9,7 +9,7 @@ use crate::collateral::{AmdCrl, AmdKey};
 use crate::error::{AttestationError, Result};
 use crate::types::ProcessorGeneration;
 
-use super::{issuer_der, ParsedVek};
+use super::vek::{issuer_der, ParsedVek};
 
 // OID constants for CRL signature algorithm identification.
 // x509-parser's verify_signature does not support OID_RSA_PSS (rsaPSS with parameters),

@@ -1,11 +1,10 @@
 mod crl;
 mod policy;
+mod vek;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use der::Decode;
-use x509_parser::prelude::{FromDer as X509FromDer, X509Certificate};
 
-use sev::certs::snp::{Certificate, Chain, Verifiable};
+use sev::certs::snp::{Certificate, Verifiable};
 use sev::firmware::guest::AttestationReport;
 use sev::parser::ByteParser;
 
@@ -19,6 +18,12 @@ pub(crate) use crl::{vek_revoked, verify_crl_signature};
 pub(crate) use policy::snp_tcb;
 use policy::{check_host_data_bindings, match_padded, ReportDataMode};
 pub use policy::{check_report_bindings, evaluate_report, min_tcb_met, SnpParams, SnpResult};
+pub(crate) use vek::is_vlek_cert;
+use vek::ParsedVek;
+pub use vek::{
+    check_vek_binding, verify_cert_chain, verify_vcek_tcb, verify_vek_endorsement,
+    verify_vek_validity_period,
+};
 
 use super::evidence::SnpEvidence;
 use super::measurement_registers;
@@ -294,17 +299,6 @@ fn inline_vek(evidence: &SnpEvidence) -> Result<Option<Vec<u8>>> {
         .transpose()
 }
 
-/// Verify the AMD certificate chain: ARK (self-signed) -> ASK -> VCEK.
-/// Delegates to the sev crate's Verifiable trait.
-pub fn verify_cert_chain(ark_der: &[u8], ask_der: &[u8], vcek_der: &[u8]) -> Result<()> {
-    let chain = Chain::from_der(ark_der, ask_der, vcek_der)
-        .map_err(|e| AttestationError::CertChainError(format!("chain parse: {e}")))?;
-    chain
-        .verify()
-        .map_err(|e| AttestationError::CertChainError(format!("chain verify: {e}")))?;
-    Ok(())
-}
-
 /// Verify a report signature against a VCEK certificate.
 /// Delegates to the sev crate's Verifiable trait.
 pub fn verify_report_signature(report_bytes: &[u8], vcek_der: &[u8]) -> Result<()> {
@@ -316,289 +310,6 @@ pub fn verify_report_signature(report_bytes: &[u8], vcek_der: &[u8]) -> Result<(
         .verify()
         .map_err(|e| AttestationError::SignatureVerificationFailed(format!("{e}")))?;
     Ok(())
-}
-
-fn check_cert_validity(cert: &X509Certificate<'_>, now: i64) -> Result<()> {
-    let validity = cert.validity();
-    let now = crate::utils::asn1_time(now)?;
-    if now < validity.not_before {
-        return Err(AttestationError::CertChainError(format!(
-            "VEK certificate is not yet valid (notBefore: {})",
-            validity.not_before
-        )));
-    }
-    if now > validity.not_after {
-        return Err(AttestationError::CertChainError(format!(
-            "VEK certificate has expired (notAfter: {})",
-            validity.not_after
-        )));
-    }
-    Ok(())
-}
-
-/// Verify a VEK (VCEK/VLEK) certificate's validity period (notBefore/notAfter)
-/// at `now` (Unix seconds).
-pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
-    let (_, cert) = X509Certificate::from_der(vek_der).map_err(|e| {
-        AttestationError::CertChainError(format!("VEK x509 parse for validity: {e}"))
-    })?;
-    check_cert_validity(&cert, now)
-}
-
-/// Verify the full endorsement-key policy for an inline VEK against the
-/// bundled AMD roots: the ASK/ASVK → VEK link (VLEK auto-detected from
-/// the certificate CN), the VEK validity period, and the VEK's chip-id/TCB OID
-/// cross-validation against the report. This is step 6 of
-/// [`Snp::evaluate`] as one unit, for callers that resolve the VEK
-/// themselves. Revocation is out of scope; use [`Snp`] for verification with
-/// AMD revocation checks.
-pub fn verify_vek_endorsement(
-    report: &AttestationReport,
-    vek_der: &[u8],
-    processor_gen: ProcessorGeneration,
-    now: i64,
-) -> Result<()> {
-    ParsedVek::parse(vek_der)?
-        .verify_endorsement(report, processor_gen, now)
-        .map(|_| ())
-}
-
-fn issuer_der(key: AmdKey, processor_gen: ProcessorGeneration) -> &'static [u8] {
-    match key {
-        AmdKey::Vcek => super::certs::get_ask(processor_gen),
-        AmdKey::Vlek => super::certs::get_asvk(processor_gen),
-    }
-}
-
-/// Parsed AMD VEK (VCEK or VLEK) with its X.509 certificate and key kind resolved once.
-struct ParsedVek<'a> {
-    der: &'a [u8],
-    cert: X509Certificate<'a>,
-    key: AmdKey,
-}
-
-impl<'a> ParsedVek<'a> {
-    fn parse(der: &'a [u8]) -> Result<Self> {
-        let (_, cert) = X509Certificate::from_der(der)
-            .map_err(|e| AttestationError::CertChainError(format!("VEK x509 parse: {e}")))?;
-        let cn = cert
-            .subject()
-            .iter_common_name()
-            .next()
-            .ok_or_else(|| {
-                AttestationError::CertChainError("VEK certificate has no Common Name".to_string())
-            })?
-            .as_str()
-            .map_err(|e| {
-                AttestationError::CertChainError(format!("VEK Common Name is not valid UTF-8: {e}"))
-            })?;
-        let key = if cn.contains("VLEK") {
-            AmdKey::Vlek
-        } else {
-            AmdKey::Vcek
-        };
-        Ok(Self { der, cert, key })
-    }
-
-    fn verify_endorsement(
-        &self,
-        report: &AttestationReport,
-        processor_gen: ProcessorGeneration,
-        now: i64,
-    ) -> Result<Certificate> {
-        // The bundled ARK and its ASK/ASVK links are checked by a test, not here.
-        let parse = |der, what| {
-            Certificate::from_der(der)
-                .map_err(|e| AttestationError::CertChainError(format!("{what} parse: {e}")))
-        };
-        let issuer = parse(issuer_der(self.key, processor_gen), "VEK issuer")?;
-        let vek = parse(self.der, "VEK")?;
-        (&issuer, &vek)
-            .verify()
-            .map_err(|e| AttestationError::CertChainError(format!("VEK signature: {e}")))?;
-        check_cert_validity(&self.cert, now)?;
-        self.check_binding(
-            &report.chip_id,
-            &snp_tcb(&report.reported_tcb),
-            processor_gen,
-        )?;
-        Ok(vek)
-    }
-
-    fn check_binding(
-        &self,
-        chip_id: &[u8; 64],
-        tcb: &SnpTcb,
-        processor_gen: ProcessorGeneration,
-    ) -> Result<()> {
-        if self.key == AmdKey::Vcek {
-            let ext = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == HW_ID_OID)
-                .ok_or_else(|| {
-                    AttestationError::TcbMismatch(
-                        "VCEK missing required HW_ID OID extension".to_string(),
-                    )
-                })?;
-            let chip_id_bytes = get_oid_octets(ext.value).ok_or_else(|| {
-                AttestationError::TcbMismatch("VCEK HW_ID OID has unparseable value".to_string())
-            })?;
-            let report_chip_id = &chip_id[..];
-            let prefix_len = chip_id_bytes.len();
-
-            let ok = if processor_gen == ProcessorGeneration::Turin {
-                // Turin's VCEK HW_ID is shorter than the report's 64-byte chip_id
-                // field (8 meaningful bytes + 56 zero pad). Compare the meaningful
-                // prefix in constant time and confirm the remainder is zero.
-                const MIN_CHIP_ID_LEN: usize = 8;
-                prefix_len >= MIN_CHIP_ID_LEN
-                    && prefix_len <= report_chip_id.len()
-                    && crate::utils::constant_time_eq(chip_id_bytes, &report_chip_id[..prefix_len])
-                    && report_chip_id[prefix_len..].iter().all(|b| *b == 0)
-            } else {
-                // Milan/Genoa: require full 64-byte chip_id equality. No short path.
-                prefix_len == report_chip_id.len()
-                    && crate::utils::constant_time_eq(chip_id_bytes, report_chip_id)
-            };
-            if !ok {
-                return Err(AttestationError::TcbMismatch(
-                    "VCEK chip_id does not match report chip_id".to_string(),
-                ));
-            }
-        }
-
-        let key_name = match self.key {
-            AmdKey::Vcek => "VCEK",
-            AmdKey::Vlek => "VLEK",
-        };
-        let checks: &[(&str, u8, &str)] = &[
-            (LOADER_SPL_OID, tcb.bootloader, "bootloader"),
-            (TEE_SPL_OID, tcb.tee, "tee"),
-            (SNP_SPL_OID, tcb.snp, "snp"),
-            (UCODE_SPL_OID, tcb.microcode, "microcode"),
-        ];
-
-        for &(oid_str, expected, name) in checks {
-            let ext = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == oid_str)
-                .ok_or_else(|| {
-                    AttestationError::TcbMismatch(format!(
-                        "{key_name} missing required OID extension: {name}"
-                    ))
-                })?;
-            let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-                AttestationError::TcbMismatch(format!(
-                    "{key_name} {name} OID has unparseable value"
-                ))
-            })?;
-            if cert_val != expected {
-                return Err(AttestationError::TcbMismatch(format!(
-                    "{key_name} {name} SPL {cert_val} does not match report {expected}"
-                )));
-            }
-        }
-
-        if let Some(fmc_expected) = tcb.fmc {
-            if let Some(ext) = self
-                .cert
-                .extensions()
-                .iter()
-                .find(|e| e.oid.to_string() == FMC_SPL_OID)
-            {
-                let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-                    AttestationError::TcbMismatch(format!(
-                        "{key_name} FMC OID has unparseable value"
-                    ))
-                })?;
-                if cert_val != fmc_expected {
-                    return Err(AttestationError::TcbMismatch(format!(
-                        "{key_name} fmc SPL {cert_val} does not match report {fmc_expected}"
-                    )));
-                }
-            } else if fmc_expected != 0 || processor_gen == ProcessorGeneration::Turin {
-                return Err(AttestationError::TcbMismatch(format!(
-                    "report FMC SPL is {fmc_expected} but {key_name} certificate lacks FMC OID extension"
-                )));
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// Check if a VEK certificate is a VLEK (versioned loaded endorsement key)
-/// by examining its Common Name.
-pub(crate) fn is_vlek_cert(vek_der: &[u8]) -> Result<bool> {
-    Ok(ParsedVek::parse(vek_der)?.key == AmdKey::Vlek)
-}
-
-// --- VCEK OID cross-validation ---
-// OID constants from AMD SEV-SNP ABI specification
-const HW_ID_OID: &str = "1.3.6.1.4.1.3704.1.4";
-const UCODE_SPL_OID: &str = "1.3.6.1.4.1.3704.1.3.8";
-const SNP_SPL_OID: &str = "1.3.6.1.4.1.3704.1.3.3";
-const TEE_SPL_OID: &str = "1.3.6.1.4.1.3704.1.3.2";
-const LOADER_SPL_OID: &str = "1.3.6.1.4.1.3704.1.3.1";
-const FMC_SPL_OID: &str = "1.3.6.1.4.1.3704.1.3.9";
-
-/// Extract a u8 integer value from a DER-encoded extension value.
-/// AMD VCEK TCB extensions encode SPL values as DER INTEGERs.
-fn get_oid_int(ext_value: &[u8]) -> Option<u8> {
-    <u8 as Decode>::from_der(ext_value).ok()
-}
-
-/// Extract the chip_id bytes from the VCEK HW_ID extension value.
-///
-/// Some VCEK certificates encode the chip_id as a DER OCTET STRING,
-/// while others (notably Azure VCEK certs from THIM/IMDS) encode it
-/// as raw bytes without an inner DER wrapper. This matches the approach
-/// used by the Trustee reference implementation.
-fn get_oid_octets(ext_value: &[u8]) -> Option<&[u8]> {
-    // Try proper DER OCTET STRING decode first.
-    if let Ok(octet_string) = der::asn1::OctetStringRef::from_der(ext_value) {
-        return Some(octet_string.as_bytes());
-    }
-    // Raw bytes (no inner DER wrapper) — return as-is if non-empty.
-    if !ext_value.is_empty() {
-        return Some(ext_value);
-    }
-    None
-}
-
-/// Verify that a VEK certificate was issued for the report's chip and TCB.
-pub fn verify_vcek_tcb(
-    report: &AttestationReport,
-    vcek_der: &[u8],
-    processor_gen: ProcessorGeneration,
-) -> Result<()> {
-    check_vek_binding(
-        vcek_der,
-        &report.chip_id,
-        &snp_tcb(&report.reported_tcb),
-        processor_gen,
-    )
-}
-
-/// Verify that a VEK certificate's TCB extensions name `chip_id` and `tcb`.
-///
-/// - For "VCEK" certificates: validates chip_id and TCB SPL exact equality.
-/// - For "VLEK" certificates: skips chip_id check, only validates TCB SPLs.
-///
-/// `processor_gen` gates the chip_id comparison: only Turin uses a short
-/// (8-byte + zero-pad) HW_ID, so the short-prefix path is taken there alone.
-/// Milan/Genoa must match the full 64-byte chip_id exactly.
-pub fn check_vek_binding(
-    vcek_der: &[u8],
-    chip_id: &[u8; 64],
-    tcb: &SnpTcb,
-    processor_gen: ProcessorGeneration,
-) -> Result<()> {
-    ParsedVek::parse(vcek_der)?.check_binding(chip_id, tcb, processor_gen)
 }
 
 /// Parse an SNP attestation report from raw bytes using the sev crate.
@@ -613,10 +324,12 @@ mod tests {
     use super::*;
     use crate::testing;
     use der::Decode;
+    use x509_parser::prelude::{FromDer as X509FromDer, X509Certificate};
 
     // Load real test fixtures at compile time
-    const TEST_REPORT: &[u8] = include_bytes!("../../../../test_data/snp/test-report.bin");
-    const TEST_VCEK: &[u8] = include_bytes!("../../../../test_data/snp/test-vcek.der");
+    pub(super) const TEST_REPORT: &[u8] =
+        include_bytes!("../../../../test_data/snp/test-report.bin");
+    pub(super) const TEST_VCEK: &[u8] = include_bytes!("../../../../test_data/snp/test-vcek.der");
 
     // Live Genoa v5 fixtures captured from this machine
     pub(super) const LIVE_REPORT_V5: &[u8] =
@@ -631,7 +344,8 @@ mod tests {
         include_bytes!("../../../../test_data/snp/test-vcek-invalid-new.der");
 
     // Azure IMDS real certificates (Milan)
-    const IMDS_VCEK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-vcek.der");
+    pub(super) const IMDS_VCEK: &[u8] =
+        include_bytes!("../../../../test_data/az_snp/imds-vcek.der");
     const IMDS_ASK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-chain-0.der");
     const IMDS_ARK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-chain-1.der");
 
@@ -815,100 +529,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // DER OID parsing helper tests
+    // ASVK bundled root tests
     // ---------------------------------------------------------------
-
-    #[test]
-    fn test_get_oid_int_single_byte() {
-        // DER INTEGER: tag=0x02, len=0x01, value
-        assert_eq!(get_oid_int(&[0x02, 0x01, 0x73]), Some(115));
-        assert_eq!(get_oid_int(&[0x02, 0x01, 0x00]), Some(0));
-        assert_eq!(get_oid_int(&[0x02, 0x01, 0x7F]), Some(127));
-        // 0xFF unpadded is -1 in DER signed integer — must use 2-byte padded form
-        assert_eq!(get_oid_int(&[0x02, 0x01, 0xFF]), None);
-    }
-
-    #[test]
-    fn test_get_oid_int_two_byte_padded() {
-        // Values > 127 need a leading 0x00 pad in DER to stay positive.
-        // DER INTEGER: tag=0x02, len=0x02, value=0x00DB (219)
-        assert_eq!(get_oid_int(&[0x02, 0x02, 0x00, 0xDB]), Some(219));
-        assert_eq!(get_oid_int(&[0x02, 0x02, 0x00, 0x80]), Some(128));
-        assert_eq!(get_oid_int(&[0x02, 0x02, 0x00, 0xFF]), Some(255));
-    }
-
-    #[test]
-    fn test_get_oid_int_invalid() {
-        assert_eq!(get_oid_int(&[]), None);
-        assert_eq!(get_oid_int(&[0x04, 0x01, 0x00]), None); // wrong tag
-        assert_eq!(get_oid_int(&[0x02]), None); // truncated
-        assert_eq!(get_oid_int(&[0x02, 0x00]), None); // zero-length is invalid DER
-                                                      // 3-byte value doesn't fit in u8
-        assert_eq!(get_oid_int(&[0x02, 0x03, 0x01, 0x00, 0x00]), None);
-    }
-
-    #[test]
-    fn test_get_oid_octets_raw_bytes() {
-        // Raw chip_id bytes (no inner DER wrapper) — the common case for AMD VCEKs
-        let raw = [0x06u8; 64]; // first byte is NOT 0x04
-        assert_eq!(get_oid_octets(&raw), Some(raw.as_slice()));
-    }
-
-    #[test]
-    fn test_get_oid_octets_der_wrapped() {
-        // DER OCTET STRING: tag=0x04, len=0x03, data=[0xAA, 0xBB, 0xCC]
-        let wrapped = [0x04, 0x03, 0xAA, 0xBB, 0xCC];
-        assert_eq!(get_oid_octets(&wrapped), Some(&[0xAA, 0xBB, 0xCC][..]));
-    }
-
-    #[test]
-    fn test_get_oid_octets_empty() {
-        assert_eq!(get_oid_octets(&[]), None);
-    }
-
-    // ---------------------------------------------------------------
-    // TCB cross-validation tests
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn test_verify_vcek_tcb_milan() {
-        let report = parse_report(TEST_REPORT).expect("parse report");
-        let result = verify_vcek_tcb(&report, TEST_VCEK, ProcessorGeneration::Milan);
-        assert!(
-            result.is_ok(),
-            "Milan VCEK TCB should verify: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    fn test_verify_vcek_tcb_genoa() {
-        let report = parse_report(LIVE_REPORT_V5).expect("parse report");
-        let result = verify_vcek_tcb(&report, LIVE_VCEK_GENOA, ProcessorGeneration::Genoa);
-        assert!(
-            result.is_ok(),
-            "Genoa VCEK TCB should verify: {:?}",
-            result.err()
-        );
-    }
-
-    // ---------------------------------------------------------------
-    // VLEK / ASVK tests
-    // ---------------------------------------------------------------
-
-    #[test]
-    fn test_is_vlek_vcek_detection() {
-        // Regular VCEK should not be detected as VLEK
-        assert!(!is_vlek_cert(TEST_VCEK).unwrap(), "VCEK should not be VLEK");
-        assert!(
-            !is_vlek_cert(LIVE_VCEK_GENOA).unwrap(),
-            "Genoa VCEK should not be VLEK"
-        );
-        assert!(
-            !is_vlek_cert(IMDS_VCEK).unwrap(),
-            "IMDS VCEK should not be VLEK"
-        );
-    }
 
     #[test]
     fn test_asvk_certs_parse() {
@@ -1077,112 +699,15 @@ mod tests {
         assert!(!r.passed());
     }
 
-    // ---------------------------------------------------------------
-    // Endorsement policy negative tests: VEK validity, TCB floor, and
-    // CRL revocation/freshness, with rcgen-minted certificates and CRLs
-    // (an ARK-signed CRL naming a fixture serial cannot be produced, so
-    // the CRL contract is proven against a test issuer instead).
-    // ---------------------------------------------------------------
-
-    use time::macros::datetime;
     use time::{Duration as TimeDuration, OffsetDateTime};
 
-    #[test]
-    fn a_turin_vcek_must_carry_the_fmc_spl() {
-        fn vcek(fmc: Option<u8>) -> Vec<u8> {
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-            params
-                .distinguished_name
-                .push(rcgen::DnType::CommonName, "SEV-VCEK");
-            let ext = |oid: &str, content: Vec<u8>| {
-                let arcs: Vec<u64> = oid.split('.').map(|a| a.parse().unwrap()).collect();
-                rcgen::CustomExtension::from_oid_content(&arcs, content)
-            };
-            params.custom_extensions = vec![ext(HW_ID_OID, vec![0x04, 8, 7, 7, 7, 7, 7, 7, 7, 7])];
-            for oid in [LOADER_SPL_OID, TEE_SPL_OID, SNP_SPL_OID, UCODE_SPL_OID] {
-                params.custom_extensions.push(ext(oid, vec![0x02, 1, 1]));
-            }
-            if let Some(fmc) = fmc {
-                params
-                    .custom_extensions
-                    .push(ext(FMC_SPL_OID, vec![0x02, 1, fmc]));
-            }
-            params.self_signed(&key).unwrap().der().to_vec()
-        }
-        let mut chip_id = [0u8; 64];
-        chip_id[..8].fill(7);
-        let tcb = SnpTcb {
-            bootloader: 1,
-            tee: 1,
-            snp: 1,
-            microcode: 1,
-            fmc: Some(0),
-        };
-        let turin = ProcessorGeneration::Turin;
-        assert!(check_vek_binding(&vcek(Some(0)), &chip_id, &tcb, turin).is_ok());
-        assert!(check_vek_binding(&vcek(None), &chip_id, &tcb, turin).is_err());
-    }
-
-    fn mint_leaf(serial: &[u8], not_before: OffsetDateTime, not_after: OffsetDateTime) -> Vec<u8> {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.serial_number = Some(rcgen::SerialNumber::from_slice(serial));
-        params.not_before = not_before;
-        params.not_after = not_after;
-        params.self_signed(&key).unwrap().der().to_vec()
-    }
-
-    const LEAF_SERIAL: &[u8] = &[0x01, 0x02, 0x03, 0x04];
-
-    fn now_secs() -> i64 {
+    pub(super) fn now_secs() -> i64 {
         chrono::Utc::now().timestamp()
     }
 
     pub(super) fn valid_window() -> (OffsetDateTime, OffsetDateTime) {
         let now = OffsetDateTime::now_utc();
         (now - TimeDuration::days(1), now + TimeDuration::days(1))
-    }
-
-    #[test]
-    fn test_vek_expired_rejected() {
-        let leaf = mint_leaf(
-            LEAF_SERIAL,
-            datetime!(2020-01-01 0:00 UTC),
-            datetime!(2021-01-01 0:00 UTC),
-        );
-        let in_window = datetime!(2020-06-01 0:00 UTC).unix_timestamp();
-        verify_vek_validity_period(&leaf, in_window).expect("valid inside its window");
-        let err = verify_vek_validity_period(&leaf, now_secs())
-            .expect_err("expired VEK must be rejected");
-        assert!(
-            matches!(err, AttestationError::CertChainError(_)),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn test_vek_not_yet_valid_rejected() {
-        let leaf = mint_leaf(
-            LEAF_SERIAL,
-            datetime!(2100-01-01 0:00 UTC),
-            datetime!(2101-01-01 0:00 UTC),
-        );
-        let in_window = datetime!(2100-06-01 0:00 UTC).unix_timestamp();
-        verify_vek_validity_period(&leaf, in_window).expect("valid inside its window");
-        let err =
-            verify_vek_validity_period(&leaf, now_secs()).expect_err("future VEK must be rejected");
-        assert!(
-            matches!(err, AttestationError::CertChainError(_)),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn test_vek_current_accepted() {
-        let (not_before, not_after) = valid_window();
-        let leaf = mint_leaf(LEAF_SERIAL, not_before, not_after);
-        verify_vek_validity_period(&leaf, now_secs()).expect("current VEK must pass");
     }
 
     #[tokio::test]
@@ -1229,18 +754,6 @@ mod tests {
         let r = verify(listing);
         assert_eq!(r.crl_ok, Some(false));
         assert!(!r.passed());
-    }
-
-    #[test]
-    fn test_vcek_tcb_report_mismatch_rejected() {
-        let mut report = parse_report(LIVE_REPORT_V5).expect("parse report");
-        report.reported_tcb.microcode = report.reported_tcb.microcode.wrapping_add(1);
-        let err = verify_vcek_tcb(&report, LIVE_VCEK_GENOA, ProcessorGeneration::Genoa)
-            .expect_err("VEK/report TCB disagreement must be rejected");
-        assert!(
-            matches!(err, AttestationError::TcbMismatch(_)),
-            "got: {err}"
-        );
     }
 
     #[tokio::test]
@@ -1293,22 +806,5 @@ mod tests {
             "{err}"
         );
         assert!(ctx.store().missing().is_empty());
-    }
-
-    #[test]
-    fn cn_less_cert_passes_validity_period_but_rejected_by_parsed_vek() {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        let (not_before, not_after) = valid_window();
-        params.not_before = not_before;
-        params.not_after = not_after;
-        let der = params.self_signed(&key).unwrap().der().to_vec();
-
-        verify_vek_validity_period(&der, now_secs()).unwrap();
-        assert!(matches!(
-            is_vlek_cert(&der),
-            Err(AttestationError::CertChainError(_))
-        ));
     }
 }
