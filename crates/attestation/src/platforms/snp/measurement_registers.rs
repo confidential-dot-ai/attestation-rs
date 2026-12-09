@@ -119,8 +119,8 @@ pub fn verify(
     )
 }
 
-/// Replay the event log prefix that `report_data` names and replace
-/// `report_data_match` with whether `report_data` commits to it and
+/// Replay the event log prefix that `report_data` names and set
+/// `report_data_match` to whether `report_data` commits to it and
 /// `caller_data`. Registers are compared with `expected` only when the
 /// launch digest pin also held (without the provider the commitment means
 /// nothing), and exposed only when the whole result passed.
@@ -637,6 +637,35 @@ mod tests {
         assert!(registers.registers.iter().all(|r| *r != [0; 48]));
         assert_eq!(r.measurement_registers_match, Some(true));
         assert!(r.passed());
+
+        // Host-data rules must still run in KMR mode and gate exposing registers.
+        let report_host_data = parse_report(KMR_REPORT).unwrap().host_data.to_vec();
+        let mut with_host_data = kmr_params();
+        with_host_data.host_data = Some(report_host_data.clone());
+        let r = verify_kmr_with(KMR_REPORT, KMR_EVENT_LOG, &with_host_data).await;
+        assert_eq!(r.host_data_match, Some(true));
+        assert!(r.passed() && r.measurement_registers.is_some());
+
+        with_host_data.host_data.as_mut().unwrap()[0] ^= 1;
+        let r = verify_kmr_with(KMR_REPORT, KMR_EVENT_LOG, &with_host_data).await;
+        assert_eq!(r.host_data_match, Some(false));
+        assert!(!r.passed() && r.measurement_registers.is_none());
+
+        let mut wrong_binding = kmr_params();
+        wrong_binding.host_data_binding = Some(crate::runtime_measurement::BindingPin {
+            anchor: Some(b"wrong anchor".to_vec()),
+            ..Default::default()
+        });
+        let r = verify_kmr_with(KMR_REPORT, KMR_EVENT_LOG, &wrong_binding).await;
+        assert_eq!(r.host_data_binding_match, Some(false));
+        assert!(!r.passed() && r.measurement_registers.is_none());
+
+        let mut oversize = kmr_params();
+        oversize.report_data = Some(vec![0; 65]);
+        assert!(matches!(
+            oversize.validate(),
+            Err(AttestationError::ReportDataTooLarge { max: 64 })
+        ));
 
         let mut other_caller = kmr_params();
         other_caller.report_data.as_mut().unwrap()[0] ^= 1;

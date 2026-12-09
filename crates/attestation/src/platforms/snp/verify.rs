@@ -92,10 +92,23 @@ pub struct SnpParams {
     pub host_data_binding: Option<crate::runtime_measurement::BindingPin>,
 }
 
+/// Validated `report_data` verification mode derived from [`SnpParams`].
+enum ReportDataMode<'a> {
+    Direct(Option<&'a [u8]>),
+    MeasurementRegisters {
+        caller_data: &'a [u8; 64],
+        expected: &'a [[u8; 48]],
+    },
+}
+
 impl SnpParams {
     /// Reject params that cannot be applied. Runs before any collateral is
     /// fetched, so caller misuse is never reported as a retryable error.
     pub fn validate(&self) -> Result<()> {
+        self.validate_mode().map(|_| ())
+    }
+
+    fn validate_mode(&self) -> Result<ReportDataMode<'_>> {
         if self.report_data.as_ref().is_some_and(|d| d.len() > 64) {
             return Err(AttestationError::ReportDataTooLarge { max: 64 });
         }
@@ -104,24 +117,36 @@ impl SnpParams {
                 "host_data exceeds 32 bytes".into(),
             ));
         }
-        if let Some(registers) = &self.measurement_registers {
-            if registers.len() > measurement_registers::REGISTER_COUNT
-                || self.report_data.as_ref().is_none_or(|d| d.len() != 64)
-                || self.launch_digest.is_none()
-                || self.max_vmpl != 0
-            {
-                return Err(AttestationError::InvalidParams(
-                    "measurement_registers needs at most 16 values, a 64-byte report_data, \
-                     launch_digest and VMPL 0"
-                        .into(),
-                ));
+        let mode = if let Some(expected) = &self.measurement_registers {
+            let caller_data = self.report_data.as_deref().and_then(|d| d.try_into().ok());
+            match caller_data {
+                Some(caller_data)
+                    if expected.len() <= measurement_registers::REGISTER_COUNT
+                        && self.launch_digest.is_some()
+                        && self.max_vmpl == 0 =>
+                {
+                    ReportDataMode::MeasurementRegisters {
+                        caller_data,
+                        expected,
+                    }
+                }
+                _ => {
+                    return Err(AttestationError::InvalidParams(
+                        "measurement_registers needs at most 16 values, a 64-byte report_data, \
+                         launch_digest and VMPL 0"
+                            .into(),
+                    ));
+                }
             }
-        }
+        } else {
+            ReportDataMode::Direct(self.report_data.as_deref())
+        };
         if let Some(pin) = &self.host_data_binding {
             pin.expected(PlatformType::Snp)
                 .map_err(|e| AttestationError::InvalidParams(format!("host_data_binding: {e}")))?;
         }
-        crate::utils::check_allowed_set("launch_digest", self.launch_digest.as_deref())
+        crate::utils::check_allowed_set("launch_digest", self.launch_digest.as_deref())?;
+        Ok(mode)
     }
 }
 
@@ -248,22 +273,31 @@ pub struct SnpCollateralSet {
     pub crl: AmdCrl,
 }
 
-impl SnpCollateralSet {
-    /// The collateral for `report`, which has verified against `inline`
-    /// when the evidence carries its VEK; a fetched VCEK is checked against
-    /// the report here.
-    pub(crate) async fn gather(
-        report: &AttestationReport,
+enum PreparedSnpReport {
+    VerifiedInline {
+        report: AttestationReport,
         gen: ProcessorGeneration,
-        inline: Option<Vec<u8>>,
-        store: &Store,
-        now: i64,
-    ) -> Result<(Self, Vec<CollateralUsed>)> {
-        if let Some(vek) = inline {
-            let (crl, used) = store
-                .get::<AmdCrl>(&(gen, AmdKey::of_vek(&vek)?), now)
-                .await?;
-            return Ok((Self { vek, crl }, vec![used]));
+        vek: Vec<u8>,
+        key: AmdKey,
+    },
+    NeedsVcek {
+        report: AttestationReport,
+        gen: ProcessorGeneration,
+        tcb: SnpTcb,
+    },
+}
+
+impl PreparedSnpReport {
+    fn prepare(evidence: &SnpEvidence, now: i64) -> Result<Self> {
+        let (_, report, gen) = parse_evidence(evidence)?;
+        if let Some(vek) = inline_vek(evidence)? {
+            let key = check_report(&report, &vek, gen, now)?;
+            return Ok(Self::VerifiedInline {
+                report,
+                gen,
+                vek,
+                key,
+            });
         }
         if report.chip_id.iter().all(|&b| b == 0) {
             return Err(AttestationError::CertChainError(
@@ -276,16 +310,57 @@ impl SnpCollateralSet {
                 "Turin report missing FMC TCB field".into(),
             ));
         }
-        let (vcek_id, crl_id) = ((gen, report.chip_id, tcb), (gen, AmdKey::Vcek));
-        let (vcek, crl) = futures_util::join!(
-            store.get::<Vcek>(&vcek_id, now),
-            store.get::<AmdCrl>(&crl_id, now)
-        );
-        let (vcek, vcek_used) = vcek?;
-        check_report(report, &vcek.der, gen, now)?;
-        let (crl, crl_used) = crl?;
-        let collateral = Self { vek: vcek.der, crl };
-        Ok((collateral, vec![vcek_used, crl_used]))
+        Ok(Self::NeedsVcek { report, gen, tcb })
+    }
+}
+
+impl SnpCollateralSet {
+    /// Gather SNP collateral for `evidence`, running `after_verified` only once
+    /// the report signature and VEK endorsement have passed. With an inline VEK
+    /// the callback runs concurrently with the CRL fetch; without one it runs
+    /// after VCEK verification and the CRL fetch succeed.
+    pub(crate) async fn gather_with<T, F, Fut>(
+        evidence: &SnpEvidence,
+        store: &Store,
+        now: i64,
+        after_verified: F,
+    ) -> Result<(Self, Vec<CollateralUsed>, T)>
+    where
+        F: FnOnce([u8; 48]) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
+        match PreparedSnpReport::prepare(evidence, now)? {
+            PreparedSnpReport::VerifiedInline {
+                report,
+                gen,
+                vek,
+                key,
+            } => {
+                let crl_id = (gen, key);
+                let (crl, extra) = futures_util::join!(
+                    store.get::<AmdCrl>(&crl_id, now),
+                    after_verified(report.measurement),
+                );
+                let (crl, used) = crl?;
+                Ok((Self { vek, crl }, vec![used], extra?))
+            }
+            PreparedSnpReport::NeedsVcek { report, gen, tcb } => {
+                let (vcek_id, crl_id) = ((gen, report.chip_id, tcb), (gen, AmdKey::Vcek));
+                let (vcek, crl) = futures_util::join!(
+                    store.get::<Vcek>(&vcek_id, now),
+                    store.get::<AmdCrl>(&crl_id, now),
+                );
+                let (vcek, vcek_used) = vcek?;
+                check_report(&report, &vcek.der, gen, now)?;
+                let (crl, crl_used) = crl?;
+                let extra = after_verified(report.measurement).await?;
+                Ok((
+                    Self { vek: vcek.der, crl },
+                    vec![vcek_used, crl_used],
+                    extra,
+                ))
+            }
+        }
     }
 }
 
@@ -312,8 +387,10 @@ impl Platform for Snp {
         store: &Store,
         now: i64,
     ) -> Result<(SnpCollateralSet, Vec<CollateralUsed>)> {
-        let (report, gen, inline) = genuine_report(evidence, now)?;
-        SnpCollateralSet::gather(&report, gen, inline, store, now).await
+        let (set, used, ()) =
+            SnpCollateralSet::gather_with(evidence, store, now, |_| std::future::ready(Ok(())))
+                .await?;
+        Ok((set, used))
     }
 
     fn evaluate(
@@ -322,27 +399,30 @@ impl Platform for Snp {
         collateral: &SnpCollateralSet,
         now: i64,
     ) -> Result<SnpResult> {
-        params.validate()?;
+        let mode = params.validate_mode()?;
         let (_, report, gen) = parse_evidence(evidence)?;
-        let vek = &collateral.vek;
-        check_report(&report, vek, gen, now)?;
+        let key = check_report(&report, &collateral.vek, gen, now)?;
 
-        let revoked = vek_revoked(vek, &collateral.crl, gen)?;
+        let revoked = issuer_revoked(key, &collateral.crl, gen)?;
         let mut result = evaluate_report(&report, params, Some(!revoked));
-        check_report_bindings(&mut result, &report, params)?;
-        if let Some(expected) = &params.measurement_registers {
-            let caller_data = params
-                .report_data
-                .as_deref()
-                .and_then(|d| d.try_into().ok())
-                .expect("validate: measurement_registers needs a 64-byte report_data");
-            measurement_registers::check_measurement_registers(
-                &mut result,
-                &report.report_data,
-                evidence.event_log.as_deref(),
+        // Host-data pins must run before measurement_registers gates on result.passed().
+        check_host_data_bindings(&mut result, &report, params)?;
+        match mode {
+            ReportDataMode::Direct(expected) => {
+                result.report_data_match = match_padded(expected, &report.report_data[..])?;
+            }
+            ReportDataMode::MeasurementRegisters {
                 caller_data,
                 expected,
-            )?;
+            } => {
+                measurement_registers::check_measurement_registers(
+                    &mut result,
+                    &report.report_data,
+                    evidence.event_log.as_deref(),
+                    caller_data,
+                    expected,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -387,20 +467,6 @@ pub(crate) fn supported_report(
     Ok((report, gen))
 }
 
-/// The report, its generation and the VEK it carries (if any), once the
-/// report has verified against that VEK: the checks that need no collateral.
-pub(crate) fn genuine_report(
-    evidence: &SnpEvidence,
-    now: i64,
-) -> Result<(AttestationReport, ProcessorGeneration, Option<Vec<u8>>)> {
-    let (_, report, gen) = parse_evidence(evidence)?;
-    let inline = inline_vek(evidence)?;
-    if let Some(vek) = &inline {
-        check_report(&report, vek, gen, now)?;
-    }
-    Ok((report, gen, inline))
-}
-
 /// The VEK chains to the bundled AMD roots (VLEK auto-detected), is valid at
 /// `now` and names the report's chip and TCB, and it signed the report.
 fn check_report(
@@ -408,13 +474,13 @@ fn check_report(
     vek: &[u8],
     gen: ProcessorGeneration,
     now: i64,
-) -> Result<()> {
-    verify_vek_endorsement(report, vek, gen, now)?;
-    let cert = Certificate::from_der(vek)
-        .map_err(|e| AttestationError::CertChainError(format!("VEK to sev Certificate: {e}")))?;
+) -> Result<AmdKey> {
+    let parsed = ParsedVek::parse(vek)?;
+    let cert = parsed.verify_endorsement(report, gen, now)?;
     (&cert, report)
         .verify()
-        .map_err(|e| AttestationError::SignatureVerificationFailed(format!("{e}")))
+        .map_err(|e| AttestationError::SignatureVerificationFailed(format!("{e}")))?;
+    Ok(parsed.key)
 }
 
 fn inline_vek(evidence: &SnpEvidence) -> Result<Option<Vec<u8>>> {
@@ -439,14 +505,17 @@ pub(crate) fn vek_revoked(
     crl: &AmdCrl,
     processor_gen: ProcessorGeneration,
 ) -> Result<bool> {
-    let key = AmdKey::of_vek(vek_der)?;
+    issuer_revoked(ParsedVek::parse(vek_der)?.key, crl, processor_gen)
+}
+
+fn issuer_revoked(key: AmdKey, crl: &AmdCrl, processor_gen: ProcessorGeneration) -> Result<bool> {
     if (crl.generation, crl.key) != (processor_gen, key) {
         return Err(AttestationError::CertChainError(format!(
             "collateral has the {:?} {:?} CRL, the VEK is a {processor_gen:?} {key:?}",
             crl.generation, crl.key
         )));
     }
-    let (_, issuer) = X509Certificate::from_der(vek_issuer(vek_der, processor_gen)?)
+    let (_, issuer) = X509Certificate::from_der(issuer_der(key, processor_gen))
         .map_err(|e| AttestationError::CertChainError(format!("VEK issuer x509 parse: {e}")))?;
     let (_, list) = CertificateRevocationList::from_der(&crl.der)
         .map_err(|e| AttestationError::CertChainError(format!("AMD CRL parse: {e}")))?;
@@ -459,6 +528,28 @@ pub(crate) fn vek_revoked(
     Ok(revoked)
 }
 
+fn match_padded(expected: Option<&[u8]>, actual: &[u8]) -> Result<Option<bool>> {
+    expected
+        .map(|e| {
+            let padded = crate::utils::pad_report_data(e, actual.len())?;
+            Ok::<_, AttestationError>(crate::utils::constant_time_eq(actual, &padded))
+        })
+        .transpose()
+}
+
+fn check_host_data_bindings(
+    result: &mut SnpResult,
+    report: &AttestationReport,
+    params: &SnpParams,
+) -> Result<()> {
+    result.host_data_match = match_padded(params.host_data.as_deref(), &report.host_data[..])?;
+    result.host_data_binding_match = params
+        .host_data_binding
+        .as_ref()
+        .map(|pin| pin.matches(PlatformType::Snp, &report.host_data[..]));
+    Ok(())
+}
+
 /// Compare the report's `report_data` and HOST_DATA with the params (each
 /// zero-padded, constant-time), and HOST_DATA with the anchor pin, into
 /// `result`.
@@ -467,21 +558,9 @@ pub fn check_report_bindings(
     report: &AttestationReport,
     params: &SnpParams,
 ) -> Result<()> {
-    let matches = |expected: Option<&[u8]>, actual: &[u8]| {
-        expected
-            .map(|e| {
-                let padded = crate::utils::pad_report_data(e, actual.len())?;
-                Ok::<_, AttestationError>(crate::utils::constant_time_eq(actual, &padded))
-            })
-            .transpose()
-    };
-    result.report_data_match = matches(params.report_data.as_deref(), &report.report_data[..])?;
-    result.host_data_match = matches(params.host_data.as_deref(), &report.host_data[..])?;
-    result.host_data_binding_match = params
-        .host_data_binding
-        .as_ref()
-        .map(|pin| pin.matches(PlatformType::Snp, &report.host_data[..]));
-    Ok(())
+    result.report_data_match =
+        match_padded(params.report_data.as_deref(), &report.report_data[..])?;
+    check_host_data_bindings(result, report, params)
 }
 
 /// True when every component of `tcb` is at or above `min_tcb` (including FMC
@@ -525,12 +604,7 @@ pub fn verify_report_signature(report_bytes: &[u8], vcek_der: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Verify a VEK (VCEK/VLEK) certificate's validity period (notBefore/notAfter)
-/// at `now` (Unix seconds).
-pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
-    let (_, cert) = X509Certificate::from_der(vek_der).map_err(|e| {
-        AttestationError::CertChainError(format!("VEK x509 parse for validity: {e}"))
-    })?;
+fn check_cert_validity(cert: &X509Certificate<'_>, now: i64) -> Result<()> {
     let validity = cert.validity();
     let now = crate::utils::asn1_time(now)?;
     if now < validity.not_before {
@@ -548,6 +622,15 @@ pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
     Ok(())
 }
 
+/// Verify a VEK (VCEK/VLEK) certificate's validity period (notBefore/notAfter)
+/// at `now` (Unix seconds).
+pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
+    let (_, cert) = X509Certificate::from_der(vek_der).map_err(|e| {
+        AttestationError::CertChainError(format!("VEK x509 parse for validity: {e}"))
+    })?;
+    check_cert_validity(&cert, now)
+}
+
 /// Verify the full endorsement-key policy for an inline VEK against the
 /// bundled AMD roots: the ASK/ASVK → VEK link (VLEK auto-detected from
 /// the certificate CN), the VEK validity period, and the VEK's chip-id/TCB OID
@@ -561,47 +644,183 @@ pub fn verify_vek_endorsement(
     processor_gen: ProcessorGeneration,
     now: i64,
 ) -> Result<()> {
-    // The bundled ARK and its ASK/ASVK links are checked by a test, not here.
-    let parse = |der, what| {
-        Certificate::from_der(der)
-            .map_err(|e| AttestationError::CertChainError(format!("{what} parse: {e}")))
-    };
-    let issuer = parse(vek_issuer(vek_der, processor_gen)?, "VEK issuer")?;
-    (&issuer, &parse(vek_der, "VEK")?)
-        .verify()
-        .map_err(|e| AttestationError::CertChainError(format!("VEK signature: {e}")))?;
-    verify_vek_validity_period(vek_der, now)?;
-    verify_vcek_tcb(report, vek_der, processor_gen)?;
-    Ok(())
+    ParsedVek::parse(vek_der)?
+        .verify_endorsement(report, processor_gen, now)
+        .map(|_| ())
 }
 
-/// The bundled AMD intermediate that issues `vek_der`: the ASVK for a VLEK
-/// (ARK → ASVK → VLEK), the ASK for a VCEK (ARK → ASK → VCEK).
-fn vek_issuer(vek_der: &[u8], processor_gen: ProcessorGeneration) -> Result<&'static [u8]> {
-    Ok(if is_vlek_cert(vek_der)? {
-        super::certs::get_asvk(processor_gen)
-    } else {
-        super::certs::get_ask(processor_gen)
-    })
+fn issuer_der(key: AmdKey, processor_gen: ProcessorGeneration) -> &'static [u8] {
+    match key {
+        AmdKey::Vcek => super::certs::get_ask(processor_gen),
+        AmdKey::Vlek => super::certs::get_asvk(processor_gen),
+    }
+}
+
+/// Parsed AMD VEK (VCEK or VLEK) with its X.509 certificate and key kind resolved once.
+struct ParsedVek<'a> {
+    der: &'a [u8],
+    cert: X509Certificate<'a>,
+    key: AmdKey,
+}
+
+impl<'a> ParsedVek<'a> {
+    fn parse(der: &'a [u8]) -> Result<Self> {
+        let (_, cert) = X509Certificate::from_der(der)
+            .map_err(|e| AttestationError::CertChainError(format!("VEK x509 parse: {e}")))?;
+        let cn = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .ok_or_else(|| {
+                AttestationError::CertChainError("VEK certificate has no Common Name".to_string())
+            })?
+            .as_str()
+            .map_err(|e| {
+                AttestationError::CertChainError(format!("VEK Common Name is not valid UTF-8: {e}"))
+            })?;
+        let key = if cn.contains("VLEK") {
+            AmdKey::Vlek
+        } else {
+            AmdKey::Vcek
+        };
+        Ok(Self { der, cert, key })
+    }
+
+    fn verify_endorsement(
+        &self,
+        report: &AttestationReport,
+        processor_gen: ProcessorGeneration,
+        now: i64,
+    ) -> Result<Certificate> {
+        // The bundled ARK and its ASK/ASVK links are checked by a test, not here.
+        let parse = |der, what| {
+            Certificate::from_der(der)
+                .map_err(|e| AttestationError::CertChainError(format!("{what} parse: {e}")))
+        };
+        let issuer = parse(issuer_der(self.key, processor_gen), "VEK issuer")?;
+        let vek = parse(self.der, "VEK")?;
+        (&issuer, &vek)
+            .verify()
+            .map_err(|e| AttestationError::CertChainError(format!("VEK signature: {e}")))?;
+        check_cert_validity(&self.cert, now)?;
+        self.check_binding(
+            &report.chip_id,
+            &snp_tcb(&report.reported_tcb),
+            processor_gen,
+        )?;
+        Ok(vek)
+    }
+
+    fn check_binding(
+        &self,
+        chip_id: &[u8; 64],
+        tcb: &SnpTcb,
+        processor_gen: ProcessorGeneration,
+    ) -> Result<()> {
+        if self.key == AmdKey::Vcek {
+            let ext = self
+                .cert
+                .extensions()
+                .iter()
+                .find(|e| e.oid.to_string() == HW_ID_OID)
+                .ok_or_else(|| {
+                    AttestationError::TcbMismatch(
+                        "VCEK missing required HW_ID OID extension".to_string(),
+                    )
+                })?;
+            let chip_id_bytes = get_oid_octets(ext.value).ok_or_else(|| {
+                AttestationError::TcbMismatch("VCEK HW_ID OID has unparseable value".to_string())
+            })?;
+            let report_chip_id = &chip_id[..];
+            let prefix_len = chip_id_bytes.len();
+
+            let ok = if processor_gen == ProcessorGeneration::Turin {
+                // Turin's VCEK HW_ID is shorter than the report's 64-byte chip_id
+                // field (8 meaningful bytes + 56 zero pad). Compare the meaningful
+                // prefix in constant time and confirm the remainder is zero.
+                const MIN_CHIP_ID_LEN: usize = 8;
+                prefix_len >= MIN_CHIP_ID_LEN
+                    && prefix_len <= report_chip_id.len()
+                    && crate::utils::constant_time_eq(chip_id_bytes, &report_chip_id[..prefix_len])
+                    && report_chip_id[prefix_len..].iter().all(|b| *b == 0)
+            } else {
+                // Milan/Genoa: require full 64-byte chip_id equality. No short path.
+                prefix_len == report_chip_id.len()
+                    && crate::utils::constant_time_eq(chip_id_bytes, report_chip_id)
+            };
+            if !ok {
+                return Err(AttestationError::TcbMismatch(
+                    "VCEK chip_id does not match report chip_id".to_string(),
+                ));
+            }
+        }
+
+        let key_name = match self.key {
+            AmdKey::Vcek => "VCEK",
+            AmdKey::Vlek => "VLEK",
+        };
+        let checks: &[(&str, u8, &str)] = &[
+            (LOADER_SPL_OID, tcb.bootloader, "bootloader"),
+            (TEE_SPL_OID, tcb.tee, "tee"),
+            (SNP_SPL_OID, tcb.snp, "snp"),
+            (UCODE_SPL_OID, tcb.microcode, "microcode"),
+        ];
+
+        for &(oid_str, expected, name) in checks {
+            let ext = self
+                .cert
+                .extensions()
+                .iter()
+                .find(|e| e.oid.to_string() == oid_str)
+                .ok_or_else(|| {
+                    AttestationError::TcbMismatch(format!(
+                        "{key_name} missing required OID extension: {name}"
+                    ))
+                })?;
+            let cert_val = get_oid_int(ext.value).ok_or_else(|| {
+                AttestationError::TcbMismatch(format!(
+                    "{key_name} {name} OID has unparseable value"
+                ))
+            })?;
+            if cert_val != expected {
+                return Err(AttestationError::TcbMismatch(format!(
+                    "{key_name} {name} SPL {cert_val} does not match report {expected}"
+                )));
+            }
+        }
+
+        if let Some(fmc_expected) = tcb.fmc {
+            if let Some(ext) = self
+                .cert
+                .extensions()
+                .iter()
+                .find(|e| e.oid.to_string() == FMC_SPL_OID)
+            {
+                let cert_val = get_oid_int(ext.value).ok_or_else(|| {
+                    AttestationError::TcbMismatch(format!(
+                        "{key_name} FMC OID has unparseable value"
+                    ))
+                })?;
+                if cert_val != fmc_expected {
+                    return Err(AttestationError::TcbMismatch(format!(
+                        "{key_name} fmc SPL {cert_val} does not match report {fmc_expected}"
+                    )));
+                }
+            } else if fmc_expected != 0 || processor_gen == ProcessorGeneration::Turin {
+                return Err(AttestationError::TcbMismatch(format!(
+                    "report FMC SPL is {fmc_expected} but {key_name} certificate lacks FMC OID extension"
+                )));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Check if a VEK certificate is a VLEK (versioned loaded endorsement key)
 /// by examining its Common Name.
 pub(crate) fn is_vlek_cert(vek_der: &[u8]) -> Result<bool> {
-    let (_, cert) = X509Certificate::from_der(vek_der)
-        .map_err(|e| AttestationError::CertChainError(format!("VEK x509 parse: {e}")))?;
-    let cn = cert
-        .subject()
-        .iter_common_name()
-        .next()
-        .ok_or_else(|| {
-            AttestationError::CertChainError("VEK certificate has no Common Name".to_string())
-        })?
-        .as_str()
-        .map_err(|e| {
-            AttestationError::CertChainError(format!("VEK Common Name is not valid UTF-8: {e}"))
-        })?;
-    Ok(cn.contains("VLEK"))
+    Ok(ParsedVek::parse(vek_der)?.key == AmdKey::Vlek)
 }
 
 // --- VCEK OID cross-validation ---
@@ -665,114 +884,7 @@ pub fn check_vek_binding(
     tcb: &SnpTcb,
     processor_gen: ProcessorGeneration,
 ) -> Result<()> {
-    let (_, cert) = X509Certificate::from_der(vcek_der)
-        .map_err(|e| AttestationError::CertChainError(format!("VCEK x509 parse: {e}")))?;
-
-    // Check common name to determine if this is VCEK or VLEK
-    let cn = cert
-        .subject()
-        .iter_common_name()
-        .next()
-        .ok_or_else(|| {
-            AttestationError::CertChainError("VCEK certificate has no Common Name".to_string())
-        })?
-        .as_str()
-        .map_err(|e| {
-            AttestationError::CertChainError(format!("VCEK Common Name is not valid UTF-8: {e}"))
-        })?;
-
-    let is_vcek = !cn.contains("VLEK");
-
-    // Validate chip_id only for VCEK (not VLEK)
-    if is_vcek {
-        let ext = cert
-            .extensions()
-            .iter()
-            .find(|e| e.oid.to_string() == HW_ID_OID)
-            .ok_or_else(|| {
-                AttestationError::TcbMismatch(
-                    "VCEK missing required HW_ID OID extension".to_string(),
-                )
-            })?;
-        let chip_id_bytes = get_oid_octets(ext.value).ok_or_else(|| {
-            AttestationError::TcbMismatch("VCEK HW_ID OID has unparseable value".to_string())
-        })?;
-        let report_chip_id = &chip_id[..];
-        let prefix_len = chip_id_bytes.len();
-
-        let ok = if processor_gen == ProcessorGeneration::Turin {
-            // Turin's VCEK HW_ID is shorter than the report's 64-byte chip_id
-            // field (8 meaningful bytes + 56 zero pad). Compare the meaningful
-            // prefix in constant time and confirm the remainder is zero.
-            // Minimum 8 bytes: the smallest known AMD HW_ID (Turin).
-            const MIN_CHIP_ID_LEN: usize = 8;
-            prefix_len >= MIN_CHIP_ID_LEN
-                && prefix_len <= report_chip_id.len()
-                && crate::utils::constant_time_eq(chip_id_bytes, &report_chip_id[..prefix_len])
-                && report_chip_id[prefix_len..].iter().all(|b| *b == 0)
-        } else {
-            // Milan/Genoa: require full 64-byte chip_id equality. No short path.
-            prefix_len == report_chip_id.len()
-                && crate::utils::constant_time_eq(chip_id_bytes, report_chip_id)
-        };
-        if !ok {
-            return Err(AttestationError::TcbMismatch(
-                "VCEK chip_id does not match report chip_id".to_string(),
-            ));
-        }
-    }
-
-    // Validate TCB SPL values (exact equality)
-    let checks: &[(&str, u8, &str)] = &[
-        (LOADER_SPL_OID, tcb.bootloader, "bootloader"),
-        (TEE_SPL_OID, tcb.tee, "tee"),
-        (SNP_SPL_OID, tcb.snp, "snp"),
-        (UCODE_SPL_OID, tcb.microcode, "microcode"),
-    ];
-
-    for &(oid_str, expected, name) in checks {
-        let ext = cert
-            .extensions()
-            .iter()
-            .find(|e| e.oid.to_string() == oid_str)
-            .ok_or_else(|| {
-                AttestationError::TcbMismatch(format!(
-                    "VCEK missing required OID extension: {name}"
-                ))
-            })?;
-        let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-            AttestationError::TcbMismatch(format!("VCEK {name} OID has unparseable value"))
-        })?;
-        if cert_val != expected {
-            return Err(AttestationError::TcbMismatch(format!(
-                "VCEK {name} SPL {cert_val} does not match report {expected}"
-            )));
-        }
-    }
-
-    // Turin processors have an additional FMC SPL OID
-    if let Some(fmc_expected) = tcb.fmc {
-        if let Some(ext) = cert
-            .extensions()
-            .iter()
-            .find(|e| e.oid.to_string() == FMC_SPL_OID)
-        {
-            let cert_val = get_oid_int(ext.value).ok_or_else(|| {
-                AttestationError::TcbMismatch("VCEK FMC OID has unparseable value".to_string())
-            })?;
-            if cert_val != fmc_expected {
-                return Err(AttestationError::TcbMismatch(format!(
-                    "VCEK fmc SPL {cert_val} does not match report {fmc_expected}"
-                )));
-            }
-        } else if fmc_expected != 0 || processor_gen == ProcessorGeneration::Turin {
-            return Err(AttestationError::TcbMismatch(format!(
-                "report FMC SPL is {fmc_expected} but VCEK certificate lacks FMC OID extension"
-            )));
-        }
-    }
-
-    Ok(())
+    ParsedVek::parse(vcek_der)?.check_binding(chip_id, tcb, processor_gen)
 }
 
 /// Extract the TBSCertList raw DER bytes from a CRL DER blob.
@@ -1755,5 +1867,62 @@ mod tests {
         let r = verify(&params).await.unwrap();
         assert_eq!(r.launch_digest_match, Some(false));
         assert!(!r.passed());
+    }
+
+    #[tokio::test]
+    async fn gather_rejects_masked_chip_id_and_turin_without_fmc_before_store_lookup() {
+        // Masked CHIP_ID with no inline VEK is rejected without querying the store.
+        let mut masked_bytes = LIVE_REPORT_V5.to_vec();
+        masked_bytes[0x1a0..0x1e0].fill(0);
+        let masked = SnpEvidence {
+            attestation_report: BASE64.encode(masked_bytes),
+            cert_chain: None,
+            event_log: None,
+        };
+        let ctx = crate::context::Context::held([]);
+        let err = Snp::gather(&masked, ctx.store(), testing::NOW)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, AttestationError::CertChainError(_)), "{err}");
+        assert!(ctx.store().missing().is_empty());
+
+        // Turin v3 report (no FMC TCB field) with no inline VEK fails before lookup.
+        let mut turin_v3 = LIVE_REPORT_V5.to_vec();
+        turin_v3[0..4].copy_from_slice(&3u32.to_le_bytes()); // version = 3 (no FMC)
+        turin_v3[0x188] = 0x1A; // cpuid_fam_id = Turin
+        turin_v3[0x189] = 0x01; // cpuid_mod_id = Turin
+        let turin = SnpEvidence {
+            attestation_report: BASE64.encode(turin_v3),
+            cert_chain: None,
+            event_log: None,
+        };
+        let ctx = crate::context::Context::held([]);
+        let err = Snp::gather(&turin, ctx.store(), testing::NOW)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, AttestationError::QuoteParseFailed(_)),
+            "{err}"
+        );
+        assert!(ctx.store().missing().is_empty());
+    }
+
+    #[test]
+    fn cn_less_cert_passes_validity_period_but_rejected_by_parsed_vek() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let (not_before, not_after) = valid_window();
+        params.not_before = not_before;
+        params.not_after = not_after;
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+
+        verify_vek_validity_period(&der, now_secs()).unwrap();
+        assert!(matches!(
+            is_vlek_cert(&der),
+            Err(AttestationError::CertChainError(_))
+        ));
     }
 }
