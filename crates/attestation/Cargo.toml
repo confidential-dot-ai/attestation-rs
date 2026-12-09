@@ -49,7 +49,7 @@ az-tdx-attest = ["attest", "az-tdx"] # Compatibility alias; use `attest` + `az-t
 base64 = "0.22"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
