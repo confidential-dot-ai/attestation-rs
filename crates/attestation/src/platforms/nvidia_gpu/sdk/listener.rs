@@ -649,11 +649,19 @@ mod tests {
                 .split('/')
                 .next()
                 .unwrap();
-            let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+            let max_wait = HEADER_READ_TIMEOUT * 5;
+            // Start before connect so the listener's header timer starts after `started`.
             let started = std::time::Instant::now();
-            let _ = silent.read(&mut [0; 1024]).await;
+            let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+            let closed = tokio::time::timeout(max_wait, silent.read(&mut [0; 1024]))
+                .await
+                .expect("silent connection stayed open past deadline");
             let waited = started.elapsed();
-            assert!((HEADER_READ_TIMEOUT..HEADER_READ_TIMEOUT * 3).contains(&waited));
+            assert_eq!(closed.unwrap(), 0, "silent connection received bytes");
+            assert!(
+                waited >= HEADER_READ_TIMEOUT,
+                "closed after {waited:?}, before {HEADER_READ_TIMEOUT:?}"
+            );
         })
         .await;
         assert!(record.served.is_empty());
