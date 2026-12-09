@@ -1,8 +1,8 @@
+mod crl;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use der::{Decode, Reader};
-use signature::Verifier as _;
-use spki::DecodePublicKey;
-use x509_parser::prelude::{CertificateRevocationList, FromDer as X509FromDer, X509Certificate};
+use der::Decode;
+use x509_parser::prelude::{FromDer as X509FromDer, X509Certificate};
 
 use sev::certs::snp::{Certificate, Chain, Verifiable};
 use sev::firmware::guest::AttestationReport;
@@ -16,12 +16,8 @@ use crate::platform::Platform;
 use crate::types::{Claims, PlatformType, ProcessorGeneration, SnpTcb};
 use crate::utils::b64;
 
-// OID constants for CRL signature algorithm identification.
-// x509-parser's verify_signature does not support OID_RSA_PSS (rsaPSS with parameters),
-// which Milan ARK uses for CRL signing. We dispatch on OID and verify with the `rsa`
-// and `p384` crates directly.
-const OID_RSA_PSS: &str = "1.2.840.113549.1.1.10";
-const OID_ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+use crl::issuer_revoked;
+pub(crate) use crl::{vek_revoked, verify_crl_signature};
 
 use super::claims::extract_claims;
 use super::evidence::SnpEvidence;
@@ -273,18 +269,70 @@ pub struct SnpCollateralSet {
     pub crl: AmdCrl,
 }
 
+struct VerifiedInlineReport {
+    measurement: [u8; 48],
+    gen: ProcessorGeneration,
+    vek: Vec<u8>,
+    key: AmdKey,
+}
+
+impl VerifiedInlineReport {
+    async fn gather_crl_with<T, F, Fut>(
+        self,
+        store: &Store,
+        now: i64,
+        after_verified: F,
+    ) -> Result<(SnpCollateralSet, Vec<CollateralUsed>, T)>
+    where
+        F: FnOnce([u8; 48]) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
+        let crl_id = (self.gen, self.key);
+        let (crl, extra) = futures_util::join!(
+            store.get::<AmdCrl>(&crl_id, now),
+            after_verified(self.measurement),
+        );
+        let (crl, used) = crl?;
+        let collateral = SnpCollateralSet { vek: self.vek, crl };
+        Ok((collateral, vec![used], extra?))
+    }
+}
+
+struct UnverifiedReport {
+    report: AttestationReport,
+    gen: ProcessorGeneration,
+    tcb: SnpTcb,
+}
+
+impl UnverifiedReport {
+    async fn fetch_vcek_and_verify<T, F, Fut>(
+        self,
+        store: &Store,
+        now: i64,
+        after_verified: F,
+    ) -> Result<(SnpCollateralSet, Vec<CollateralUsed>, T)>
+    where
+        F: FnOnce([u8; 48]) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
+        let vcek_id = (self.gen, self.report.chip_id, self.tcb);
+        let crl_id = (self.gen, AmdKey::Vcek);
+        let (vcek, crl) = futures_util::join!(
+            store.get::<Vcek>(&vcek_id, now),
+            store.get::<AmdCrl>(&crl_id, now),
+        );
+        let (vcek, vcek_used) = vcek?;
+        check_report(&self.report, &vcek.der, self.gen, now)?;
+        let (crl, crl_used) = crl?;
+        let extra = after_verified(self.report.measurement).await?;
+        let collateral = SnpCollateralSet { vek: vcek.der, crl };
+        Ok((collateral, vec![vcek_used, crl_used], extra))
+    }
+}
+
 enum PreparedSnpReport {
-    VerifiedInline {
-        report: AttestationReport,
-        gen: ProcessorGeneration,
-        vek: Vec<u8>,
-        key: AmdKey,
-    },
-    NeedsVcek {
-        report: AttestationReport,
-        gen: ProcessorGeneration,
-        tcb: SnpTcb,
-    },
+    VerifiedInline(VerifiedInlineReport),
+    NeedsVcek(Box<UnverifiedReport>),
 }
 
 impl PreparedSnpReport {
@@ -292,12 +340,12 @@ impl PreparedSnpReport {
         let (_, report, gen) = parse_evidence(evidence)?;
         if let Some(vek) = inline_vek(evidence)? {
             let key = check_report(&report, &vek, gen, now)?;
-            return Ok(Self::VerifiedInline {
-                report,
+            return Ok(Self::VerifiedInline(VerifiedInlineReport {
+                measurement: report.measurement,
                 gen,
                 vek,
                 key,
-            });
+            }));
         }
         if report.chip_id.iter().all(|&b| b == 0) {
             return Err(AttestationError::CertChainError(
@@ -310,7 +358,11 @@ impl PreparedSnpReport {
                 "Turin report missing FMC TCB field".into(),
             ));
         }
-        Ok(Self::NeedsVcek { report, gen, tcb })
+        Ok(Self::NeedsVcek(Box::new(UnverifiedReport {
+            report,
+            gen,
+            tcb,
+        })))
     }
 }
 
@@ -330,35 +382,13 @@ impl SnpCollateralSet {
         Fut: std::future::Future<Output = Result<T>> + Send,
     {
         match PreparedSnpReport::prepare(evidence, now)? {
-            PreparedSnpReport::VerifiedInline {
-                report,
-                gen,
-                vek,
-                key,
-            } => {
-                let crl_id = (gen, key);
-                let (crl, extra) = futures_util::join!(
-                    store.get::<AmdCrl>(&crl_id, now),
-                    after_verified(report.measurement),
-                );
-                let (crl, used) = crl?;
-                Ok((Self { vek, crl }, vec![used], extra?))
+            PreparedSnpReport::VerifiedInline(verified) => {
+                verified.gather_crl_with(store, now, after_verified).await
             }
-            PreparedSnpReport::NeedsVcek { report, gen, tcb } => {
-                let (vcek_id, crl_id) = ((gen, report.chip_id, tcb), (gen, AmdKey::Vcek));
-                let (vcek, crl) = futures_util::join!(
-                    store.get::<Vcek>(&vcek_id, now),
-                    store.get::<AmdCrl>(&crl_id, now),
-                );
-                let (vcek, vcek_used) = vcek?;
-                check_report(&report, &vcek.der, gen, now)?;
-                let (crl, crl_used) = crl?;
-                let extra = after_verified(report.measurement).await?;
-                Ok((
-                    Self { vek: vcek.der, crl },
-                    vec![vcek_used, crl_used],
-                    extra,
-                ))
+            PreparedSnpReport::NeedsVcek(unverified) => {
+                unverified
+                    .fetch_vcek_and_verify(store, now, after_verified)
+                    .await
             }
         }
     }
@@ -493,39 +523,6 @@ fn inline_vek(evidence: &SnpEvidence) -> Result<Option<Vec<u8>>> {
                 .map_err(|e| AttestationError::CertChainError(format!("VCEK base64: {e}")))
         })
         .transpose()
-}
-
-/// Whether `crl` revokes the AMD certificate that issued `vek_der` (its ASK,
-/// or ASVK for a VLEK). AMD CRLs are signed by the ARK and list the
-/// ARK-issued ASKs and ASVKs; every VEK carries serial 0, so the entry that
-/// can revoke a VEK is its issuer's. The CRL's signature was checked when it
-/// was stored; here it must be the one for this VEK.
-pub(crate) fn vek_revoked(
-    vek_der: &[u8],
-    crl: &AmdCrl,
-    processor_gen: ProcessorGeneration,
-) -> Result<bool> {
-    issuer_revoked(ParsedVek::parse(vek_der)?.key, crl, processor_gen)
-}
-
-fn issuer_revoked(key: AmdKey, crl: &AmdCrl, processor_gen: ProcessorGeneration) -> Result<bool> {
-    if (crl.generation, crl.key) != (processor_gen, key) {
-        return Err(AttestationError::CertChainError(format!(
-            "collateral has the {:?} {:?} CRL, the VEK is a {processor_gen:?} {key:?}",
-            crl.generation, crl.key
-        )));
-    }
-    let (_, issuer) = X509Certificate::from_der(issuer_der(key, processor_gen))
-        .map_err(|e| AttestationError::CertChainError(format!("VEK issuer x509 parse: {e}")))?;
-    let (_, list) = CertificateRevocationList::from_der(&crl.der)
-        .map_err(|e| AttestationError::CertChainError(format!("AMD CRL parse: {e}")))?;
-    let revoked = list
-        .iter_revoked_certificates()
-        .any(|r| r.raw_serial() == issuer.raw_serial());
-    if revoked {
-        log::warn!("{} is listed in the AMD CRL", issuer.subject());
-    }
-    Ok(revoked)
 }
 
 fn match_padded(expected: Option<&[u8]>, actual: &[u8]) -> Result<Option<bool>> {
@@ -887,101 +884,6 @@ pub fn check_vek_binding(
     ParsedVek::parse(vcek_der)?.check_binding(chip_id, tcb, processor_gen)
 }
 
-/// Extract the TBSCertList raw DER bytes from a CRL DER blob.
-///
-/// A CRL in DER is: SEQUENCE { TBSCertList, signatureAlgorithm, signatureValue }
-/// The signed data is the raw DER encoding of the first element (TBSCertList).
-///
-/// Uses the `der` crate for ASN.1 parsing instead of hand-rolling DER decoding.
-/// x509-parser's `TbsCertList` does not expose raw bytes publicly.
-fn extract_tbs_from_crl_der(crl_der: &[u8]) -> Result<&[u8]> {
-    let mut reader = der::SliceReader::new(crl_der)
-        .map_err(|e| AttestationError::CertChainError(format!("CRL DER: {e}")))?;
-    // Skip past the outer SEQUENCE tag+length to reach its content
-    let header = der::Header::decode(&mut reader)
-        .map_err(|e| AttestationError::CertChainError(format!("CRL DER header: {e}")))?;
-    header
-        .tag
-        .assert_eq(der::Tag::Sequence)
-        .map_err(|e| AttestationError::CertChainError(format!("CRL: expected SEQUENCE: {e}")))?;
-    // First element inside the SEQUENCE is TBSCertList
-    reader
-        .tlv_bytes()
-        .map_err(|e| AttestationError::CertChainError(format!("CRL TBS extract: {e}")))
-}
-
-/// Verify a CRL signature against the issuing CA certificate.
-///
-/// Supports:
-/// - RSA-PSS SHA-384 (Milan ASK, RSA 4096)
-/// - ECDSA P-384 SHA-384 (Genoa/Turin ASK)
-// INVARIANT CLASS: Correctness
-// INVARIANT: CRL must be signed by the issuing CA. No shortcuts.
-pub(crate) fn verify_crl_signature(
-    crl: &CertificateRevocationList,
-    crl_der: &[u8],
-    issuer_cert: &X509Certificate,
-) -> Result<()> {
-    // The outer algorithm is not signed; it must repeat the signed one.
-    if crl.signature_algorithm != crl.tbs_cert_list.signature {
-        return Err(AttestationError::CertChainError(
-            "CRL signature algorithm differs from the signed one".into(),
-        ));
-    }
-    let sig_alg_oid = crl.signature_algorithm.algorithm.to_string();
-    let tbs_der = extract_tbs_from_crl_der(crl_der)?;
-    let sig_value = crl.signature_value.as_ref();
-
-    match sig_alg_oid.as_str() {
-        OID_RSA_PSS => {
-            // Milan ASK uses RSA 4096 with PSS SHA-384
-            let spki_der = issuer_cert.public_key().raw;
-            let rsa_pub = rsa::RsaPublicKey::from_public_key_der(spki_der).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL issuer RSA key parse: {e}"))
-            })?;
-            // ALGORITHM: RSA-PSS SHA-384 verification. The AMD Milan ARK signs
-            // CRLs with RSASSA-PSS using SHA-384 as both hash and MGF1 hash,
-            // salt length = hash length (48 bytes).
-            let verifying_key = rsa::pss::VerifyingKey::<sha2::Sha384>::new(rsa_pub);
-            let sig = rsa::pss::Signature::try_from(sig_value).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL RSA-PSS signature parse: {e}"))
-            })?;
-            verifying_key.verify(tbs_der, &sig).map_err(|e| {
-                AttestationError::CertChainError(format!(
-                    "CRL RSA-PSS signature verification failed: {e}"
-                ))
-            })?;
-        }
-        OID_ECDSA_WITH_SHA384 => {
-            // Genoa/Turin ASK uses ECDSA P-384
-            let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(
-                &issuer_cert.public_key().subject_public_key.data,
-            )
-            .or_else(|_| {
-                p384::ecdsa::VerifyingKey::from_public_key_der(issuer_cert.public_key().raw)
-            })
-            .map_err(|e| {
-                AttestationError::CertChainError(format!("CRL issuer ECDSA key parse: {e}"))
-            })?;
-            let sig = p384::ecdsa::DerSignature::from_bytes(sig_value).map_err(|e| {
-                AttestationError::CertChainError(format!("CRL ECDSA signature parse: {e}"))
-            })?;
-            verifying_key.verify(tbs_der, &sig).map_err(|e| {
-                AttestationError::CertChainError(format!(
-                    "CRL ECDSA signature verification failed: {e}"
-                ))
-            })?;
-        }
-        _ => {
-            return Err(AttestationError::CertChainError(format!(
-                "unsupported CRL signature algorithm OID: {sig_alg_oid}"
-            )));
-        }
-    }
-
-    Ok(())
-}
-
 /// Parse an SNP attestation report from raw bytes using the sev crate.
 pub fn parse_report(report_bytes: &[u8]) -> Result<AttestationReport> {
     AttestationReport::from_bytes(report_bytes)
@@ -990,27 +892,31 @@ pub fn parse_report(report_bytes: &[u8]) -> Result<AttestationReport> {
 
 #[cfg(test)]
 mod tests {
+    use super::crl::{genoa_crl, mint_crl, mint_issuer};
     use super::*;
     use crate::testing;
     use der::Decode;
 
     // Load real test fixtures at compile time
-    const TEST_REPORT: &[u8] = include_bytes!("../../../test_data/snp/test-report.bin");
-    const TEST_VCEK: &[u8] = include_bytes!("../../../test_data/snp/test-vcek.der");
+    const TEST_REPORT: &[u8] = include_bytes!("../../../../test_data/snp/test-report.bin");
+    const TEST_VCEK: &[u8] = include_bytes!("../../../../test_data/snp/test-vcek.der");
 
     // Live Genoa v5 fixtures captured from this machine
-    const LIVE_REPORT_V5: &[u8] = include_bytes!("../../../test_data/snp/live-report-v5-genoa.bin");
-    const LIVE_VCEK_GENOA: &[u8] = include_bytes!("../../../test_data/snp/live-vcek-genoa.der");
-    const TEST_VLEK_REPORT: &[u8] = include_bytes!("../../../test_data/snp/test-vlek-report.bin");
+    const LIVE_REPORT_V5: &[u8] =
+        include_bytes!("../../../../test_data/snp/live-report-v5-genoa.bin");
+    pub(super) const LIVE_VCEK_GENOA: &[u8] =
+        include_bytes!("../../../../test_data/snp/live-vcek-genoa.der");
+    const TEST_VLEK_REPORT: &[u8] =
+        include_bytes!("../../../../test_data/snp/test-vlek-report.bin");
     const TEST_VCEK_INVALID_LEGACY: &[u8] =
-        include_bytes!("../../../test_data/snp/test-vcek-invalid-legacy.der");
+        include_bytes!("../../../../test_data/snp/test-vcek-invalid-legacy.der");
     const TEST_VCEK_INVALID_NEW: &[u8] =
-        include_bytes!("../../../test_data/snp/test-vcek-invalid-new.der");
+        include_bytes!("../../../../test_data/snp/test-vcek-invalid-new.der");
 
     // Azure IMDS real certificates (Milan)
-    const IMDS_VCEK: &[u8] = include_bytes!("../../../test_data/az_snp/imds-vcek.der");
-    const IMDS_ASK: &[u8] = include_bytes!("../../../test_data/az_snp/imds-chain-0.der");
-    const IMDS_ARK: &[u8] = include_bytes!("../../../test_data/az_snp/imds-chain-1.der");
+    const IMDS_VCEK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-vcek.der");
+    const IMDS_ASK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-chain-0.der");
+    const IMDS_ARK: &[u8] = include_bytes!("../../../../test_data/az_snp/imds-chain-1.der");
 
     #[test]
     fn test_parse_report_fields() {
@@ -1501,16 +1407,6 @@ mod tests {
         assert!(check_vek_binding(&vcek(None), &chip_id, &tcb, turin).is_err());
     }
 
-    fn mint_issuer(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, cn);
-        (params.self_signed(&key).unwrap(), key)
-    }
-
     fn mint_leaf(serial: &[u8], not_before: OffsetDateTime, not_after: OffsetDateTime) -> Vec<u8> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1520,43 +1416,13 @@ mod tests {
         params.self_signed(&key).unwrap().der().to_vec()
     }
 
-    fn mint_crl(
-        issuer: &(rcgen::Certificate, rcgen::KeyPair),
-        revoked_serial: Option<&[u8]>,
-        this_update: OffsetDateTime,
-        next_update: OffsetDateTime,
-    ) -> Vec<u8> {
-        let params = rcgen::CertificateRevocationListParams {
-            this_update,
-            next_update,
-            crl_number: rcgen::SerialNumber::from(1234u64),
-            issuing_distribution_point: None,
-            revoked_certs: revoked_serial
-                .map(|serial| {
-                    vec![rcgen::RevokedCertParams {
-                        serial_number: rcgen::SerialNumber::from_slice(serial),
-                        revocation_time: this_update,
-                        reason_code: None,
-                        invalidity_date: None,
-                    }]
-                })
-                .unwrap_or_default(),
-            key_identifier_method: rcgen::KeyIdMethod::Sha256,
-        };
-        params
-            .signed_by(&issuer.0, &issuer.1)
-            .unwrap()
-            .der()
-            .to_vec()
-    }
-
     const LEAF_SERIAL: &[u8] = &[0x01, 0x02, 0x03, 0x04];
 
     fn now_secs() -> i64 {
         chrono::Utc::now().timestamp()
     }
 
-    fn valid_window() -> (OffsetDateTime, OffsetDateTime) {
+    pub(super) fn valid_window() -> (OffsetDateTime, OffsetDateTime) {
         let now = OffsetDateTime::now_utc();
         (now - TimeDuration::days(1), now + TimeDuration::days(1))
     }
@@ -1600,36 +1466,6 @@ mod tests {
         let (not_before, not_after) = valid_window();
         let leaf = mint_leaf(LEAF_SERIAL, not_before, not_after);
         verify_vek_validity_period(&leaf, now_secs()).expect("current VEK must pass");
-    }
-
-    fn genoa_crl(der: Vec<u8>) -> AmdCrl {
-        AmdCrl {
-            der,
-            generation: ProcessorGeneration::Genoa,
-            key: AmdKey::Vcek,
-            this_update: 0,
-            next_update: 0,
-            number: None,
-        }
-    }
-
-    #[test]
-    fn a_crl_listing_the_veks_ask_revokes_it() {
-        // AMD CRLs list ASK/ASVK serials; a VEK is revoked through its issuer.
-        let ask = super::super::certs::get_ask(ProcessorGeneration::Genoa);
-        let (_, ask_cert) = X509Certificate::from_der(ask).unwrap();
-        let issuer = mint_issuer("TEST-ARK");
-        let (this_update, next_update) = valid_window();
-        let listing = mint_crl(
-            &issuer,
-            Some(ask_cert.raw_serial()),
-            this_update,
-            next_update,
-        );
-        let gen = ProcessorGeneration::Genoa;
-        assert!(vek_revoked(LIVE_VCEK_GENOA, &genoa_crl(listing), gen).unwrap());
-        let amd = testing::raw("2026-10-14/amd_crl_genoa.der", None).0;
-        assert!(!vek_revoked(LIVE_VCEK_GENOA, &genoa_crl(amd), gen).unwrap());
     }
 
     #[tokio::test]
@@ -1676,16 +1512,6 @@ mod tests {
         let r = verify(listing);
         assert_eq!(r.crl_ok, Some(false));
         assert!(!r.passed());
-    }
-
-    #[test]
-    fn a_crl_for_another_generation_or_key_is_refused() {
-        let mut crl = genoa_crl(Vec::new());
-        crl.generation = ProcessorGeneration::Milan;
-        assert!(vek_revoked(LIVE_VCEK_GENOA, &crl, ProcessorGeneration::Genoa).is_err());
-        crl.generation = ProcessorGeneration::Genoa;
-        crl.key = AmdKey::Vlek;
-        assert!(vek_revoked(LIVE_VCEK_GENOA, &crl, ProcessorGeneration::Genoa).is_err());
     }
 
     #[test]
