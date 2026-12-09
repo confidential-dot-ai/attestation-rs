@@ -28,7 +28,7 @@ use crate::error::{AttestationError, Result};
 use crate::platform::Platform;
 use crate::platforms::gcp_endorsement;
 use crate::platforms::snp::evidence::SnpEvidence;
-use crate::platforms::snp::verify::{genuine_report, SnpCollateralSet};
+use crate::platforms::snp::verify::SnpCollateralSet;
 use crate::platforms::snp::{Snp, SnpParams, SnpResult};
 use crate::types::PlatformType;
 
@@ -109,22 +109,13 @@ impl Platform for GcpSnp {
         store: &Store,
         now: i64,
     ) -> Result<(GcpSnpCollateralSet, Vec<CollateralUsed>)> {
-        let (report, gen, inline) = genuine_report(evidence, now)?;
-        let measurement = (Self::KIND, report.measurement.to_vec());
-        let (snp, mut used, endorsement) = if inline.is_some() {
-            let (snp, endorsement) = futures_util::join!(
-                SnpCollateralSet::gather(&report, gen, inline, store, now),
-                store.get_if_published::<GceEndorsement>(&measurement, now)
-            );
-            let (snp, used) = snp?;
-            (snp, used, endorsement?)
-        } else {
-            let (snp, used) = SnpCollateralSet::gather(&report, gen, None, store, now).await?;
-            let endorsement = store
-                .get_if_published::<GceEndorsement>(&measurement, now)
-                .await?;
-            (snp, used, endorsement)
-        };
+        let (snp, mut used, endorsement) =
+            SnpCollateralSet::gather_with(evidence, store, now, |measurement| async move {
+                store
+                    .get_if_published::<GceEndorsement>(&(Self::KIND, measurement.to_vec()), now)
+                    .await
+            })
+            .await?;
         let endorsement = endorsement.map(|(endorsement, u)| {
             used.push(u);
             endorsement
