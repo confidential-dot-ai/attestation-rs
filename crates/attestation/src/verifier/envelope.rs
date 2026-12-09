@@ -25,48 +25,19 @@ fn check_request(envelope: &AttestationEvidence, policies: &Policies) -> Result<
 }
 
 impl Verifier {
-    pub(super) async fn evaluate_online(
+    pub(super) async fn evaluate_with_policy(
         &self,
         envelope: AttestationEvidence,
         policies: &Policies,
+        policy: collateral::LookupPolicy,
     ) -> Result<Verified> {
-        let store = self.checked_attached_store(&envelope, policies)?;
+        check_request(&envelope, policies)?;
+        let store =
+            self.ctx
+                .store()
+                .view_with_attached(&envelope.collateral, &policies.floors, policy)?;
         self.verify_checked_envelope(envelope, policies, &store)
             .await
-    }
-
-    pub(super) async fn evaluate_offline_strict(
-        &self,
-        envelope: AttestationEvidence,
-        policies: &Policies,
-    ) -> Result<Verified> {
-        let mut store = self.checked_attached_store(&envelope, policies)?;
-        store.offline = true;
-        self.verify_checked_envelope(envelope, policies, &store)
-            .await
-    }
-
-    pub(super) async fn evaluate_offline_keeping_failing(
-        &self,
-        envelope: AttestationEvidence,
-        policies: &Policies,
-    ) -> Result<Verified> {
-        let mut store = self.checked_attached_store(&envelope, policies)?;
-        store.offline = true;
-        store.keep_failing = true;
-        self.verify_checked_envelope(envelope, policies, &store)
-            .await
-    }
-
-    fn checked_attached_store(
-        &self,
-        envelope: &AttestationEvidence,
-        policies: &Policies,
-    ) -> Result<collateral::Store> {
-        check_request(envelope, policies)?;
-        self.ctx
-            .store()
-            .view_with_attached(&envelope.collateral, &policies.floors)
     }
 
     #[cfg(any(feature = "tdx", feature = "snp"))]

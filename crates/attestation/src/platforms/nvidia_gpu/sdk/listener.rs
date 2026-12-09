@@ -457,7 +457,11 @@ mod tests {
             .collect();
         let attached_only = nothing_held
             .store()
-            .view_with_attached(&attached, &VersionFloors::default())
+            .view_with_attached(
+                &attached,
+                &VersionFloors::default(),
+                crate::collateral::LookupPolicy::Standard,
+            )
             .unwrap();
         let record = record_after(&attached_only, CAPTURED, |base| async move {
             assert_eq!(ask_status(&base, &cert_ids()[0]).await.0, 404);

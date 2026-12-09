@@ -75,7 +75,12 @@ impl Verifier {
     /// collateral that could not be fetched.
     pub async fn evaluate(&self, evidence_json: &[u8], policies: &Policies) -> Result<Verified> {
         let envelope = parse_envelope(evidence_json)?;
-        self.evaluate_online(envelope, policies).await
+        self.evaluate_with_policy(
+            envelope,
+            policies,
+            crate::collateral::LookupPolicy::Standard,
+        )
+        .await
     }
 
     /// As [`Self::verify`] with only attached, held or in-memory collateral;
@@ -101,12 +106,12 @@ impl Verifier {
         keep_failing: bool,
     ) -> Result<Verified> {
         let envelope = parse_envelope(evidence_json)?;
-        if keep_failing {
-            self.evaluate_offline_keeping_failing(envelope, policies)
-                .await
+        let policy = if keep_failing {
+            crate::collateral::LookupPolicy::CachedKeepFailing
         } else {
-            self.evaluate_offline_strict(envelope, policies).await
-        }
+            crate::collateral::LookupPolicy::CachedOnly
+        };
+        self.evaluate_with_policy(envelope, policies, policy).await
     }
 }
 
