@@ -58,16 +58,54 @@ const GUID_ARK: [u8; 16] = [
     0xc0, 0xb4, 0x06, 0xa4, 0xa8, 0x03, 0x49, 0x52, 0x97, 0x43, 0x3f, 0xb6, 0x01, 0x4c, 0xd0, 0xae,
 ];
 
+/// Signing key declared by a 1184-byte SNP report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportSigner {
+    Vcek,
+    Vlek,
+}
+
+impl ReportSigner {
+    /// Classify `report` by SIGNING_KEY (offset 0x48, bits 4:2) and CHIP_ID
+    /// (offset 0x1a0..0x1e0). Returns an error on wrong report length, unknown
+    /// signing keys, or a VCEK-signed report whose CHIP_ID is all zero.
+    fn of(report: &[u8]) -> Result<Self> {
+        const REPORT_SIZE: usize = 1184;
+        let report: &[u8; REPORT_SIZE] = report.try_into().map_err(|_| {
+            AttestationError::HardwareAccessFailed(format!(
+                "SNP report is {} bytes; expected {REPORT_SIZE}",
+                report.len()
+            ))
+        })?;
+        match (report[0x48] >> 2) & 0b111 {
+            0 if report[0x1a0..0x1e0] != [0; 64] => Ok(Self::Vcek),
+            0 => Err(AttestationError::HardwareAccessFailed(
+                "the SNP report is VCEK-signed and masks its chip ID".to_string(),
+            )),
+            1 => Ok(Self::Vlek),
+            key => Err(AttestationError::HardwareAccessFailed(format!(
+                "the SNP report names signing key {key}, which is neither a VCEK nor a VLEK"
+            ))),
+        }
+    }
+
+    fn cert_guid(self) -> [u8; 16] {
+        match self {
+            Self::Vcek => GUID_VCEK,
+            Self::Vlek => GUID_VLEK,
+        }
+    }
+}
+
 /// The certificate chain in the table a TSM report carries beside it: entries
 /// of a GUID, an offset and a length, ended by an all-zero entry, then the
 /// certificates. The host writes the table, so every offset is checked
 /// against it. A host that supplied none leaves it empty, and a verifier then
 /// fetches the chain; a table that does not parse is treated the same way.
-/// `vlek` says which key signed the report, and so which entry is its
-/// certificate: a table may carry both.
-fn aux_chain(table: &[u8], vlek: bool) -> Option<SnpCertChain> {
+/// `signer` selects the matching entry when a table carries both VCEK and VLEK.
+fn aux_chain(table: &[u8], signer: ReportSigner) -> Option<SnpCertChain> {
     const ENTRY: usize = 24;
-    let signer = if vlek { GUID_VLEK } else { GUID_VCEK };
+    let signer_guid = signer.cert_guid();
     let entries = table.as_chunks::<ENTRY>().0;
     let Some(end_entry) = entries.iter().position(|entry| entry[..16] == [0; 16]) else {
         if !table.is_empty() {
@@ -92,7 +130,7 @@ fn aux_chain(table: &[u8], vlek: bool) -> Option<SnpCertChain> {
         };
         let encoded = Some(BASE64.encode(cert));
         match guid {
-            g if g == signer => vcek = encoded,
+            g if g == signer_guid => vcek = encoded,
             GUID_ASK => ask = encoded,
             GUID_ARK => ark = encoded,
             _ => {}
@@ -101,44 +139,20 @@ fn aux_chain(table: &[u8], vlek: bool) -> Option<SnpCertChain> {
     vcek.map(|v| SnpCertChain { vcek: v, ask, ark })
 }
 
-/// Whether a VLEK signed `report`: SIGNING_KEY, bits 4:2 of the key
-/// information word at offset 0x48, is 1.
-fn signed_by_vlek(report: &[u8]) -> Result<bool> {
-    const REPORT_SIZE: usize = 1184;
-    let report: &[u8; REPORT_SIZE] = report.try_into().map_err(|_| {
-        AttestationError::HardwareAccessFailed(format!(
-            "SNP report is {} bytes; expected {REPORT_SIZE}",
-            report.len()
-        ))
-    })?;
-    match (report[0x48] >> 2) & 0b111 {
-        0 => Ok(false),
-        1 => Ok(true),
-        key => Err(AttestationError::HardwareAccessFailed(format!(
-            "the SNP report names signing key {key}, which is neither a VCEK nor a VLEK"
-        ))),
-    }
-}
-
-/// Whether `report` names its chip: CHIP_ID, the 64 bytes at offset 0x1a0,
-/// is all zero when the host masks it, and a verifier then has no VCEK to ask for.
-fn names_its_chip(report: &[u8]) -> bool {
-    report
-        .get(0x1a0..0x1e0)
-        .is_some_and(|id| id.iter().any(|b| *b != 0))
-}
-
 /// The certificate chain for a TSM report: the host's, when its certificate
 /// passes what a verifier holds an inline one to with no collateral. A report
 /// no verifier supports, and evidence nobody can verify, are errors here.
 fn tsm_chain(report: &[u8], aux: &[u8]) -> Result<Option<SnpCertChain>> {
-    let (parsed, gen) = super::verify::supported_report(report)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
-    chain_that(report, aux, |report, cert| {
-        super::verify::verify_report_signature(report, cert).is_ok()
-            && super::verify::verify_vek_endorsement(&parsed, cert, gen, now).is_ok()
+    tsm_chain_at(report, aux, now)
+}
+
+fn tsm_chain_at(report: &[u8], aux: &[u8], now: i64) -> Result<Option<SnpCertChain>> {
+    let (parsed, gen) = super::verify::supported_report(report)?;
+    chain_that(report, aux, |_, cert| {
+        super::verify::check_report(&parsed, cert, gen, now).is_ok()
     })
 }
 
@@ -154,14 +168,8 @@ fn chain_that(
     aux: &[u8],
     signed: impl Fn(&[u8], &[u8]) -> bool,
 ) -> Result<Option<SnpCertChain>> {
-    let vlek = signed_by_vlek(report)?;
-    if !vlek && !names_its_chip(report) {
-        return Err(AttestationError::HardwareAccessFailed(
-            "the SNP report is VCEK-signed and masks its chip ID, which a verifier checks the VCEK against"
-                .to_string(),
-        ));
-    }
-    let chain = aux_chain(aux, vlek).filter(|chain| {
+    let signer = ReportSigner::of(report)?;
+    let chain = aux_chain(aux, signer).filter(|chain| {
         let usable = BASE64
             .decode(&chain.vcek)
             .is_ok_and(|cert| signed(report, &cert));
@@ -172,13 +180,13 @@ fn chain_that(
         }
         usable
     });
-    if vlek && chain.is_none() {
-        return Err(AttestationError::HardwareAccessFailed(
+    match (signer, chain) {
+        (ReportSigner::Vlek, None) => Err(AttestationError::HardwareAccessFailed(
             "the SNP report is signed with a VLEK and the host supplied no VLEK certificate that signed it"
                 .to_string(),
-        ));
+        )),
+        (_, chain) => Ok(chain),
     }
-    Ok(chain)
 }
 
 /// The report alone from `/dev/sev-guest`: the guest asks for no certificate
@@ -195,19 +203,14 @@ fn device_report(data: [u8; 64]) -> Result<Vec<u8>> {
 /// The certificate chain for a report that came without one: none, which a
 /// verifier can stand in for only on a VCEK-signed report that names its chip.
 fn device_chain(report: &[u8]) -> Result<Option<SnpCertChain>> {
-    if signed_by_vlek(report)? {
-        return Err(AttestationError::HardwareAccessFailed(
+    match ReportSigner::of(report)? {
+        ReportSigner::Vcek => Ok(None),
+        ReportSigner::Vlek => Err(AttestationError::HardwareAccessFailed(
             "the SNP report is signed with a VLEK, and /dev/sev-guest returns no certificate; \
              a VLEK-signed guest needs ConfigFS TSM"
                 .to_string(),
-        ));
+        )),
     }
-    if !names_its_chip(report) {
-        return Err(AttestationError::HardwareAccessFailed(
-            "the SNP report is VCEK-signed and masks its chip ID".to_string(),
-        ));
-    }
-    Ok(None)
 }
 
 /// The report data block: `report_data` zero-padded to 64 bytes.
@@ -255,17 +258,12 @@ pub(crate) async fn generate_site_evidence(report_data: &[u8]) -> Result<SnpEvid
 
 /// A site verifier selects its held VCEK by the chip the report names.
 fn check_site_report(report: &[u8]) -> Result<()> {
-    if signed_by_vlek(report)? {
-        return Err(AttestationError::HardwareAccessFailed(
+    match ReportSigner::of(report)? {
+        ReportSigner::Vcek => Ok(()),
+        ReportSigner::Vlek => Err(AttestationError::HardwareAccessFailed(
             "site mode takes VCEK-signed SNP reports, and this one is VLEK-signed".to_string(),
-        ));
+        )),
     }
-    if !names_its_chip(report) {
-        return Err(AttestationError::HardwareAccessFailed(
-            "site mode takes SNP reports that name their chip, and this one masks it".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn with_event_log(report: &[u8], cert_chain: Option<SnpCertChain>) -> Result<SnpEvidence> {
@@ -326,25 +324,25 @@ mod tests {
     #[test]
     fn a_tsm_certificate_table_becomes_the_chain() {
         let table = cert_table(&[(GUID_ARK, b"ark"), (GUID_VCEK, b"vcek"), (GUID_ASK, b"ask")]);
-        let chain = aux_chain(&table, false).unwrap();
+        let chain = aux_chain(&table, ReportSigner::Vcek).unwrap();
         assert_eq!(chain.vcek, BASE64.encode("vcek"));
         assert_eq!(chain.ask, Some(BASE64.encode("ask")));
         assert_eq!(chain.ark, Some(BASE64.encode("ark")));
-        assert!(aux_chain(&cert_table(&[(GUID_ASK, b"ask")]), false).is_none());
+        assert!(aux_chain(&cert_table(&[(GUID_ASK, b"ask")]), ReportSigner::Vcek).is_none());
     }
 
     #[test]
     fn an_empty_or_malformed_certificate_table_yields_no_chain() {
-        assert!(aux_chain(&[], false).is_none());
+        assert!(aux_chain(&[], ReportSigner::Vcek).is_none());
         let table = cert_table(&[(GUID_VCEK, b"vcek")]);
         // No end entry, and an entry that points past the table.
-        assert!(aux_chain(&table[..24], false).is_none());
+        assert!(aux_chain(&table[..24], ReportSigner::Vcek).is_none());
         let mut past = table.clone();
         past[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(aux_chain(&past, false).is_none());
+        assert!(aux_chain(&past, ReportSigner::Vcek).is_none());
         let mut wrapped = table;
         wrapped[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(aux_chain(&wrapped, false).is_none());
+        assert!(aux_chain(&wrapped, ReportSigner::Vcek).is_none());
     }
 
     /// A signature check that accepts every certificate.
@@ -423,10 +421,10 @@ mod tests {
         let table = cert_table(&[(GUID_VCEK, b"vcek")]);
         let mut empty = table.clone();
         empty[20..24].copy_from_slice(&0u32.to_le_bytes());
-        assert!(aux_chain(&empty, false).is_none());
+        assert!(aux_chain(&empty, ReportSigner::Vcek).is_none());
         let mut in_entries = table;
         in_entries[16..20].copy_from_slice(&0u32.to_le_bytes());
-        assert!(aux_chain(&in_entries, false).is_none());
+        assert!(aux_chain(&in_entries, ReportSigner::Vcek).is_none());
     }
 
     #[test]
@@ -484,5 +482,43 @@ mod tests {
         );
         // A read that fails for another reason (here ENOTDIR) is an error.
         assert!(read_event_log(&log.join("child")).is_err());
+    }
+
+    #[test]
+    fn tsm_chain_verifies_real_fixture_and_allows_masked_vlek() {
+        let report = include_bytes!("../../../test_data/snp/live-report-v5-genoa.bin");
+        let vcek = include_bytes!("../../../test_data/snp/live-vcek-genoa.der");
+        let table = cert_table(&[(GUID_VCEK, vcek)]);
+
+        let chain = tsm_chain_at(report, &table, crate::testing::NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.vcek, BASE64.encode(vcek));
+
+        // Expired timestamp, tampered VCEK, or tampered report drops the host's chain.
+        assert!(tsm_chain_at(report, &table, 0).unwrap().is_none());
+        let mut bad_vcek = vcek.to_vec();
+        *bad_vcek.last_mut().unwrap() ^= 1;
+        assert!(tsm_chain_at(
+            report,
+            &cert_table(&[(GUID_VCEK, &bad_vcek)]),
+            crate::testing::NOW
+        )
+        .unwrap()
+        .is_none());
+        let mut bad_report = report.to_vec();
+        bad_report[0x50] ^= 1;
+        assert!(tsm_chain_at(&bad_report, &table, crate::testing::NOW)
+            .unwrap()
+            .is_none());
+
+        // Masked CHIP_ID is allowed for VLEK reports when the host supplies a valid VLEK.
+        let mut masked_vlek = report_signed_by(1);
+        masked_vlek[0x1a0] = 0;
+        let vlek_table = cert_table(&[(GUID_VLEK, b"vlek")]);
+        assert!(chain_that(&masked_vlek, &vlek_table, any)
+            .unwrap()
+            .is_some());
+        assert!(chain_that(&masked_vlek, &[], any).is_err());
     }
 }
