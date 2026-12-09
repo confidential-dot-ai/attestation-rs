@@ -11,7 +11,10 @@ pub(super) fn check_request(envelope: &AttestationEvidence, policies: &Policies)
         (None, None) => Ok(()),
         (Some(_), None) => Err(AttestationError::PlatformNotAllowed("nvidia-gpu".into())),
         (None, Some(params)) if params.required => Err(AttestationError::NvidiaGpuRequired),
-        (None, Some(params)) => check_nonce_is_report_data(envelope.platform, params, policies),
+        (None, Some(params)) => {
+            params.device_policy.validate()?;
+            check_nonce_is_report_data(envelope.platform, params, policies)
+        }
         (Some(bundle), Some(params)) => {
             platforms::nvidia_gpu::rules::check_preconditions(bundle, params)?;
             check_nonce_is_report_data(envelope.platform, params, policies)

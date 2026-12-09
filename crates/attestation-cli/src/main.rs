@@ -209,6 +209,18 @@ struct VerifyArgs {
     #[cfg(feature = "nvidia-gpu")]
     #[arg(long, value_delimiter = ',')]
     nvidia_gpu_expected_archs: Option<Vec<String>>,
+
+    /// Comma-separated minimum NVIDIA GPU VBIOS version floors, one per VBIOS
+    /// line (XX.XX.XX.XX.XX hex, e.g. 96.00.89.00.01,97.00.E4.00.17).
+    #[cfg(feature = "nvidia-gpu")]
+    #[arg(long, value_delimiter = ',')]
+    nvidia_gpu_min_vbios_version: Option<Vec<String>>,
+
+    /// Comma-separated minimum NVIDIA GPU driver version floors, one per major
+    /// driver branch (e.g. 570.124.06,595.71.05).
+    #[cfg(feature = "nvidia-gpu")]
+    #[arg(long, value_delimiter = ',')]
+    nvidia_gpu_min_driver_version: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -576,7 +588,9 @@ fn build_policies(args: &VerifyArgs) -> Policies {
         let mut report_data = report_data;
         let gpu_flags_given = args.nvidia_gpu_user_nonce.is_some()
             || args.nvidia_gpu_required
-            || args.nvidia_gpu_expected_archs.is_some();
+            || args.nvidia_gpu_expected_archs.is_some()
+            || args.nvidia_gpu_min_vbios_version.is_some()
+            || args.nvidia_gpu_min_driver_version.is_some();
         if gpu_flags_given {
             let user_nonce = args
                 .nvidia_gpu_user_nonce
@@ -601,10 +615,19 @@ fn build_policies(args: &VerifyArgs) -> Policies {
                     })
                     .collect()
             });
+            let device_policy = attestation::NvidiaGpuDevicePolicy {
+                min_vbios_versions: args.nvidia_gpu_min_vbios_version.clone(),
+                min_driver_versions: args.nvidia_gpu_min_driver_version.clone(),
+                ..Default::default()
+            };
+            if let Err(err) = device_policy.validate() {
+                usage_error(&err.to_string());
+            }
             policies.gpu = Some(attestation::NvidiaGpuParams {
                 user_nonce,
                 required: args.nvidia_gpu_required,
                 expected_archs,
+                device_policy,
                 ..Default::default()
             });
         }
