@@ -2,8 +2,9 @@
 //! certificate-status requests only to NVIDIA's two services, validates each
 //! answer before the SDK sees it, and coalesces duplicate requests per URL.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use hyper::body::Bytes;
@@ -232,83 +233,160 @@ fn build_client(https_only: bool) -> Result<reqwest::Client> {
         .map_err(|e| AttestationError::Other(anyhow::anyhow!("NVIDIA HTTP client: {e}")))
 }
 
-#[derive(Default)]
-struct Cache {
-    rims: HashMap<String, Arc<OnceCell<(Bytes, NvidiaSignedRim)>>>,
-    statuses: HashMap<String, Arc<OnceCell<(Bytes, ClaimedStatus)>>>,
+struct Slot<V> {
+    cell: Arc<OnceCell<V>>,
+    /// Live callers sharing this slot; evicted on drop only when the last
+    /// caller leaves an uninitialized cell.
+    active: usize,
 }
 
-impl Cache {
+#[derive(Default)]
+struct CacheMaps {
+    rims: HashMap<String, Slot<(Bytes, NvidiaSignedRim)>>,
+    statuses: HashMap<String, Slot<(Bytes, ClaimedStatus)>>,
+}
+
+impl CacheMaps {
     fn total(&self) -> usize {
         self.rims.len() + self.statuses.len()
+    }
+
+    fn rims(&mut self) -> &mut HashMap<String, Slot<(Bytes, NvidiaSignedRim)>> {
+        &mut self.rims
+    }
+
+    fn statuses(&mut self) -> &mut HashMap<String, Slot<(Bytes, ClaimedStatus)>> {
+        &mut self.statuses
+    }
+}
+
+type MapSelector<V> = fn(&mut CacheMaps) -> &mut HashMap<String, Slot<V>>;
+
+enum Acquired<'a, V> {
+    Ready(V),
+    InFlight(SlotGuard<'a, V>),
+}
+
+struct SlotGuard<'a, V> {
+    cache: &'a CoalescingCache,
+    select: MapSelector<V>,
+    url: String,
+    cell: Arc<OnceCell<V>>,
+}
+
+impl<V> Drop for SlotGuard<'_, V> {
+    fn drop(&mut self) {
+        let mut maps = self.cache.lock();
+        let url = std::mem::take(&mut self.url);
+        let Entry::Occupied(mut entry) = (self.select)(&mut maps).entry(url) else {
+            return;
+        };
+        let slot = entry.get_mut();
+        if !Arc::ptr_eq(&slot.cell, &self.cell) {
+            return;
+        }
+        slot.active -= 1;
+        if slot.active == 0 && slot.cell.get().is_none() {
+            entry.remove();
+        }
+    }
+}
+
+#[derive(Default)]
+struct CoalescingCache {
+    maps: Mutex<CacheMaps>,
+}
+
+impl CoalescingCache {
+    fn lock(&self) -> MutexGuard<'_, CacheMaps> {
+        self.maps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn acquire<V: Clone>(
+        &self,
+        select: MapSelector<V>,
+        url: String,
+    ) -> std::result::Result<Acquired<'_, V>, String> {
+        let mut maps = self.lock();
+        let total = maps.total();
+        let map = select(&mut maps);
+        if let Some(slot) = map.get_mut(&url) {
+            return Ok(reuse_slot(self, select, url, slot));
+        }
+        if total >= MAX_RECORDED_OBJECTS {
+            return Err(format!("recorded over {MAX_RECORDED_OBJECTS} objects"));
+        }
+        Ok(Acquired::InFlight(insert_slot(self, select, map, url)))
+    }
+
+    async fn get_or_fetch<V, F, Fut>(
+        &self,
+        select: MapSelector<V>,
+        url: String,
+        fetch: F,
+    ) -> std::result::Result<V, String>
+    where
+        V: Clone,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<V, String>>,
+    {
+        let guard = match self.acquire(select, url)? {
+            Acquired::Ready(value) => return Ok(value),
+            Acquired::InFlight(guard) => guard,
+        };
+        guard.cell.get_or_try_init(fetch).await.cloned()
+    }
+}
+
+fn reuse_slot<'a, V: Clone>(
+    cache: &'a CoalescingCache,
+    select: MapSelector<V>,
+    url: String,
+    slot: &mut Slot<V>,
+) -> Acquired<'a, V> {
+    if let Some(value) = slot.cell.get() {
+        return Acquired::Ready(value.clone());
+    }
+    slot.active += 1;
+    let cell = Arc::clone(&slot.cell);
+    Acquired::InFlight(SlotGuard {
+        cache,
+        select,
+        url,
+        cell,
+    })
+}
+
+fn insert_slot<'a, V>(
+    cache: &'a CoalescingCache,
+    select: MapSelector<V>,
+    map: &mut HashMap<String, Slot<V>>,
+    url: String,
+) -> SlotGuard<'a, V> {
+    let cell = Arc::new(OnceCell::new());
+    let slot = Slot {
+        cell: Arc::clone(&cell),
+        active: 1,
+    };
+    map.insert(url.clone(), slot);
+    SlotGuard {
+        cache,
+        select,
+        url,
+        cell,
     }
 }
 
 struct Forwarder {
     upstream: Upstream,
-    cache: Mutex<Cache>,
+    cache: CoalescingCache,
 }
 
 impl Forwarder {
     fn new(upstream: Upstream) -> Self {
         Self {
             upstream,
-            cache: Mutex::default(),
-        }
-    }
-
-    fn rim_slot(
-        &self,
-        url: &str,
-    ) -> std::result::Result<Arc<OnceCell<(Bytes, NvidiaSignedRim)>>, String> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cell) = cache.rims.get(url) {
-            return Ok(Arc::clone(cell));
-        }
-        if cache.total() >= MAX_RECORDED_OBJECTS {
-            return Err(format!("recorded over {MAX_RECORDED_OBJECTS} objects"));
-        }
-        let cell = Arc::new(OnceCell::new());
-        cache.rims.insert(url.to_string(), Arc::clone(&cell));
-        Ok(cell)
-    }
-
-    fn status_slot(
-        &self,
-        url: &str,
-    ) -> std::result::Result<Arc<OnceCell<(Bytes, ClaimedStatus)>>, String> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cell) = cache.statuses.get(url) {
-            return Ok(Arc::clone(cell));
-        }
-        if cache.total() >= MAX_RECORDED_OBJECTS {
-            return Err(format!("recorded over {MAX_RECORDED_OBJECTS} objects"));
-        }
-        let cell = Arc::new(OnceCell::new());
-        cache.statuses.insert(url.to_string(), Arc::clone(&cell));
-        Ok(cell)
-    }
-
-    fn drop_empty_rim_slot(&self, url: &str, cell: &Arc<OnceCell<(Bytes, NvidiaSignedRim)>>) {
-        if cell.get().is_none() {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.rims.get(url).is_some_and(|c| Arc::ptr_eq(c, cell)) && cell.get().is_none() {
-                cache.rims.remove(url);
-            }
-        }
-    }
-
-    fn drop_empty_status_slot(&self, url: &str, cell: &Arc<OnceCell<(Bytes, ClaimedStatus)>>) {
-        if cell.get().is_none() {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache
-                .statuses
-                .get(url)
-                .is_some_and(|c| Arc::ptr_eq(c, cell))
-                && cell.get().is_none()
-            {
-                cache.statuses.remove(url);
-            }
+            cache: CoalescingCache::default(),
         }
     }
 
@@ -360,13 +438,9 @@ impl Forwarder {
 
 impl AnswerBackend for Forwarder {
     async fn rim(&self, id: &str) -> std::result::Result<(Bytes, NvidiaSignedRim), String> {
-        let url = rim_url(id);
-        let cell = self.rim_slot(&url)?;
-        let result = cell.get_or_try_init(|| self.fetch_rim(id)).await.cloned();
-        if result.is_err() {
-            self.drop_empty_rim_slot(&url, &cell);
-        }
-        result
+        self.cache
+            .get_or_fetch(CacheMaps::rims, rim_url(id), || self.fetch_rim(id))
+            .await
     }
 
     async fn status(
@@ -374,17 +448,12 @@ impl AnswerBackend for Forwarder {
         cert_id: CertIdDigest,
         request: Bytes,
     ) -> std::result::Result<(Bytes, ClaimedStatus), String> {
-        let url = cert_id.status_url();
-        let cell = self.status_slot(&url)?;
         // Safe to coalesce by CertID: offline verification replays one stored status per cert.
-        let result = cell
-            .get_or_try_init(|| self.fetch_status(cert_id, request))
+        self.cache
+            .get_or_fetch(CacheMaps::statuses, cert_id.status_url(), || {
+                self.fetch_status(cert_id, request)
+            })
             .await
-            .cloned();
-        if result.is_err() {
-            self.drop_empty_status_slot(&url, &cell);
-        }
-        result
     }
 }
 
@@ -767,5 +836,163 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AttestationError::PlatformNotEnabled(_)));
         assert_eq!(server.hits.load(Ordering::SeqCst), before);
+    }
+
+    fn sample_rim() -> (Bytes, NvidiaSignedRim) {
+        let body = read(&format!("rims/{}.json", RIMS[0]));
+        let rim = NvidiaSignedRim::of(&body).unwrap();
+        (Bytes::from(body), rim)
+    }
+
+    #[tokio::test]
+    async fn cancelled_fetches_release_their_budget_slots() {
+        let cache = Arc::new(CoalescingCache::default());
+        for i in 0..=MAX_RECORDED_OBJECTS {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let cache_clone = Arc::clone(&cache);
+            let url = format!("https://rim.example/{i}");
+            let handle = tokio::spawn(async move {
+                cache_clone
+                    .get_or_fetch(CacheMaps::rims, url, || async move {
+                        let _ = started_tx.send(());
+                        std::future::pending().await
+                    })
+                    .await
+            });
+            started_rx.await.unwrap();
+            handle.abort();
+            let _ = handle.await;
+        }
+        assert_eq!(cache.lock().total(), 0);
+        let value = sample_rim();
+        let got = cache
+            .get_or_fetch(CacheMaps::rims, "https://rim.example/ok".into(), || async {
+                Ok(value.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.0, value.0);
+    }
+
+    #[tokio::test]
+    async fn failing_leader_does_not_evict_slot_while_waiter_is_fetching() {
+        let cache = Arc::new(CoalescingCache::default());
+        let url = "https://rim.example/race".to_string();
+        let value = sample_rim();
+
+        let (s1_tx, s1_rx) = tokio::sync::oneshot::channel();
+        let (f1_tx, f1_rx) = tokio::sync::oneshot::channel();
+        let (s2_tx, s2_rx) = tokio::sync::oneshot::channel();
+        let (f2_tx, f2_rx) = tokio::sync::oneshot::channel();
+
+        let t1 = {
+            let c = Arc::clone(&cache);
+            let u = url.clone();
+            tokio::spawn(async move {
+                c.get_or_fetch(CacheMaps::rims, u, || async move {
+                    let _ = s1_tx.send(());
+                    f1_rx.await.unwrap();
+                    Err("leader failed".into())
+                })
+                .await
+            })
+        };
+        s1_rx.await.unwrap();
+
+        let t2 = {
+            let c = Arc::clone(&cache);
+            let u = url.clone();
+            let v = value.clone();
+            tokio::spawn(async move {
+                c.get_or_fetch(CacheMaps::rims, u, || async move {
+                    let _ = s2_tx.send(());
+                    f2_rx.await.unwrap();
+                    Ok(v)
+                })
+                .await
+            })
+        };
+        while cache.lock().rims.get(&url).map(|s| s.active) != Some(2) {
+            tokio::task::yield_now().await;
+        }
+
+        f1_tx.send(()).unwrap();
+        assert!(t1.await.unwrap().is_err());
+        s2_rx.await.unwrap();
+
+        let t3 = {
+            let c = Arc::clone(&cache);
+            let u = url.clone();
+            tokio::spawn(async move {
+                c.get_or_fetch(CacheMaps::rims, u, || async move {
+                    panic!("duplicate upstream fetch broke coalescing");
+                })
+                .await
+            })
+        };
+        while cache.lock().rims.get(&url).map(|s| s.active) != Some(2) {
+            tokio::task::yield_now().await;
+        }
+
+        f2_tx.send(()).unwrap();
+        assert_eq!(t2.await.unwrap().unwrap().0, value.0);
+        assert_eq!(t3.await.unwrap().unwrap().0, value.0);
+
+        let cached = cache
+            .get_or_fetch(CacheMaps::rims, url, || async move {
+                panic!("cached value should be served without fetching");
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.0, value.0);
+    }
+
+    #[tokio::test]
+    async fn panicking_fetch_and_cancelled_leader_clean_up_slots() {
+        let cache = Arc::new(CoalescingCache::default());
+        let panic_url = "https://rim.example/panic".to_string();
+        let c = Arc::clone(&cache);
+        let u = panic_url.clone();
+        let panicking = tokio::spawn(async move {
+            c.get_or_fetch(CacheMaps::rims, u, || async move {
+                panic!("boom");
+            })
+            .await
+        });
+        assert!(panicking.await.unwrap_err().is_panic());
+        assert_eq!(cache.lock().total(), 0);
+
+        let handoff_url = "https://rim.example/handoff".to_string();
+        let (s1_tx, s1_rx) = tokio::sync::oneshot::channel();
+        let t1 = {
+            let c = Arc::clone(&cache);
+            let u = handoff_url.clone();
+            tokio::spawn(async move {
+                c.get_or_fetch(CacheMaps::rims, u, || async move {
+                    let _ = s1_tx.send(());
+                    std::future::pending().await
+                })
+                .await
+            })
+        };
+        s1_rx.await.unwrap();
+
+        let t2 = {
+            let c = Arc::clone(&cache);
+            let u = handoff_url.clone();
+            tokio::spawn(async move {
+                c.get_or_fetch(CacheMaps::rims, u, || async move {
+                    Err("waiter also failed".into())
+                })
+                .await
+            })
+        };
+        while cache.lock().rims.get(&handoff_url).map(|s| s.active) != Some(2) {
+            tokio::task::yield_now().await;
+        }
+        t1.abort();
+        let _ = t1.await;
+        assert!(t2.await.unwrap().is_err());
+        assert_eq!(cache.lock().total(), 0);
     }
 }
