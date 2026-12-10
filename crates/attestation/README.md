@@ -126,7 +126,9 @@ See generated rustdocs for exact field types. API adds
 ### Runtime measurement bindings
 
 `runtime_measurement` ports attestation-go's `runtimemeasure` conventions byte
-for byte, so either library verifies what the other's guests measure:
+for byte, so either library verifies what the other's guests measure. One
+difference is open: for SNP KMR this library refuses an anchor, while
+attestation-go seeds `SHA384(anchor)` into a register. The shared conventions:
 
 - On TDX, the measured initrd seeds RTMR[3] with `SHA384(anchor)`
   (`seed(anchor)` = `SHA384(0x00*48 || SHA384(anchor))`). A measurer then

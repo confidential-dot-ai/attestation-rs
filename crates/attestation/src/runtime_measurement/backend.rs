@@ -34,8 +34,10 @@ pub enum Holder {
     GuestKernel,
 }
 
-/// What a mechanism offers.
+/// What a mechanism offers. Build one outside this crate with
+/// [`Capability::new`], which takes the holder explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capability {
     /// Registers a guest extends at runtime: 1 (RTMR[3]), 0 (HOSTDATA), 16 (KMR).
     pub registers: usize,
@@ -46,6 +48,36 @@ pub struct Capability {
     /// Who holds the registers. Select on this, not on `registers`, when
     /// the guarantee must survive a guest-kernel compromise.
     pub holder: Holder,
+}
+
+impl Capability {
+    /// A capability for a backend written outside this crate.
+    ///
+    /// ```
+    /// use attestation::runtime_measurement::{Capability, Holder, SeedKind};
+    /// let c = Capability::new(1, SeedKind::None, true, Holder::GuestKernel);
+    /// assert_eq!(c.holder, Holder::GuestKernel);
+    /// ```
+    ///
+    /// Outside this crate a struct literal does not compile:
+    ///
+    /// ```compile_fail,E0639
+    /// use attestation::runtime_measurement::{Capability, Holder, SeedKind};
+    /// let c = Capability { registers: 1, seed: SeedKind::None, log_in_evidence: true, holder: Holder::GuestKernel };
+    /// ```
+    pub const fn new(
+        registers: usize,
+        seed: SeedKind,
+        log_in_evidence: bool,
+        holder: Holder,
+    ) -> Self {
+        Self {
+            registers,
+            seed,
+            log_in_evidence,
+            holder,
+        }
+    }
 }
 
 /// One extend: the register index and the event folded into it.

@@ -9,6 +9,10 @@
 //!
 //! Registers start at zero; an extend with digest `d` is
 //! `R[i] = SHA-384(R[i] || d)`; each log entry is `i` (u8) || `d` (48 bytes).
+//!
+//! Because the kernel holds them, their history holds only while the pinned
+//! image's guest kernel is uncompromised. They are not equivalent to TDX
+//! `RTMR[3]`.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
