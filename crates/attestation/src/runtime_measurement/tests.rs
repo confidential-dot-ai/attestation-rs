@@ -870,17 +870,20 @@ fn parse_journal_refuses_oversized_input() {
 #[test]
 fn for_platform_picks_the_default_backend() {
     let cases = [
-        (PlatformType::Tdx, Some(1)),
-        (PlatformType::AzTdx, Some(1)),
-        (PlatformType::GcpTdx, Some(1)),
-        (PlatformType::Snp, Some(0)),
-        (PlatformType::GcpSnp, Some(0)),
+        (PlatformType::Tdx, Some((1, Holder::Platform))),
+        (PlatformType::AzTdx, Some((1, Holder::Platform))),
+        (PlatformType::GcpTdx, Some((1, Holder::Platform))),
+        (PlatformType::Snp, Some((0, Holder::Launch))),
+        (PlatformType::GcpSnp, Some((0, Holder::Launch))),
         (PlatformType::AzSnp, None),
         (PlatformType::Dstack, None),
     ];
-    for (platform, registers) in cases {
-        let got = for_platform(platform).map(|b| b.capability().registers);
-        assert_eq!(got.as_ref().ok(), registers.as_ref(), "{platform}: {got:?}");
+    for (platform, want) in cases {
+        let got = for_platform(platform).map(|b| {
+            let c = b.capability();
+            (c.registers, c.holder)
+        });
+        assert_eq!(got.as_ref().ok(), want.as_ref(), "{platform}: {got:?}");
     }
     assert!(matches!(
         for_platform(PlatformType::AzSnp),
@@ -1047,9 +1050,10 @@ mod kmr {
     fn the_kmr_backend_refuses_what_it_cannot_hold() {
         let capability = SnpKmr.capability();
         assert_eq!(
-            (capability.registers, capability.seed),
-            (16, SeedKind::None)
+            (capability.registers, capability.seed, capability.holder),
+            (16, SeedKind::None, Holder::GuestKernel)
         );
+        assert_ne!(capability.holder, TdxRtmr3.capability().holder);
         assert!(SnpKmr.expect(Some(ANCHOR), &[]).is_err(), "anchor");
         let index_16 = Extension {
             index: 16,

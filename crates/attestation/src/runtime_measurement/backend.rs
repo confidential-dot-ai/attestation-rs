@@ -19,6 +19,21 @@ pub enum SeedKind {
     None,
 }
 
+/// Who holds a mechanism's registers, and so who enforces that they only
+/// extend. There is deliberately no default: a backend must name its holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Holder {
+    /// The value is fixed at launch and nothing extends it (HOSTDATA).
+    Launch,
+    /// The TEE platform holds the register and the guest can only extend it,
+    /// so its history survives a guest-kernel compromise (TDX `RTMR[3]`).
+    Platform,
+    /// The guest kernel holds the registers, so their history holds only
+    /// while that kernel is uncompromised (SEV-SNP KMR).
+    GuestKernel,
+}
+
 /// What a mechanism offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capability {
@@ -28,6 +43,9 @@ pub struct Capability {
     pub seed: SeedKind,
     /// The evidence carries a log [`Backend::replay`] replays.
     pub log_in_evidence: bool,
+    /// Who holds the registers. Select on this, not on `registers`, when
+    /// the guarantee must survive a guest-kernel compromise.
+    pub holder: Holder,
 }
 
 /// One extend: the register index and the event folded into it.
@@ -143,6 +161,7 @@ impl Backend for TdxRtmr3 {
             registers: 1,
             seed: SeedKind::Extend,
             log_in_evidence: false,
+            holder: Holder::Platform,
         }
     }
 
@@ -171,6 +190,7 @@ impl Backend for SnpHostData {
             registers: 0,
             seed: SeedKind::HostData,
             log_in_evidence: false,
+            holder: Holder::Launch,
         }
     }
 
@@ -195,6 +215,12 @@ impl Backend for SnpHostData {
 /// Bare-metal SEV-SNP guest kernel measurement registers (KMR): 16
 /// registers from zero, committed with their log in `REPORT_DATA` (see
 /// `SnpParams::measurement_registers`). There is no anchor convention.
+///
+/// The guest kernel holds them ([`Holder::GuestKernel`]): code running in
+/// that kernel can reset the registers and rewrite the log, and still gets
+/// genuine reports with a matching commitment. Their history holds only
+/// while the guest kernel of the pinned image is uncompromised; KMR is not
+/// equivalent to `RTMR[3]`.
 #[cfg(feature = "snp")]
 pub struct SnpKmr;
 
@@ -205,6 +231,7 @@ impl Backend for SnpKmr {
             registers: crate::platforms::snp::measurement_registers::REGISTER_COUNT,
             seed: SeedKind::None,
             log_in_evidence: true,
+            holder: Holder::GuestKernel,
         }
     }
 

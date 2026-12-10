@@ -12,7 +12,9 @@
 //! - AMD SEV-SNP commits the anchor digest in HOSTDATA at launch
 //!   ([`host_data`]) and has no runtime extends.
 //! - A bare-metal SEV-SNP guest kernel with measurement registers (KMR)
-//!   commits 16 registers and its event log in `REPORT_DATA`.
+//!   commits 16 registers and its event log in `REPORT_DATA`. The kernel
+//!   holds them, so unlike `RTMR[3]` their history holds only while that
+//!   kernel is uncompromised ([`Holder`]).
 //!
 //! [`verify_binding`] and [`match_binding_prefix`] check a verified result
 //! against an anchor without the caller branching on platform; [`Backend`]
@@ -28,7 +30,7 @@ mod journal;
 #[cfg(feature = "snp")]
 pub use backend::SnpKmr;
 pub use backend::{
-    for_platform, Backend, Binding, Capability, Extension, SeedKind, SnpHostData, TdxRtmr3,
+    for_platform, Backend, Binding, Capability, Extension, Holder, SeedKind, SnpHostData, TdxRtmr3,
 };
 pub use binding::{
     binding, match_binding_prefix, match_launch_file_digest_prefix, verify_binding, BindingPin,
