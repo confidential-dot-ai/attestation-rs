@@ -54,6 +54,28 @@ pub(crate) struct ClaimedStatus {
     responder_not_after: i64,
 }
 
+/// A [`ClaimedStatus`] whose validity window and responder certificate
+/// checked out at `checked_at` (Unix seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckedStatus {
+    validity_end: i64,
+    checked_at: i64,
+}
+
+impl CheckedStatus {
+    /// The last second this status counts: its nextUpdate, or when its
+    /// responder's certificate expires if sooner.
+    pub(crate) fn validity_end(&self) -> i64 {
+        self.validity_end
+    }
+
+    /// The verification time (Unix seconds) at which this status passed.
+    #[cfg(any(test, all(feature = "nvidia-gpu-attest", target_os = "linux")))]
+    pub(crate) fn checked_at(&self) -> i64 {
+        self.checked_at
+    }
+}
+
 impl ClaimedStatus {
     /// `response`, when it is a successful status answering "good" for
     /// exactly the certificate `asked` names and for nothing else, until a
@@ -113,16 +135,19 @@ impl ClaimedStatus {
         Ok(status)
     }
 
-    /// The last second this status counts: its nextUpdate, or when its
-    /// responder's certificate expires if sooner.
-    pub(crate) fn validity_end(&self) -> i64 {
-        self.next_update.min(self.responder_not_after)
-    }
-
     /// Refuse this status at `now` (Unix seconds) unless
     /// `thisUpdate <= now <= nextUpdate` and its responder's certificate is
     /// valid at `now`.
-    pub(crate) fn check_at(&self, now: i64) -> Result<()> {
+    pub(crate) fn check_at(self, now: i64) -> Result<CheckedStatus> {
+        self.check_status_window(now)?;
+        self.check_responder_window(now)?;
+        Ok(CheckedStatus {
+            validity_end: self.next_update.min(self.responder_not_after),
+            checked_at: now,
+        })
+    }
+
+    fn check_status_window(&self, now: i64) -> Result<()> {
         if now < self.this_update {
             return Err(refused(format!(
                 "certificate status made at {} is dated after the verification time {}",
@@ -138,6 +163,10 @@ impl ClaimedStatus {
                 utc(now)
             )));
         }
+        Ok(())
+    }
+
+    fn check_responder_window(&self, now: i64) -> Result<()> {
         if !(self.responder_not_before..=self.responder_not_after).contains(&now) {
             return Err(refused(format!(
                 "the certificate status responder's certificate is valid from {} to {}, not at {}",
@@ -297,9 +326,9 @@ mod tests {
         let (digest, body) = device_chain_response();
         let status = ClaimedStatus::parse(&body, digest).unwrap();
         let made = DEVICE_CHAIN_STATUS_TIME;
-        assert_eq!(status.validity_end(), made + DAY);
-
-        status.check_at(made).unwrap();
+        let checked = status.check_at(made).unwrap();
+        assert_eq!(checked.validity_end(), made + DAY);
+        assert_eq!(checked.checked_at(), made);
         status.check_at(made + DAY).unwrap();
         let stale = status.check_at(made + DAY + 1).unwrap_err();
         assert!(stale.to_string().contains("past its nextUpdate"));
@@ -321,8 +350,8 @@ mod tests {
             responder_not_after: made + DAY - 1,
             ..saved
         };
-        assert_eq!(responder_inside_status.validity_end(), made + DAY - 1);
-        responder_inside_status.check_at(made + 1).unwrap();
+        let checked = responder_inside_status.check_at(made + 1).unwrap();
+        assert_eq!(checked.validity_end(), made + DAY - 1);
         responder_inside_status.check_at(made + DAY - 1).unwrap();
         for outside in [made, made + DAY] {
             let err = responder_inside_status.check_at(outside).unwrap_err();

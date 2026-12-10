@@ -14,8 +14,7 @@ use tokio::sync::OnceCell;
 
 use super::ffi;
 use super::findings::judge;
-use super::listener::{self, AnswerBackend, Record};
-use super::local::served_rims;
+use super::listener::{self, AnswerBackend, ListenerOutcome, ServedObjects};
 use super::rim::{NvidiaSignedRim, MAX_RIM_BYTES};
 use super::selection::check_selected;
 use super::status::{CertIdDigest, ClaimedStatus};
@@ -71,31 +70,14 @@ async fn record_with_upstream(
     started_at: i64,
     after_fetch: impl FnOnce() -> i64,
 ) -> Result<RecordedGpuCollateral> {
-    refuse_proxy_variables(|name| std::env::var_os(name).is_some())?;
-    ffi::init_sdk()?;
-    let params = NvidiaGpuParams {
-        required: true,
-        user_nonce: Some(user_nonce.to_vec()),
-        ..Default::default()
-    };
-    rules::check_preconditions(bundle, &params)?;
-    let nonce = gpu_nonce(user_nonce, &bundle.binding);
-    let input = SdkInput::new(bundle, nonce, started_at)?;
-    let (findings, record) = record_during(upstream, move |url| ffi::findings(&input, url)).await?;
-    if let Some(refusal) = &record.first_refusal {
-        return Err(refused(refusal));
-    }
-    let findings = findings?;
+    let (params, nonce, input) = prepare_recording_input(bundle, user_nonce, started_at)?;
+    let (findings, outcome) =
+        record_during(upstream, move |url| ffi::findings(&input, url)).await?;
+    let (findings, served) = outcome.resolve(findings)?;
     let verified_at = after_fetch();
-    let rims = served_rims(&record);
-    let live = judge(&findings, &rims, bundle, &params, &nonce, verified_at)?;
-    if !live.passed() {
-        return Err(refused(
-            "NVIDIA GPU evidence did not pass local verification during recording",
-        ));
-    }
-    let live_ueids = verified_ueids(&live)?;
-    let objects = sorted_objects(&record);
+    let live_ueids =
+        verify_live_recording(&findings, &served, bundle, &params, &nonce, verified_at)?;
+    let objects = sorted_objects(&served);
     let replayed_ueids = prove_offline(bundle, &params, &objects, verified_at).await?;
     if replayed_ueids != live_ueids {
         return Err(refused(
@@ -106,6 +88,42 @@ async fn record_with_upstream(
         objects,
         ueids: replayed_ueids,
     })
+}
+
+fn prepare_recording_input(
+    bundle: &NvidiaGpuEvidenceBundle,
+    user_nonce: &[u8],
+    started_at: i64,
+) -> Result<(NvidiaGpuParams, [u8; 32], SdkInput)> {
+    refuse_proxy_variables(|name| std::env::var_os(name).is_some())?;
+    ffi::init_sdk()?;
+    let params = NvidiaGpuParams {
+        required: true,
+        user_nonce: Some(user_nonce.to_vec()),
+        ..Default::default()
+    };
+    rules::check_preconditions(bundle, &params)?;
+    let nonce = gpu_nonce(user_nonce, &bundle.binding);
+    let input = SdkInput::new(bundle, nonce, started_at)?;
+    Ok((params, nonce, input))
+}
+
+fn verify_live_recording(
+    findings: &[serde_json::Value],
+    served: &ServedObjects<()>,
+    bundle: &NvidiaGpuEvidenceBundle,
+    params: &NvidiaGpuParams,
+    nonce: &[u8; 32],
+    verified_at: i64,
+) -> Result<Vec<String>> {
+    let rims = served.rims();
+    let live = judge(findings, &rims, bundle, params, nonce, verified_at)?;
+    if !live.passed() {
+        return Err(refused(
+            "NVIDIA GPU evidence did not pass local verification during recording",
+        ));
+    }
+    verified_ueids(&live)
 }
 
 async fn prove_offline(
@@ -132,9 +150,8 @@ async fn prove_offline(
     verified_ueids(&replayed)
 }
 
-fn sorted_objects(record: &Record) -> Vec<AttachedCollateral> {
-    let mut objects: Vec<AttachedCollateral> = record
-        .served
+fn sorted_objects(served: &ServedObjects<()>) -> Vec<AttachedCollateral> {
+    let mut objects: Vec<AttachedCollateral> = served
         .iter()
         .map(|s| AttachedCollateral {
             url: s.url.clone(),
@@ -186,7 +203,10 @@ fn verified_ueids(result: &NvidiaGpuResult) -> Result<Vec<String>> {
 
 /// Run `work` on a worker thread behind a loopback listener that forwards RIM
 /// and status requests only to `upstream`.
-pub(super) async fn record_during<T, W>(upstream: Upstream, work: W) -> Result<(T, Record)>
+pub(super) async fn record_during<T, W>(
+    upstream: Upstream,
+    work: W,
+) -> Result<(T, ListenerOutcome<()>)>
 where
     T: Send + 'static,
     W: FnOnce(&str) -> T + Send + 'static,
@@ -243,7 +263,7 @@ struct Slot<V> {
 #[derive(Default)]
 struct CacheMaps {
     rims: HashMap<String, Slot<(Bytes, NvidiaSignedRim)>>,
-    statuses: HashMap<String, Slot<(Bytes, ClaimedStatus)>>,
+    statuses: HashMap<String, Slot<Bytes>>,
 }
 
 impl CacheMaps {
@@ -255,7 +275,7 @@ impl CacheMaps {
         &mut self.rims
     }
 
-    fn statuses(&mut self) -> &mut HashMap<String, Slot<(Bytes, ClaimedStatus)>> {
+    fn statuses(&mut self) -> &mut HashMap<String, Slot<Bytes>> {
         &mut self.statuses
     }
 }
@@ -411,12 +431,12 @@ impl Forwarder {
         Ok((Bytes::from(body), rim))
     }
 
-    /// Freshness is checked against `prepared_at` once recording finishes, not during fetch.
+    /// Freshness is checked against `verified_at` once recording finishes, not during fetch.
     async fn fetch_status(
         &self,
         cert_id: CertIdDigest,
         request: Bytes,
-    ) -> std::result::Result<(Bytes, ClaimedStatus), String> {
+    ) -> std::result::Result<Bytes, String> {
         let canonical = cert_id.status_url();
         let response = self
             .upstream
@@ -430,13 +450,14 @@ impl Forwarder {
         let body = read_ok_body(response, MAX_STATUS_BYTES)
             .await
             .map_err(|e| format!("{canonical}: {e}"))?;
-        let status =
-            ClaimedStatus::parse(&body, cert_id).map_err(|e| format!("{canonical}: {e}"))?;
-        Ok((Bytes::from(body), status))
+        ClaimedStatus::parse(&body, cert_id).map_err(|e| format!("{canonical}: {e}"))?;
+        Ok(Bytes::from(body))
     }
 }
 
 impl AnswerBackend for Forwarder {
+    type Status = ();
+
     async fn rim(&self, id: &str) -> std::result::Result<(Bytes, NvidiaSignedRim), String> {
         self.cache
             .get_or_fetch(CacheMaps::rims, rim_url(id), || self.fetch_rim(id))
@@ -447,13 +468,15 @@ impl AnswerBackend for Forwarder {
         &self,
         cert_id: CertIdDigest,
         request: Bytes,
-    ) -> std::result::Result<(Bytes, ClaimedStatus), String> {
+    ) -> std::result::Result<(Bytes, ()), String> {
         // Safe to coalesce by CertID: offline verification replays one stored status per cert.
-        self.cache
+        let body = self
+            .cache
             .get_or_fetch(CacheMaps::statuses, cert_id.status_url(), || {
                 self.fetch_status(cert_id, request)
             })
-            .await
+            .await?;
+        Ok((body, ()))
     }
 }
 
@@ -655,7 +678,7 @@ mod tests {
     async fn forwarder_caches_valid_answers_and_records_under_site_urls() {
         let server = FakeServer::start(b200_handler()).await;
         let runtime = tokio::runtime::Handle::current();
-        let ((), record) = record_during(server.upstream(), move |base| {
+        let ((), outcome) = record_during(server.upstream(), move |base| {
             let base = base.to_string();
             runtime.block_on(async move {
                 let c = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -678,9 +701,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(record.first_refusal, None);
+        let ListenerOutcome::Clean(served) = outcome else {
+            panic!("expected clean recording outcome, got: {outcome:?}");
+        };
         assert_eq!(server.hits.load(Ordering::SeqCst), 2);
-        let urls: Vec<String> = record.served.into_iter().map(|s| s.url).collect();
+        let urls: Vec<String> = served.iter().map(|s| s.url.clone()).collect();
         assert_eq!(urls, vec![rim_url(RIMS[0]), status_url(&cert_ids()[0])]);
     }
 

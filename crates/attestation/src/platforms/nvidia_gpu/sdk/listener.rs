@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use super::rim::NvidiaSignedRim;
 use super::rim_url;
-use super::status::{CertIdDigest, ClaimedStatus};
+use super::status::{CertIdDigest, CheckedStatus, ClaimedStatus};
 use crate::collateral::{refused, HeldBodies, Store};
 use crate::error::Result;
 use crate::platforms::nvidia_gpu::site::{is_rim_id, RIM_PATH};
@@ -28,25 +28,110 @@ const MAX_REQUEST_BYTES: usize = 4096;
 
 /// One object the listener served, and what it claims.
 #[derive(Debug)]
-pub(crate) struct Served {
+pub(crate) struct Served<S> {
     pub url: String,
     pub body: Bytes,
-    pub claims: Claims,
+    pub claims: Claims<S>,
 }
 
 /// What a served RIM or status claims, as checked before serving it.
 #[derive(Debug)]
-pub(crate) enum Claims {
+pub(crate) enum Claims<S> {
     Rim(NvidiaSignedRim),
-    Status(ClaimedStatus),
+    Status(S),
 }
 
-/// What the listener did: each object it served, once, and why it first
-/// refused a request.
-#[derive(Debug, Default)]
-pub(crate) struct Record {
-    pub served: Vec<Served>,
-    pub first_refusal: Option<String>,
+/// Objects served during a clean listener run (no request was refused).
+#[derive(Debug)]
+pub(crate) struct ServedObjects<S>(Vec<Served<S>>);
+
+impl<S> ServedObjects<S> {
+    #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+    pub(super) fn rims(&self) -> Vec<NvidiaSignedRim> {
+        self.0
+            .iter()
+            .filter_map(|served| match &served.claims {
+                Claims::Rim(rim) => Some(*rim),
+                Claims::Status(_) => None,
+            })
+            .collect()
+    }
+
+    #[cfg(any(test, all(feature = "nvidia-gpu-attest", target_os = "linux")))]
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, Served<S>> {
+        self.0.iter()
+    }
+
+    #[cfg(all(feature = "nvidia-gpu-attest", target_os = "linux"))]
+    pub(super) fn into_vec(self) -> Vec<Served<S>> {
+        self.0
+    }
+
+    #[cfg(all(test, feature = "nvidia-gpu-attest", target_os = "linux"))]
+    pub(super) fn from_served(served: Vec<Served<S>>) -> Self {
+        Self(served)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Outcome of a loopback listener run once the worker returns.
+#[derive(Debug)]
+pub(crate) enum ListenerOutcome<S> {
+    Clean(ServedObjects<S>),
+    Refused(String),
+}
+
+#[cfg(any(test, all(feature = "nvidia-gpu-attest", target_os = "linux")))]
+impl<S> ListenerOutcome<S> {
+    /// Combine the listener's outcome with the worker's result.
+    /// A listener refusal takes precedence over any SDK error caused by a 404.
+    pub(crate) fn resolve<T>(self, work: Result<T>) -> Result<(T, ServedObjects<S>)> {
+        match self {
+            Self::Clean(served) => Ok((work?, served)),
+            Self::Refused(reason) => Err(refused(reason)),
+        }
+    }
+}
+
+enum ListenerLog<S> {
+    Clean(Vec<Served<S>>),
+    Refused(String),
+    Closed,
+}
+
+impl<S> Default for ListenerLog<S> {
+    fn default() -> Self {
+        Self::Clean(Vec::new())
+    }
+}
+
+impl<S> ListenerLog<S> {
+    fn serve(&mut self, served: Served<S>) {
+        let Self::Clean(list) = self else {
+            return;
+        };
+        if !list.iter().any(|s| s.url == served.url) {
+            list.push(served);
+        }
+    }
+
+    fn refuse(&mut self, reason: String) {
+        if matches!(self, Self::Clean(_)) {
+            *self = Self::Refused(reason);
+        }
+    }
+
+    fn close(&mut self) -> ListenerOutcome<S> {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Clean(served) => ListenerOutcome::Clean(ServedObjects(served)),
+            Self::Refused(reason) => ListenerOutcome::Refused(reason),
+            Self::Closed => ListenerOutcome::Refused("loopback listener already closed".into()),
+        }
+    }
 }
 
 /// The SDK sends a request's headers and body as soon as it connects.
@@ -63,6 +148,8 @@ static WORKERS: Semaphore = Semaphore::const_new(MAX_WORKERS);
 /// enforce their own I/O timeouts; returning `Err` replies 404 and records the
 /// first refusal.
 pub(super) trait AnswerBackend: Send + Sync + 'static {
+    type Status: Send + 'static;
+
     /// Validated RIM body and claims for `id` (already checked by [`is_rim_id`]).
     fn rim(
         &self,
@@ -75,7 +162,7 @@ pub(super) trait AnswerBackend: Send + Sync + 'static {
         &self,
         cert_id: CertIdDigest,
         request: Bytes,
-    ) -> impl Future<Output = std::result::Result<(Bytes, ClaimedStatus), String>> + Send;
+    ) -> impl Future<Output = std::result::Result<(Bytes, Self::Status), String>> + Send;
 }
 
 /// Run `work` on a thread of its own, given the URL of a loopback listener that
@@ -85,7 +172,11 @@ pub(super) trait AnswerBackend: Send + Sync + 'static {
 /// the URL's random path: anything else gets 404 and is not recorded. A RIM
 /// the caller supplied whose signature anything but a chain NVIDIA's RIM root
 /// issued could check is an error, and `work` does not run.
-pub(crate) async fn answer_during<T, W>(store: &Store, now: i64, work: W) -> Result<(T, Record)>
+pub(crate) async fn answer_during<T, W>(
+    store: &Store,
+    now: i64,
+    work: W,
+) -> Result<(T, ListenerOutcome<CheckedStatus>)>
 where
     T: Send + 'static,
     W: FnOnce(&str) -> T + Send + 'static,
@@ -97,26 +188,53 @@ where
 /// Run `work` on a worker thread (bounded by [`WORKERS`]), passing the base URL
 /// `http://127.0.0.1:<port>/<token>` of a loopback listener backed by `backend`.
 /// Serves until `work` returns, even if this future is dropped first.
-pub(super) async fn serve_during<B, T, W>(backend: B, work: W) -> Result<(T, Record)>
+pub(super) async fn serve_during<B, T, W>(
+    backend: B,
+    work: W,
+) -> Result<(T, ListenerOutcome<B::Status>)>
 where
     B: AnswerBackend,
     T: Send + 'static,
     W: FnOnce(&str) -> T + Send + 'static,
 {
     let answers = Arc::new(Answers::new(backend, random_token()?));
-    let socket = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| refused(format!("loopback listener: {e}")))?;
-    let address = socket
-        .local_addr()
-        .map_err(|e| refused(format!("loopback listener: {e}")))?;
-    let url = format!("http://{address}{}", answers.under);
+    let (socket, url) = bind_loopback(&answers.under).await?;
     let worker = WORKERS
         .acquire()
         .await
         .map_err(|e| refused(format!("GPU verification worker: {e}")))?;
     let (work_running, work_done) = oneshot::channel::<()>();
     let listening = tokio::spawn(answer_until(work_done, socket, answers));
+    let working = spawn_worker(worker, work_running, url, work)?;
+    let result = working
+        .await
+        .map_err(|_| refused("GPU verification worker ended without a result"))?;
+    let outcome = listening
+        .await
+        .map_err(|e| refused(format!("loopback listener: {e}")))?;
+    Ok((result, outcome))
+}
+
+async fn bind_loopback(under: &str) -> Result<(TcpListener, String)> {
+    let socket = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| refused(format!("loopback listener: {e}")))?;
+    let address = socket
+        .local_addr()
+        .map_err(|e| refused(format!("loopback listener: {e}")))?;
+    Ok((socket, format!("http://{address}{under}")))
+}
+
+fn spawn_worker<T, W>(
+    worker: tokio::sync::SemaphorePermit<'static>,
+    work_running: oneshot::Sender<()>,
+    url: String,
+    work: W,
+) -> Result<oneshot::Receiver<T>>
+where
+    T: Send + 'static,
+    W: FnOnce(&str) -> T + Send + 'static,
+{
     let (finished, working) = oneshot::channel();
     // Not the blocking pool: a caller may hold every one of its threads.
     std::thread::Builder::new()
@@ -127,20 +245,14 @@ where
             drop(work_running);
         })
         .map_err(|e| refused(format!("GPU verification worker: {e}")))?;
-    let result = working
-        .await
-        .map_err(|_| refused("GPU verification worker ended without a result"))?;
-    let record = listening
-        .await
-        .map_err(|e| refused(format!("loopback listener: {e}")))?;
-    Ok((result, record))
+    Ok(working)
 }
 
 async fn answer_until<B: AnswerBackend>(
     mut work_done: oneshot::Receiver<()>,
     socket: TcpListener,
     answers: Arc<Answers<B>>,
-) -> Record {
+) -> ListenerOutcome<B::Status> {
     let mut connections = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -151,21 +263,28 @@ async fn answer_until<B: AnswerBackend>(
             answers.refuse("the loopback listener stopped accepting".into());
             break;
         };
-        let connection_answers = answers.clone();
-        let service = hyper::service::service_fn(move |request| {
-            let answers = connection_answers.clone();
-            async move { Ok::<_, Infallible>(answers.respond(request).await) }
-        });
-        connections.spawn(
-            hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service),
-        );
+        spawn_connection(&mut connections, stream, Arc::clone(&answers));
         while connections.try_join_next().is_some() {}
     }
     drop(connections);
-    std::mem::take(&mut *answers.lock_record())
+    answers.close()
+}
+
+fn spawn_connection<B: AnswerBackend>(
+    connections: &mut JoinSet<hyper::Result<()>>,
+    stream: tokio::net::TcpStream,
+    answers: Arc<Answers<B>>,
+) {
+    let service = hyper::service::service_fn(move |request| {
+        let answers = Arc::clone(&answers);
+        async move { Ok::<_, Infallible>(answers.respond(request).await) }
+    });
+    connections.spawn(
+        hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .serve_connection(TokioIo::new(stream), service),
+    );
 }
 
 /// A random 128-bit token, lowercase hex.
@@ -176,11 +295,11 @@ fn random_token() -> Result<String> {
     Ok(hex::encode(token))
 }
 
-struct Answers<B> {
+struct Answers<B: AnswerBackend> {
     /// The path every request the SDK sends starts with: `/` and the token.
     under: String,
     backend: B,
-    record: Mutex<Record>,
+    log: Mutex<ListenerLog<B::Status>>,
 }
 
 impl<B: AnswerBackend> Answers<B> {
@@ -188,25 +307,16 @@ impl<B: AnswerBackend> Answers<B> {
         Self {
             under: format!("/{token}"),
             backend,
-            record: Mutex::default(),
+            log: Mutex::default(),
         }
     }
 
     async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
-        let method = request.method().clone();
         let Some(path) = request.uri().path().strip_prefix(&self.under) else {
             return not_found();
         };
         let path = path.to_string();
-        let answer = match (&method, path.as_str()) {
-            _ if request.uri().query().is_some() => Err(format!("unexpected query in {path}")),
-            (&Method::GET, rim) if rim.starts_with(RIM_PATH) => {
-                self.rim(&rim[RIM_PATH.len()..]).await
-            }
-            (&Method::POST, "") => self.status(request.into_body()).await,
-            _ => Err(format!("unexpected request {method} {path}")),
-        };
-        match answer {
+        match self.route(&path, request).await {
             Ok(served) => {
                 let response = Response::new(Full::new(served.body.clone()));
                 self.serve(served);
@@ -219,7 +329,24 @@ impl<B: AnswerBackend> Answers<B> {
         }
     }
 
-    async fn rim(&self, id: &str) -> std::result::Result<Served, String> {
+    async fn route(
+        &self,
+        path: &str,
+        request: Request<Incoming>,
+    ) -> std::result::Result<Served<B::Status>, String> {
+        if request.uri().query().is_some() {
+            return Err(format!("unexpected query in {path}"));
+        }
+        match (request.method(), path) {
+            (&Method::GET, rim) if rim.starts_with(RIM_PATH) => {
+                self.rim(&rim[RIM_PATH.len()..]).await
+            }
+            (&Method::POST, "") => self.status(request.into_body()).await,
+            (method, _) => Err(format!("unexpected request {method} {path}")),
+        }
+    }
+
+    async fn rim(&self, id: &str) -> std::result::Result<Served<B::Status>, String> {
         if !is_rim_id(id) {
             return Err(format!("unexpected RIM id {id:?}"));
         }
@@ -231,7 +358,7 @@ impl<B: AnswerBackend> Answers<B> {
         })
     }
 
-    async fn status(&self, request: Incoming) -> std::result::Result<Served, String> {
+    async fn status(&self, request: Incoming) -> std::result::Result<Served<B::Status>, String> {
         let collected = tokio::time::timeout(
             BODY_READ_TIMEOUT,
             Limited::new(request, MAX_REQUEST_BYTES).collect(),
@@ -249,20 +376,21 @@ impl<B: AnswerBackend> Answers<B> {
         })
     }
 
-    fn serve(&self, served: Served) {
-        let mut record = self.lock_record();
-        if !record.served.iter().any(|s| s.url == served.url) {
-            record.served.push(served);
-        }
+    fn serve(&self, served: Served<B::Status>) {
+        self.lock_log().serve(served);
     }
 
     fn refuse(&self, reason: String) {
         log::warn!("NVIDIA GPU local verification refused the SDK: {reason}");
-        self.lock_record().first_refusal.get_or_insert(reason);
+        self.lock_log().refuse(reason);
     }
 
-    fn lock_record(&self) -> MutexGuard<'_, Record> {
-        self.record.lock().unwrap_or_else(|e| e.into_inner())
+    fn close(&self) -> ListenerOutcome<B::Status> {
+        self.lock_log().close()
+    }
+
+    fn lock_log(&self) -> MutexGuard<'_, ListenerLog<B::Status>> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -287,6 +415,8 @@ impl HeldAnswers {
 }
 
 impl AnswerBackend for HeldAnswers {
+    type Status = CheckedStatus;
+
     async fn rim(&self, id: &str) -> std::result::Result<(Bytes, NvidiaSignedRim), String> {
         let (body, rim) = self
             .rims
@@ -299,15 +429,14 @@ impl AnswerBackend for HeldAnswers {
         &self,
         cert_id: CertIdDigest,
         _request: Bytes,
-    ) -> std::result::Result<(Bytes, ClaimedStatus), String> {
+    ) -> std::result::Result<(Bytes, CheckedStatus), String> {
         let url = cert_id.status_url();
         let body = self
             .held
             .get(&url)
             .ok_or_else(|| format!("the verifier holds no status for {url}"))?;
-        let status = ClaimedStatus::parse(body, cert_id).map_err(|e| format!("{url}: {e}"))?;
-        status
-            .check_at(self.now)
+        let status = ClaimedStatus::parse(body, cert_id)
+            .and_then(|parsed| parsed.check_at(self.now))
             .map_err(|e| format!("{url}: {e}"))?;
         Ok((Bytes::copy_from_slice(body), status))
     }
@@ -378,19 +507,37 @@ mod tests {
 
     /// The record of a listener on `store` at `now`, after `asks` ran
     /// against its URL as the blocking work.
-    async fn record_after<F, Fut>(store: &Store, now: i64, asks: F) -> Record
+    async fn outcome_after<F, Fut>(
+        store: &Store,
+        now: i64,
+        asks: F,
+    ) -> ListenerOutcome<CheckedStatus>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: Future<Output = ()>,
     {
         let runtime = tokio::runtime::Handle::current();
         let work = move |url: &str| runtime.block_on(asks(url.to_string()));
-        let ((), record) = answer_during(store, now, work).await.unwrap();
-        record
+        let ((), outcome) = answer_during(store, now, work).await.unwrap();
+        outcome
     }
 
-    fn served_urls(record: &Record) -> Vec<String> {
-        let mut urls: Vec<String> = record.served.iter().map(|s| s.url.clone()).collect();
+    fn expect_clean(outcome: ListenerOutcome<CheckedStatus>) -> ServedObjects<CheckedStatus> {
+        match outcome {
+            ListenerOutcome::Clean(served) => served,
+            ListenerOutcome::Refused(reason) => panic!("expected clean outcome, got: {reason}"),
+        }
+    }
+
+    fn expect_refused(outcome: ListenerOutcome<CheckedStatus>) -> String {
+        match outcome {
+            ListenerOutcome::Refused(reason) => reason,
+            ListenerOutcome::Clean(served) => panic!("expected refusal, got: {served:?}"),
+        }
+    }
+
+    fn served_urls(served: &ServedObjects<CheckedStatus>) -> Vec<String> {
+        let mut urls: Vec<String> = served.iter().map(|s| s.url.clone()).collect();
         urls.sort();
         urls
     }
@@ -398,7 +545,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_held_rim_and_status_the_sdk_asks_for_is_served_once() {
         let ctx = Context::held(selection());
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             for id in RIMS {
                 let (code, body) = get(&base, &format!("{RIM_PATH}{id}")).await;
                 assert_eq!((code, body), (200, read(&format!("rims/{id}.json"))));
@@ -411,13 +558,13 @@ mod tests {
             }
         })
         .await;
-        assert_eq!(record.first_refusal, None);
+        let served = expect_clean(outcome);
         let mut expected: Vec<String> = RIMS.iter().map(|id| rim_url(id)).collect();
         expected.extend(cert_ids().iter().map(|id| status_url(id)));
         expected.sort();
-        assert_eq!(served_urls(&record), expected);
-        for served in &record.served {
-            match &served.claims {
+        assert_eq!(served_urls(&served), expected);
+        for item in served.iter() {
+            match &item.claims {
                 Claims::Status(status) => {
                     assert!(status.validity_end() >= DEVICE_CHAIN_STATUS_TIME + DAY)
                 }
@@ -434,7 +581,7 @@ mod tests {
             .filter(|(url, ..)| *url != status_url(&missing_status) && *url != rim_url(RIMS[1]))
             .collect();
         let ctx = Context::held(partial);
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             assert_eq!(ask_status(&base, &missing_status).await, (404, vec![]));
             assert_eq!(
                 get(&base, &format!("{RIM_PATH}{}", RIMS[1])).await,
@@ -442,8 +589,7 @@ mod tests {
             );
         })
         .await;
-        assert!(record.served.is_empty());
-        let refusal = record.first_refusal.unwrap();
+        let refusal = expect_refused(outcome);
         assert!(refusal.contains(&cert_ids()[0]));
 
         let nothing_held = Context::held([]);
@@ -463,12 +609,12 @@ mod tests {
                 crate::collateral::LookupPolicy::Standard,
             )
             .unwrap();
-        let record = record_after(&attached_only, CAPTURED, |base| async move {
+        let outcome = outcome_after(&attached_only, CAPTURED, |base| async move {
             assert_eq!(ask_status(&base, &cert_ids()[0]).await.0, 404);
             assert_eq!(get(&base, &format!("{RIM_PATH}{}", RIMS[0])).await.0, 404);
         })
         .await;
-        assert!(record.served.is_empty());
+        let _ = expect_refused(outcome);
     }
 
     /// The driver RIM with a `KeyName`, a key other than its signer chain's.
@@ -519,11 +665,11 @@ mod tests {
             })
             .collect();
         let ctx = Context::held(swapped);
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             assert_eq!(ask_status(&base, &cert_ids()[0]).await, (404, vec![]));
         })
         .await;
-        let refusal = record.first_refusal.unwrap();
+        let refusal = expect_refused(outcome);
         assert!(refusal.contains("another certificate"));
     }
 
@@ -531,31 +677,43 @@ mod tests {
     async fn each_status_is_judged_at_the_verification_time() {
         let served_at = |now: i64| async move {
             let ctx = Context::held(selection());
-            let record = record_after(ctx.store(), now, |base| async move {
-                for cert_id in cert_ids() {
-                    ask_status(&base, &cert_id).await;
-                }
+            let runtime = tokio::runtime::Handle::current();
+            let (ok_urls, outcome) = answer_during(ctx.store(), now, move |base| {
+                let base = base.to_string();
+                runtime.block_on(async move {
+                    let mut answered = Vec::new();
+                    for cert_id in cert_ids() {
+                        if ask_status(&base, &cert_id).await.0 == 200 {
+                            answered.push(status_url(&cert_id));
+                        }
+                    }
+                    answered.sort();
+                    answered
+                })
             })
-            .await;
-            (served_urls(&record), record.first_refusal)
+            .await
+            .unwrap();
+            (ok_urls, outcome)
         };
         let all: Vec<String> = cert_ids().iter().map(|id| status_url(id)).collect();
 
         let last_second = DEVICE_CHAIN_STATUS_TIME + DAY;
-        assert_eq!(served_at(last_second).await, (all.clone(), None));
+        let (answered, outcome) = served_at(last_second).await;
+        assert_eq!(answered, all);
+        assert_eq!(served_urls(&expect_clean(outcome)), all);
 
-        let (served, refusal) = served_at(last_second + 1).await;
+        let (answered, outcome) = served_at(last_second + 1).await;
         let rim_signers: Vec<String> = all
             .iter()
             .filter(|url| !DEVICE_CHAIN.iter().any(|id| url.ends_with(id)))
             .cloned()
             .collect();
-        assert_eq!(served, rim_signers);
-        assert!(refusal.unwrap().contains("past its nextUpdate"));
+        assert_eq!(answered, rim_signers);
+        assert!(expect_refused(outcome).contains("past its nextUpdate"));
 
-        let (served, refusal) = served_at(DEVICE_CHAIN_STATUS_TIME - 1).await;
-        assert!(served.is_empty());
-        assert!(refusal.unwrap().contains("dated after"));
+        let (answered, outcome) = served_at(DEVICE_CHAIN_STATUS_TIME - 1).await;
+        assert!(answered.is_empty());
+        assert!(expect_refused(outcome).contains("dated after"));
     }
 
     /// The SDK's request for the first certificate, rebuilt by `edit`.
@@ -578,7 +736,7 @@ mod tests {
                 der::asn1::OctetString::new(vec![0; MAX_REQUEST_BYTES]).unwrap();
         });
         let ctx = Context::held(selection());
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             assert_eq!(get(&base, "").await.0, 404);
             assert_eq!(get(&base, "/v1/rim").await.0, 404);
             assert_eq!(
@@ -599,7 +757,7 @@ mod tests {
             assert_eq!(put.unwrap().status().as_u16(), 404);
         })
         .await;
-        assert!(record.served.is_empty());
+        let _ = expect_refused(outcome);
     }
 
     /// What another process on loopback could ask without the listener's URL.
@@ -627,27 +785,28 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_without_the_token_change_nothing() {
         let ctx = Context::held(selection());
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             ask_without_the_token(&base).await;
         })
         .await;
-        assert!(record.served.is_empty());
-        assert_eq!(record.first_refusal, None);
+        assert!(expect_clean(outcome).is_empty());
 
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             ask_without_the_token(&base).await;
             assert_eq!(ask_status(&base, &cert_ids()[0]).await.0, 200);
             ask_without_the_token(&base).await;
         })
         .await;
-        assert_eq!(served_urls(&record), [status_url(&cert_ids()[0])]);
-        assert_eq!(record.first_refusal, None);
+        assert_eq!(
+            served_urls(&expect_clean(outcome)),
+            [status_url(&cert_ids()[0])]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connection_that_sends_no_headers_is_closed() {
         let ctx = Context::held(selection());
-        let record = record_after(ctx.store(), CAPTURED, |base| async move {
+        let outcome = outcome_after(ctx.store(), CAPTURED, |base| async move {
             let address = base
                 .trim_start_matches("http://")
                 .split('/')
@@ -668,7 +827,32 @@ mod tests {
             );
         })
         .await;
-        assert!(record.served.is_empty());
+        assert!(expect_clean(outcome).is_empty());
+    }
+
+    #[test]
+    fn listener_log_keeps_first_refusal_and_ignores_post_close_events() {
+        let mut log: ListenerLog<()> = ListenerLog::default();
+        log.refuse("first reason".into());
+        log.refuse("second reason".into());
+        log.serve(Served {
+            url: "https://example.invalid/after-refusal".into(),
+            body: Bytes::new(),
+            claims: Claims::Status(()),
+        });
+        let err = log
+            .close()
+            .resolve::<()>(Err(AttestationError::Other(anyhow::anyhow!("sdk 404"))))
+            .unwrap_err();
+        assert!(err.to_string().contains("first reason"), "{err}");
+
+        log.refuse("late refusal".into());
+        log.serve(Served {
+            url: "https://example.invalid/late-serve".into(),
+            body: Bytes::new(),
+            claims: Claims::Status(()),
+        });
+        assert!(matches!(log.close(), ListenerOutcome::Refused(_)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
