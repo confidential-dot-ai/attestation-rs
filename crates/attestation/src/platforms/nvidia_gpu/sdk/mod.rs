@@ -111,11 +111,11 @@ pub(crate) mod local {
 
     pub use super::ffi::init_sdk;
     use super::findings::{earliest_rim_signer_expiry, judge};
-    use super::listener::{answer_during, Claims, Record};
-    use super::rim::NvidiaSignedRim;
+    use super::listener::{answer_during, Claims, Served, ServedObjects};
     pub(crate) use super::selection::check_selected;
+    use super::status::CheckedStatus;
     use super::{ffi, refuse_proxy_variables, SdkInput};
-    use crate::collateral::{refused, CollateralUsed, Source, Store};
+    use crate::collateral::{CollateralUsed, Source, Store};
     use crate::error::{AttestationError, Result};
     use crate::platforms::nvidia_gpu::gpu_nonce;
     use crate::platforms::nvidia_gpu::rules::user_nonce;
@@ -146,26 +146,14 @@ pub(crate) mod local {
         refuse_proxy_variables(is_set)?;
         let nonce = gpu_nonce(user_nonce(params)?, &bundle.binding);
         let input = SdkInput::new(bundle, nonce, now)?;
-        let (findings, record) = answer_during(store, now, move |listener_url| {
+        let (findings, outcome) = answer_during(store, now, move |listener_url| {
             ffi::findings(&input, listener_url)
         })
         .await?;
-        if let Some(refusal) = &record.first_refusal {
-            return Err(refused(refusal));
-        }
-        let findings = findings?;
-        let rims = served_rims(&record);
+        let (findings, served) = outcome.resolve(findings)?;
+        let rims = served.rims();
         let result = judge(&findings, &rims, bundle, params, &nonce, now)?;
-        Ok((result, collateral_used(store, record, &findings, now)))
-    }
-
-    pub(super) fn served_rims(record: &Record) -> Vec<NvidiaSignedRim> {
-        let claims = record.served.iter().map(|served| &served.claims);
-        let rims = claims.filter_map(|claims| match claims {
-            Claims::Rim(rim) => Some(*rim),
-            Claims::Status(_) => None,
-        });
-        rims.collect()
+        Ok((result, collateral_used(store, served, &findings, now)))
     }
 
     /// One entry per object the listener served, each recorded in `store`
@@ -174,31 +162,38 @@ pub(crate) mod local {
     /// `findings` expires.
     pub(super) fn collateral_used(
         store: &Store,
-        record: Record,
+        served: ServedObjects<CheckedStatus>,
         findings: &[Value],
         now: i64,
     ) -> Vec<CollateralUsed> {
         let rims_end = earliest_rim_signer_expiry(findings);
-        record
-            .served
+        served
+            .into_vec()
             .into_iter()
-            .map(|served| {
-                let (began, end) = match served.claims {
-                    Claims::Rim(rim) => (rim.signer_chain_began() <= now, rims_end),
-                    Claims::Status(status) => (true, Some(status.validity_end())),
-                };
-                store.record(served.url.clone(), served.body.to_vec(), None);
-                CollateralUsed {
-                    name: served.url,
-                    from: Source::Held,
-                    version: None,
-                    next_update: end,
-                    current: began && end.is_some_and(|end| now <= end),
-                    stale: false,
-                    floor: None,
-                }
-            })
+            .map(|item| to_collateral_used(store, item, rims_end, now))
             .collect()
+    }
+
+    fn to_collateral_used(
+        store: &Store,
+        served: Served<CheckedStatus>,
+        rims_end: Option<i64>,
+        now: i64,
+    ) -> CollateralUsed {
+        let (began, end) = match served.claims {
+            Claims::Rim(rim) => (rim.signer_chain_began() <= now, rims_end),
+            Claims::Status(status) => (status.checked_at() == now, Some(status.validity_end())),
+        };
+        store.record(served.url.clone(), served.body.to_vec(), None);
+        CollateralUsed {
+            name: served.url,
+            from: Source::Held,
+            version: None,
+            next_update: end,
+            current: began && end.is_some_and(|end| now <= end),
+            stale: false,
+            floor: None,
+        }
     }
 }
 
