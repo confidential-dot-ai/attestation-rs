@@ -48,6 +48,11 @@ pub struct SnpParams {
     /// chooses `REPORT_DATA` and can forge any registers; never pin such an
     /// image here, not even next to provider images.
     ///
+    /// Even on a provider image the guest kernel holds the registers, not the
+    /// platform: code running in that kernel can reset them and rewrite the
+    /// log. Their history holds only while the pinned image's guest kernel is
+    /// uncompromised; this is not equivalent to TDX `RTMR[3]`.
+    ///
     /// With debug allowed, the host can read and change guest memory, so
     /// register values are not protected against the host. Likewise with
     /// `min_tcb` unset: a host on firmware with known bugs can forge
@@ -184,7 +189,8 @@ pub struct SnpResult {
     /// results not from [`super::Snp::evaluate`]).
     pub crl_ok: Option<bool>,
     /// The guest kernel's measurement registers that `REPORT_DATA` commits to;
-    /// `None` unless the result [passed](Self::passed).
+    /// `None` unless the result [passed](Self::passed). The kernel holds them,
+    /// so they are only as trustworthy as the pinned image's kernel.
     pub measurement_registers: Option<MeasurementRegisters>,
     /// `measurement_registers` equal the expected ones (`None` outside
     /// measurement-register mode).

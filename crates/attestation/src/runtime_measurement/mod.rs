@@ -1,6 +1,9 @@
 //! Runtime measurement: what a confidential guest commits after launch, and
 //! in what order. The conventions are attestation-go's `runtimemeasure`,
-//! byte for byte, so either library verifies what the other's guests measure.
+//! byte for byte, so either library verifies what the other's guests measure,
+//! with one open difference: for KMR this library refuses an anchor
+//! ([`SeedKind::None`]), while attestation-go seeds `SHA384(anchor)` into a
+//! register.
 //!
 //! An anchor is whatever bytes distinguish one launch from another (a public
 //! key, a policy document, a configuration digest). It is hashed, never

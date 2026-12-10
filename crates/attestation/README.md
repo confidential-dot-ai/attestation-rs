@@ -168,8 +168,14 @@ A guest's journal can run ahead of its quote. To find the prefix the quote
 proves, call `runtime_measurement::match_binding_prefix` on a verified result.
 These functions take the whole `Verified` and refuse one whose `passed()` is
 false, including stale or below-floor collateral.
-`verify_binding`, `parse_journal` and the per-mechanism `Backend`s (TDX
-RTMR[3], SNP HOSTDATA, SNP KMR) are in the same module.
+`verify_binding`, `parse_journal` and the per-mechanism `Backend`s are in the
+same module. Each `Backend`'s `Capability` names its register holder:
+
+| Backend | Register | Holder | Guarantee |
+|---|---|---|---|
+| `TdxRtmr3` | TDX RTMR[3] | platform | The guest can only extend it; history survives a guest-kernel compromise. |
+| `SnpHostData` | SNP HOSTDATA | launch | Fixed at launch; nothing extends it. |
+| `SnpKmr` | SNP KMR | guest kernel | History holds only while the pinned image's guest kernel is uncompromised. |
 
 The `attest` feature adds the in-guest side: `Rtmr3Register` over
 `/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384` (Linux 6.16 or
@@ -183,6 +189,13 @@ A bare-metal SNP guest kernel with the measurement-register provider keeps 16
 SHA-384 registers and an event log, and writes a commitment to them and the
 requester's 64 bytes into `REPORT_DATA`. SNP evidence carries the log as
 `event_log`.
+
+The register holder differs from RTMR[3]. The TDX module holds RTMR[3], so the
+guest can only extend it, even after a guest-kernel compromise. The guest kernel
+holds KMR: code running in that kernel can reset the registers, rewrite the log
+and still get genuine reports with a matching commitment. KMR history holds
+only while the guest kernel of the pinned image is uncompromised; it is not
+equivalent to RTMR[3]. `Capability::holder` states this for each `Backend`.
 
 - `measurement_registers` (expected final values in index order, at most 16;
   later registers must be zero, `[]` = all zero) selects this mode. It needs
