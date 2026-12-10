@@ -38,7 +38,8 @@ fn check_status(url: &str, body: &[u8], at: i64) -> Result<()> {
     if cert_id.status_url() != url {
         return Err(refused("the status answers for another certificate"));
     }
-    ClaimedStatus::parse(body, cert_id)?.check_at(at)
+    ClaimedStatus::parse(body, cert_id)?.check_at(at)?;
+    Ok(())
 }
 
 /// A status request for each certificate `response` answers for, as the SDK
