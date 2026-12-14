@@ -171,6 +171,7 @@ stdin, GPU options, offline mode and failure exit codes.
   with no fetching.
 - [Migration](docs/migration.md): moving from v0.6.0 or earlier to the
   interface introduced in v0.7.0. These docs describe this checkout.
+- [Changelog](CHANGELOG.md): release notes and upgrade details by version.
 
 ## Build and check
 

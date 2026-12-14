@@ -12,7 +12,7 @@ libfuzzer-sys = "0.4"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 hex = "0.4"
 pem = "3"
-attestation = { path = "..", default-features = false, features = ["snp", "tdx", "gcp-tdx", "gcp-snp", "nvidia-gpu"] }
+attestation = { path = "..", default-features = false, features = ["snp", "tdx", "gcp-tdx", "gcp-snp", "nvidia-gpu", "fuzzing"] }
 
 # Not part of the repository workspace.
 [workspace]

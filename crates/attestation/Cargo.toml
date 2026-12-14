@@ -27,6 +27,8 @@ dstack = ["tdx"]       # dstack proxies TDX quotes via Unix socket
 nvidia-gpu = []
 # Tests only: `collateral::save_to_cache_dir` seeds a cache directory.
 test-vendor = []
+# Fuzz harness only: exposes `gcp_endorsement::fuzz_parse_golden` without `--cfg fuzzing`.
+fuzzing = []
 # `nvidia-gpu-attest` pulls in NVIDIA's official Rust attestation SDK
 # (nv-attestation-sdk). Build prereqs documented in README.md.
 nvidia-gpu-attest = ["nvidia-gpu", "dep:nv-attestation-sdk", "dep:x509-ocsp", "dep:roxmltree", "hyper/server"]

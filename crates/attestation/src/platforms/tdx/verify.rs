@@ -783,6 +783,7 @@ fn decode_quote(evidence: &TdxEvidence) -> Result<Vec<u8>> {
 /// left `None`: where those values live depends on the platform (quote body
 /// or vTPM). Collateral is [`check_collateral`], once every genuineness check
 /// of the platform has passed.
+#[cfg(any(test, feature = "az-tdx"))]
 pub(crate) fn verify_quote(
     quote_bytes: &[u8],
     params: &TdxParams,
