@@ -412,7 +412,8 @@ fn parse_golden(buf: &[u8]) -> std::result::Result<GoldenMeasurement, String> {
 
 /// Runs the reader over `data` as an unverified golden measurement, for the
 /// cargo-fuzz target in `crates/attestation/fuzz`.
-#[cfg(fuzzing)]
+#[cfg(any(fuzzing, feature = "fuzzing"))]
+#[doc(hidden)]
 pub fn fuzz_parse_golden(data: &[u8]) {
     let _ = parse_golden(data);
 }
