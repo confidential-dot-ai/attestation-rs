@@ -169,11 +169,8 @@ fn a_served_rim_is_current_only_once_its_signer_chain_began() {
             body: body.clone().into(),
             claims: super::listener::Claims::Rim(rim),
         };
-        let record = super::listener::Record {
-            served: vec![served],
-            first_refusal: None,
-        };
-        let used = super::local::collateral_used(Context::held([]).store(), record, &findings, now);
+        let served = super::listener::ServedObjects::from_served(vec![served]);
+        let used = super::local::collateral_used(Context::held([]).store(), served, &findings, now);
         used[0].current
     };
     assert!(current_at(rim.signer_chain_began()));
