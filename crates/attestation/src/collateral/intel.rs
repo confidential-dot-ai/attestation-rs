@@ -127,9 +127,11 @@ impl Collateral for TcbInfo {
         if body.id != "TDX" {
             return Err(refused(format!("TCB Info is for {:?}, not TDX", body.id)));
         }
-        if body.fmspc.and_then(|f| hex::decode(f).ok()).as_deref() != Some(fmspc) {
+        let supplied = body.fmspc.as_deref();
+        if supplied.and_then(|f| hex::decode(f).ok()).as_deref() != Some(fmspc) {
+            let supplied = supplied.unwrap_or("missing");
             return Err(refused(format!(
-                "TCB Info is not for FMSPC {}",
+                "TCB Info is for FMSPC {supplied:?}, not {}",
                 hex::encode(fmspc)
             )));
         }
@@ -343,7 +345,15 @@ mod tests {
     fn tcb_info_for_another_fmspc_or_without_its_chain_is_refused() {
         let json = file("tcb_info_70a06d070000.json");
         let other = [0x00, 0xa0, 0x6d, 0x08, 0x00, 0x00];
-        assert!(TcbInfo::verify(&json, Some(&text(CHAIN)), &other).is_err());
+        let Err(crate::error::AttestationError::CertChainError(why)) =
+            TcbInfo::verify(&json, Some(&text(CHAIN)), &other)
+        else {
+            panic!("TCB Info for another FMSPC was not refused");
+        };
+        assert_eq!(
+            why,
+            r#"TCB Info is for FMSPC "70a06d070000", not 00a06d080000"#
+        );
         assert!(tcb_info("tcb_info_70a06d070000.json", None).is_err());
         assert!(tcb_info("tcb_info_70a06d070000.json", Some(PLATFORM_CHAIN)).is_err());
     }
