@@ -37,28 +37,42 @@ const SWITCH_ARCH_CHECK: &str = "x-nvidia-switch-arch-check";
 struct TestSigner {
     anchor_der: Vec<u8>,
     anchor_spki_sha256: String,
+    anchor_key_der: Vec<u8>,
     leaf_der: Vec<u8>,
     key: p384::ecdsa::SigningKey,
 }
 
-static SIGNER: LazyLock<TestSigner> = LazyLock::new(|| {
-    let p384 = &rcgen::PKCS_ECDSA_P384_SHA384;
-    let anchor_key = rcgen::KeyPair::generate_for(p384).unwrap();
+fn anchor_params() -> rcgen::CertificateParams {
     let mut anchor = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     anchor.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     anchor
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Test NRAS anchor");
-    let anchor = anchor.self_signed(&anchor_key).unwrap();
+    anchor
+}
+
+static SIGNER: LazyLock<TestSigner> = LazyLock::new(|| {
+    let p384 = &rcgen::PKCS_ECDSA_P384_SHA384;
+    let anchor_key = rcgen::KeyPair::generate_for(p384).unwrap();
+    let anchor = anchor_params().self_signed(&anchor_key).unwrap();
     let leaf_key = rcgen::KeyPair::generate_for(p384).unwrap();
-    let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    // Like NRAS's signing certificates: no basicConstraints, and a keyUsage
+    // that allows digitalSignature. rcgen 0.13 writes keyUsage only beside
+    // another extension, here a SAN.
+    let mut leaf = rcgen::CertificateParams::new(vec!["nras-signer".into()]).unwrap();
     leaf.distinguished_name
         .push(rcgen::DnType::CommonName, "Test NRAS signer");
+    leaf.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+        rcgen::KeyUsagePurpose::KeyAgreement,
+    ];
     let leaf = leaf.signed_by(&leaf_key, &anchor, &anchor_key).unwrap();
     let key = p384::SecretKey::from_pkcs8_der(&leaf_key.serialize_der()).unwrap();
     TestSigner {
         anchor_der: anchor.der().to_vec(),
         anchor_spki_sha256: spki_sha256(anchor.der()),
+        anchor_key_der: anchor_key.serialize_der(),
         leaf_der: leaf.der().to_vec(),
         key: key.into(),
     }
@@ -77,6 +91,14 @@ fn spki_sha256(cert_der: &[u8]) -> String {
 /// SHA-256 of the test anchor's SPKI.
 pub(super) fn anchor_spki_sha256() -> &'static str {
     &SIGNER.anchor_spki_sha256
+}
+
+/// The pinned test anchor and its key, to issue certificates under it, and the
+/// anchor's DER as it appears at the top of an x5c chain.
+pub(super) fn test_anchor() -> (rcgen::Certificate, rcgen::KeyPair, &'static [u8]) {
+    let key = rcgen::KeyPair::try_from(SIGNER.anchor_key_der.as_slice()).unwrap();
+    let anchor = anchor_params().self_signed(&key).unwrap();
+    (anchor, key, &SIGNER.anchor_der)
 }
 
 fn test_jwks() -> NrasJwks {

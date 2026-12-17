@@ -524,6 +524,11 @@ const NRAS_TRUSTED_SPKI_SHA256: &[&str] = &[
     "ba14d00377699189b6762c22c744a9dbdc62aa9396097ada7150426c6ff39afc",
 ];
 
+/// The most certificates an x5c chain may carry. NRAS serves a signing leaf
+/// and the pinned intermediate (two); the cap leaves room for one more CA tier
+/// and bounds the parsing and signature checks a JWKS entry can demand.
+const MAX_X5C_CHAIN_LEN: usize = 4;
+
 /// Whether `spki_sha256` is a pinned NRAS anchor. Unit tests also pin the
 /// anchor they sign NRAS-shaped tokens under.
 fn is_trusted_nras_anchor(spki_sha256: &str) -> bool {
@@ -537,12 +542,15 @@ fn is_trusted_nras_anchor(spki_sha256: &str) -> bool {
 /// Validate the x5c certificate chain and return the leaf's P-384 verifying key.
 ///
 /// Checks, for a leaf-first chain:
+/// - the chain holds at most `MAX_X5C_CHAIN_LEN` certs;
 /// - every cert is within its validity period;
 /// - cert[i] is signed by cert[i+1] (EC or RSA);
 /// - each issuer (cert[i+1]) is a CA permitted to sign cert[i]: basicConstraints
 ///   cA=TRUE, pathLenConstraint satisfied, keyUsage (when present) includes
 ///   keyCertSign, and its subject matches cert[i]'s issuer (RFC 5280 §6.1 name
 ///   chaining);
+/// - the leaf is a signing certificate: keyUsage includes digitalSignature and
+///   it is not a CA;
 /// - the topmost cert's SPKI matches a pinned NVIDIA trust anchor.
 ///
 /// This is the load-bearing trust check: there is no raw-coordinate fallback
@@ -560,6 +568,12 @@ fn verify_x5c_chain_and_extract_key(
         return Err(AttestationError::JwsVerification(
             "x5c chain is empty".into(),
         ));
+    }
+    if chain.len() > MAX_X5C_CHAIN_LEN {
+        return Err(AttestationError::JwsVerification(format!(
+            "x5c chain has {} certificates, more than {MAX_X5C_CHAIN_LEN}",
+            chain.len()
+        )));
     }
 
     let certs: Vec<(Vec<u8>, x509_cert::Certificate)> = chain
@@ -621,6 +635,7 @@ fn verify_x5c_chain_and_extract_key(
         // the issuer must allow at least that many subordinate CA certs.
         check_issuer_is_ca(&certs[i + 1].1, &certs[i].1, i + 1, i)?;
     }
+    check_leaf_is_signer(&certs[0].1)?;
 
     // Pin the topmost cert against trusted SPKI hashes instead of requiring
     // self-signature (the NRAS intermediate is signed by an offline root CA
@@ -717,6 +732,39 @@ fn check_issuer_is_ca(
         )));
     }
 
+    Ok(())
+}
+
+/// Enforce that the leaf, whose key verifies the NRAS token, is a signing
+/// certificate (RFC 5280 §4.2.1.3, §4.2.1.9): keyUsage present with
+/// digitalSignature, and basicConstraints, when present, cA=FALSE.
+///
+/// NRAS signing certificates carry keyUsage digitalSignature and no
+/// basicConstraints. Their extendedKeyUsage is serverAuth/clientAuth, which
+/// does not name a token-signing purpose, so it is not checked.
+fn check_leaf_is_signer(leaf: &x509_cert::Certificate) -> Result<()> {
+    use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
+
+    let ku = leaf
+        .tbs_certificate
+        .get::<KeyUsage>()
+        .map_err(|e| AttestationError::JwsVerification(format!("x5c[0] keyUsage decode: {e}")))?;
+    if !ku.is_some_and(|(_critical, ku)| ku.digital_signature()) {
+        return Err(AttestationError::JwsVerification(
+            "x5c[0] keyUsage does not allow digitalSignature".into(),
+        ));
+    }
+    let bc = leaf
+        .tbs_certificate
+        .get::<BasicConstraints>()
+        .map_err(|e| {
+            AttestationError::JwsVerification(format!("x5c[0] basicConstraints decode: {e}"))
+        })?;
+    if bc.is_some_and(|(_critical, bc)| bc.ca) {
+        return Err(AttestationError::JwsVerification(
+            "x5c[0] is a CA (basicConstraints cA=TRUE) and cannot sign NRAS tokens".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1131,5 +1179,102 @@ mod tests {
             Err(AttestationError::JwsVerification(_)) => {}
             other => panic!("leaf-only chain must be rejected, got {other:?}"),
         }
+    }
+
+    fn signing_leaf() -> rcgen::CertificateParams {
+        // rcgen 0.13 writes keyUsage only beside another extension, here a SAN.
+        let mut leaf = rcgen::CertificateParams::new(vec!["nras-signer".into()]).unwrap();
+        leaf.distinguished_name
+            .push(rcgen::DnType::CommonName, "Test NRAS signer");
+        leaf.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf
+    }
+
+    /// A leaf-first x5c chain that ends at the pinned test anchor, with
+    /// `intermediates` unconstrained CAs between it and `leaf`.
+    fn x5c_under_test_anchor(leaf: rcgen::CertificateParams, intermediates: usize) -> Vec<String> {
+        let p384 = &rcgen::PKCS_ECDSA_P384_SHA384;
+        let (mut issuer, mut issuer_key, anchor_der) =
+            super::super::nras_token_tests::test_anchor();
+        let mut top_down = vec![anchor_der.to_vec()];
+        for depth in 0..intermediates {
+            let key = rcgen::KeyPair::generate_for(p384).unwrap();
+            let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca.distinguished_name
+                .push(rcgen::DnType::CommonName, format!("Test NRAS CA {depth}"));
+            let ca = ca.signed_by(&key, &issuer, &issuer_key).unwrap();
+            top_down.push(ca.der().to_vec());
+            (issuer, issuer_key) = (ca, key);
+        }
+        let leaf_key = rcgen::KeyPair::generate_for(p384).unwrap();
+        let leaf = leaf.signed_by(&leaf_key, &issuer, &issuer_key).unwrap();
+        top_down.push(leaf.der().to_vec());
+        top_down
+            .iter()
+            .rev()
+            .map(|der| STANDARD.encode(der))
+            .collect()
+    }
+
+    fn x5c_error(chain: &[String]) -> String {
+        match verify_x5c_chain_and_extract_key(chain, Some(now())) {
+            Err(AttestationError::JwsVerification(e)) => e,
+            other => panic!("chain must be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn x5c_signing_leaf_under_the_anchor_is_accepted() {
+        let mut explicit_not_ca = signing_leaf();
+        explicit_not_ca.is_ca = rcgen::IsCa::ExplicitNoCa;
+        for leaf in [signing_leaf(), explicit_not_ca] {
+            let chain = x5c_under_test_anchor(leaf, 0);
+            let r = verify_x5c_chain_and_extract_key(&chain, Some(now()));
+            assert!(r.is_ok(), "{r:?}");
+        }
+        let longest = x5c_under_test_anchor(signing_leaf(), MAX_X5C_CHAIN_LEN - 2);
+        assert_eq!(longest.len(), MAX_X5C_CHAIN_LEN);
+        assert!(verify_x5c_chain_and_extract_key(&longest, Some(now())).is_ok());
+    }
+
+    // A CA issued under the pinned intermediate can sign certificates; it must
+    // not also be accepted as the key that signs NRAS tokens.
+    #[test]
+    fn x5c_leaf_that_is_a_ca_is_rejected() {
+        let mut leaf = signing_leaf();
+        leaf.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        leaf.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+        ];
+        let e = x5c_error(&x5c_under_test_anchor(leaf, 0));
+        assert!(e.contains("x5c[0]") && e.contains("CA"), "{e}");
+    }
+
+    #[test]
+    fn x5c_leaf_without_digital_signature_is_rejected() {
+        let mut no_key_usage = signing_leaf();
+        no_key_usage.key_usages = vec![];
+        let mut encipher_only = signing_leaf();
+        encipher_only.key_usages = vec![rcgen::KeyUsagePurpose::KeyEncipherment];
+        for leaf in [no_key_usage, encipher_only] {
+            let e = x5c_error(&x5c_under_test_anchor(leaf, 0));
+            assert!(
+                e.contains("x5c[0]") && e.contains("digitalSignature"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn x5c_chain_over_the_length_cap_is_rejected() {
+        let chain = x5c_under_test_anchor(signing_leaf(), MAX_X5C_CHAIN_LEN - 1);
+        assert_eq!(chain.len(), MAX_X5C_CHAIN_LEN + 1);
+        let e = x5c_error(&chain);
+        assert!(e.contains("certificates"), "{e}");
+        // The count is refused before any entry is decoded.
+        let e = x5c_error(&vec!["not base64".to_string(); MAX_X5C_CHAIN_LEN + 1]);
+        assert!(e.contains("certificates"), "{e}");
     }
 }
