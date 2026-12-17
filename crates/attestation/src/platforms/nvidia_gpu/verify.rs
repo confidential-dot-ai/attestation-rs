@@ -1274,7 +1274,7 @@ mod tests {
         let e = x5c_error(&chain);
         assert!(e.contains("certificates"), "{e}");
         // The count is refused before any entry is decoded.
-        let e = x5c_error(&vec!["not base64".to_string(); 10_000]);
+        let e = x5c_error(&vec!["not base64".to_string(); MAX_X5C_CHAIN_LEN + 1]);
         assert!(e.contains("certificates"), "{e}");
     }
 }
