@@ -114,6 +114,15 @@ fn tdx_v4_evidence() -> serde_json::Value {
 }
 
 async fn post_verify(state: AppState, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let (status, _, json) = post_verify_with_retry_after(state, body).await;
+    (status, json)
+}
+
+/// `post_verify`, with the answer's `Retry-After` header.
+async fn post_verify_with_retry_after(
+    state: AppState,
+    body: serde_json::Value,
+) -> (StatusCode, Option<String>, serde_json::Value) {
     let resp = build_api_router(state)
         .oneshot(
             Request::builder()
@@ -126,10 +135,15 @@ async fn post_verify(state: AppState, body: serde_json::Value) -> (StatusCode, s
         .await
         .unwrap();
     let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, retry_after, serde_json::from_slice(&body).unwrap())
 }
 
 fn has_tee() -> bool {
@@ -1320,6 +1334,61 @@ async fn snp_vendor_rate_limit_is_unavailable_not_verification_success() {
 
 // --- End-to-end test: attest then verify ---
 
+/// The longest wait the live gate honours before it asks `/verify` again.
+const LIVE_VENDOR_WAIT_MAX: u64 = 30;
+
+/// The wait an answer of `/verify` asks for before the same request is sent
+/// again: its `Retry-After`, when the answer is `collateral_unavailable` and
+/// the wait is at most `LIVE_VENDOR_WAIT_MAX` seconds. The verifier waits out
+/// a vendor's short `Retry-After` itself and hands a longer one to its caller.
+fn vendor_wait(status: StatusCode, error: &str, retry_after: Option<&str>) -> Option<Duration> {
+    if status != StatusCode::BAD_GATEWAY || error != "collateral_unavailable" {
+        return None;
+    }
+    let seconds: u64 = retry_after?.parse().ok()?;
+    (seconds <= LIVE_VENDOR_WAIT_MAX).then(|| Duration::from_secs(seconds))
+}
+
+#[test]
+fn only_unavailable_collateral_with_a_bounded_retry_after_is_waited_out() {
+    let unavailable = |retry_after| {
+        vendor_wait(
+            StatusCode::BAD_GATEWAY,
+            "collateral_unavailable",
+            retry_after,
+        )
+    };
+    assert_eq!(unavailable(Some("10")), Some(Duration::from_secs(10)));
+    assert_eq!(unavailable(Some("30")), Some(Duration::from_secs(30)));
+    assert_eq!(unavailable(Some("31")), None);
+    assert_eq!(unavailable(Some("soon")), None);
+    assert_eq!(unavailable(None), None);
+    for (status, error) in [
+        (StatusCode::BAD_GATEWAY, "cert_fetch_failed"),
+        (StatusCode::UNPROCESSABLE_ENTITY, "verification_failed"),
+        (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
+        (StatusCode::OK, ""),
+    ] {
+        assert_eq!(vendor_wait(status, error, Some("10")), None, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_vendor_gets_an_answer_the_live_gate_waits_out() {
+    let base = vendor(vec![
+        ("/crl", 200, GENOA_CRL.to_vec()),
+        ("/Genoa/", 429, Vec::new()),
+    ])
+    .await;
+    let (status, retry_after, json) =
+        post_verify_with_retry_after(online_state(&base), snp_body(false)).await;
+    let error = json["error"].as_str().unwrap_or_default();
+    assert!(
+        vendor_wait(status, error, retry_after.as_deref()).is_some(),
+        "{status} {retry_after:?} {json}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "live vendor check: requires a TEE and available vendor collateral"]
 async fn live_vendor_attest_then_verify_roundtrip() {
@@ -1355,7 +1424,6 @@ async fn live_vendor_attest_then_verify_roundtrip() {
     let evidence = &attest_json["evidence"];
 
     // Step 2: Verify
-    let app = build_api_router(state);
     // This checks the round trip, on hosts whatever their TCB grade.
     let platform_name = platform.as_str().unwrap();
     let policy = if platform_name.ends_with("tdx") {
@@ -1369,27 +1437,28 @@ async fn live_vendor_attest_then_verify_roundtrip() {
         "policies": { platform_name: policy }
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/verify")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&verify_body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    if status != StatusCode::OK {
-        let body_str = String::from_utf8_lossy(&body);
-        panic!("verify returned {status}: {body_str}");
+    let (mut status, retry_after, mut verify_json) =
+        post_verify_with_retry_after(state.clone(), verify_body.clone()).await;
+    // The vendors rate-limit their collateral endpoints. Wait as the answer
+    // says and ask once more, with the same evidence and the same verifier.
+    // This helps when a vendor named the wait, as a rate limit does. For a
+    // failure without one the answer says 1 s while the verifier repeats its
+    // held failure for longer, so the second ask fails the same way.
+    let error = verify_json["error"].as_str().unwrap_or_default();
+    if let Some(wait) = vendor_wait(status, error, retry_after.as_deref()) {
+        let wait = wait + Duration::from_secs(1);
+        eprintln!(
+            "verify returned {status}: {verify_json}; asking again in {}s",
+            wait.as_secs()
+        );
+        tokio::time::sleep(wait).await;
+        (status, verify_json) = post_verify(state, verify_body).await;
     }
-    let verify_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "verify returned {status}: {verify_json}"
+    );
     assert_eq!(verify_json["passed"], true);
 }
 

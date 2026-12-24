@@ -152,10 +152,12 @@ jobs:
           CARGO_BUILD_JOBS: "2"
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
+        # Passing output is shown too: the test says there when it waited out a
+        # vendor's rate limit before it asked again.
         run: |
           set -euo pipefail
           live=(cargo nextest run --locked -p attestation-api --test api_tests
             --run-ignored only -E 'test(=live_vendor_attest_then_verify_roundtrip)'
-            --test-threads 1)
+            --test-threads 1 --success-output final)
           if [ -n "$SUDO" ]; then exec sudo -E env "PATH=$PATH" "${live[@]}"; fi
           "${live[@]}"
