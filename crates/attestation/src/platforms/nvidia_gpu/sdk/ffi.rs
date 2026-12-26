@@ -120,9 +120,11 @@ fn verify(input: &SdkInput, listener_url: &str) -> SdkResult<Vec<Value>> {
     }?;
     // SAFETY: `nvat_ocsp_client_options_free` frees what `nvat_ocsp_client_options_create_default` writes.
     let status_options = unsafe {
-        Handle::create("status client options", nvat::nvat_ocsp_client_options_free, |out| {
-            nvat::nvat_ocsp_client_options_create_default(out)
-        })
+        Handle::create(
+            "status client options",
+            nvat::nvat_ocsp_client_options_free,
+            |out| nvat::nvat_ocsp_client_options_create_default(out),
+        )
     }?;
     // SDK 2.x names certificates in status requests by SHA-256 unless told
     // otherwise. Held statuses are keyed by the SHA-1 CertID that SDK 1.2.0
