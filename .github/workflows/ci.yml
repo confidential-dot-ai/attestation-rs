@@ -112,14 +112,14 @@ jobs:
 
   nvidia-gpu-sdk:
     name: NVIDIA GPU local verification (SDK)
-    # The vendored libnvat links Ubuntu 24.04's libxml2 and ICU 74.
+    # The vendored libnvat is built on Ubuntu 24.04.
     runs-on: ubuntu-24.04
     env:
       NVAT_USE_SYSTEM_LIB: "1"
       LIBFAKETIME: /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev libxml2 libicu74 faketime
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev faketime
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: clippy
@@ -128,19 +128,19 @@ jobs:
       - name: Install the vendored libnvat
         env:
           # Bump all three together with c8s's image build.
-          LIBNVAT_REF: ghcr.io/confidential-dot-ai/libnvat@sha256:4b3c396dbe906b2f60042558ed0f2dc4791a96f840ba0970a6d358027c572819
-          LIBNVAT_SO_SHA256: 1dd6c5429632c8c9ae59aa687cf96593f01c5597afe342f72ec3d8d5ddb0bbae
-          NVAT_H_SHA256: c6c9f32538611c5dfca2a103bfba5a258156a5e7b035ef9f0b7e21f20151314b
+          LIBNVAT_REF: ghcr.io/confidential-dot-ai/libnvat@sha256:0dc00170d5ed63876a6e29ce51529361f1f6ba2c33919e4e76bec5ea5f7dd188
+          LIBNVAT_SO_SHA256: 73160732e6ba534f9e199b872903cc235af714eaf36f4a4ed279994c8ee4e66e
+          NVAT_H_SHA256: bdbc598d4bf73955caf3a1c855ebfe58d49f07c64fa22fb1bb09529b74aa1fec
         run: |
           set -euo pipefail
           vendor="$RUNNER_TEMP/libnvat"
           mkdir -p "$vendor"
           oras pull "$LIBNVAT_REF" -o "$vendor"
-          echo "$LIBNVAT_SO_SHA256  $vendor/libnvat.so.1.2.0" | sha256sum -c -
+          echo "$LIBNVAT_SO_SHA256  $vendor/libnvat.so.2.1.0" | sha256sum -c -
           echo "$NVAT_H_SHA256  $vendor/nvat.h" | sha256sum -c -
-          sudo install -m0755 "$vendor/libnvat.so.1.2.0" /usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0
-          sudo ln -sf libnvat.so.1.2.0 /usr/lib/x86_64-linux-gnu/libnvat.so.1
-          sudo ln -sf libnvat.so.1 /usr/lib/x86_64-linux-gnu/libnvat.so
+          sudo install -m0755 "$vendor/libnvat.so.2.1.0" /usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0
+          sudo ln -sf libnvat.so.2.1.0 /usr/lib/x86_64-linux-gnu/libnvat.so.2
+          sudo ln -sf libnvat.so.2 /usr/lib/x86_64-linux-gnu/libnvat.so
           sudo install -m0644 "$vendor/nvat.h" /usr/include/nvat.h
           sudo ldconfig
       # The library as the tests build it, then the SDK builds that ship.

@@ -7,6 +7,7 @@
     "oemid": "5703",
     "secboot": true,
     "ueid": "429642830443261298946467304028136857378647582545",
+    "x-nvidia-attester-claims": {},
     "x-nvidia-device-type": "gpu",
     "x-nvidia-gpu-arch-check": true,
     "x-nvidia-gpu-attestation-report-cert-chain": {
@@ -21,7 +22,7 @@
     "x-nvidia-gpu-attestation-report-nonce-match": true,
     "x-nvidia-gpu-attestation-report-parsed": true,
     "x-nvidia-gpu-attestation-report-signature-verified": true,
-    "x-nvidia-gpu-claims-version": "3.0",
+    "x-nvidia-gpu-claims-version": "4.0",
     "x-nvidia-gpu-driver-rim-cert-chain": {
       "x-nvidia-cert-expiration-date": "2028-04-23T05:42:55Z",
       "x-nvidia-cert-ocsp-nonce-matches": false,
@@ -49,6 +50,7 @@
     "x-nvidia-gpu-vbios-rim-signature-verified": true,
     "x-nvidia-gpu-vbios-rim-version-match": true,
     "x-nvidia-gpu-vbios-version": "97.00.E4.00.17",
-    "x-nvidia-mismatch-measurement-records": null
+    "x-nvidia-mismatch-measurement-records": null,
+    "x-nvidia-mismatch-opaque-data-records": null
   }
 ]

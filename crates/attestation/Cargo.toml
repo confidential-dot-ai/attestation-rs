@@ -110,7 +110,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 az-cvm-vtpm = { version = "0.8.1", default-features = false, features = ["attester"], optional = true }
-nv-attestation-sdk = { git = "https://github.com/NVIDIA/attestation-sdk", rev = "0c1be386a8fbb8f2766a6a556d10df86f5fed9d3", optional = true }
+nv-attestation-sdk = { git = "https://github.com/NVIDIA/attestation-sdk", rev = "da4949b4cd8e9ab95a27fced2eb08163877786a3", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
