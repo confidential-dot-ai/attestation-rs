@@ -55,7 +55,7 @@ pub(crate) async fn gather_bundle(
                 })
                 .collect(),
             arch,
-            claims_version: "2.0".into(),
+            claims_version: nras_claims_version(arch).into(),
         };
         requests.push(request);
     }
@@ -98,6 +98,18 @@ pub(crate) async fn gather_bundle(
     Ok((GpuCollateralSet { nras, jwks }, used))
 }
 
+/// The claims version asked of NRAS. Its v3 GPU endpoint refuses evidence from
+/// driver 595.112.13 under every claims version (error 4024); the v4 endpoint
+/// ([`NRAS_GPU_URL`](crate::platforms::nvidia_gpu::provider::NRAS_GPU_URL))
+/// takes 4.0 and answers 595.71.05 evidence with the same device claims. NVSwitch
+/// evidence stays on the v3 switch endpoint at 2.0.
+fn nras_claims_version(arch: NvidiaGpuArch) -> &'static str {
+    match arch.kind() {
+        NvidiaDeviceKind::Switch => "2.0",
+        NvidiaDeviceKind::Gpu => "4.0",
+    }
+}
+
 /// NRAS's answer for `request`: held (attached by the attester, which asked
 /// NRAS with the same nonce) unless expired at `now`, else asked now. The
 /// answer is NVIDIA-signed and bound to the nonce, so who asked does not
@@ -105,17 +117,21 @@ pub(crate) async fn gather_bundle(
 /// the bundle's device evidence, which then carries no weight (an attester
 /// could always relay another GPU's evidence under the same nonce).
 async fn nras_attest(store: &Store, request: &NrasRequest, now: i64) -> Result<serde_json::Value> {
-    let key = nras_answer_url(request);
-    let body = match store
-        .held_or_attached_body(&key)
-        .filter(|b| !expired(b, now))
-    {
+    let keys = nras_answer_urls(request);
+    let held = keys.iter().find_map(|key| {
+        store
+            .held_or_attached_body(key)
+            .filter(|b| !expired(b, now))
+    });
+    let body = match held {
         Some(body) => body.to_vec(),
         None => store.nras_attest(request).await?,
     };
     let answer = serde_json::from_slice(&body)
         .map_err(|e| AttestationError::NrasResponseParse(e.to_string()))?;
-    store.record(key, body, None);
+    for key in keys {
+        store.record(key, body.clone(), None);
+    }
     Ok(answer)
 }
 
@@ -146,14 +162,20 @@ fn expired(answer: &[u8], now: i64) -> bool {
 /// architecture, the architecture and the request nonce, whichever NRAS URL
 /// either side uses. Hopper and Blackwell groups share the GPU endpoint and
 /// nonce, so without the architecture one group's answer would be found for
-/// the other.
-fn nras_answer_url(request: &NrasRequest) -> String {
-    use crate::platforms::nvidia_gpu::provider::{NRAS_GPU_URL, NRAS_SWITCH_URL};
-    let url = match request.arch {
-        NvidiaGpuArch::Ls10 => NRAS_SWITCH_URL,
-        _ => NRAS_GPU_URL,
+/// the other. GPUs also have the same place under the v3 GPU
+/// endpoint, where verifiers up to 0.12.0 hold answers. Both name the same
+/// NVIDIA-signed, nonce-bound answer with the same device claims, so an answer
+/// is looked up under either and recorded under both: older and newer
+/// verifiers then each find what the other attached.
+fn nras_answer_urls(request: &NrasRequest) -> Vec<String> {
+    use crate::platforms::nvidia_gpu::provider::{NRAS_GPU_URL, NRAS_GPU_URL_V3, NRAS_SWITCH_URL};
+    let urls: &[&str] = match request.arch.kind() {
+        NvidiaDeviceKind::Switch => &[NRAS_SWITCH_URL],
+        NvidiaDeviceKind::Gpu => &[NRAS_GPU_URL, NRAS_GPU_URL_V3],
     };
-    format!("{url}#arch={}&nonce={}", request.arch, request.nonce)
+    urls.iter()
+        .map(|url| format!("{url}#arch={}&nonce={}", request.arch, request.nonce))
+        .collect()
 }
 
 /// `jwks` (a key set) with only the keys the tokens in `answers` name.
@@ -452,6 +474,9 @@ pub fn verify_jws_es384(token: &str, jwks: &Jwks, now: i64) -> Result<serde_json
     Ok(claims)
 }
 
+/// How far a verifier's clock may differ from NRAS's for `nbf` and `exp`.
+const CLOCK_LEEWAY_SECS: i64 = 60;
+
 /// Enforce the RFC 7519 time-based claims on a JWT body.
 ///
 /// `exp` is REQUIRED and must be numeric: a missing or non-numeric `exp` would
@@ -463,6 +488,10 @@ pub fn verify_jws_es384(token: &str, jwks: &Jwks, now: i64) -> Result<serde_json
 /// parse via `as_f64`. We `floor` `exp` and `ceil` `nbf` so a fractional second
 /// never widens the validity window past the whole-second boundary.
 ///
+/// Both get [`CLOCK_LEEWAY_SECS`]: NRAS stamps them with its own clock, so a
+/// token verified right after it was issued can look early to a verifier whose
+/// clock runs a little behind.
+///
 /// `now` is the evaluation time in Unix seconds.
 fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
     let exp = claims
@@ -471,7 +500,7 @@ fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
         .ok_or_else(|| {
             AttestationError::JwsVerification("JWT missing or non-numeric exp".into())
         })?;
-    if now > exp.floor() as i64 {
+    if now - CLOCK_LEEWAY_SECS > exp.floor() as i64 {
         return Err(AttestationError::JwsVerification(
             "JWT has expired (exp)".into(),
         ));
@@ -481,7 +510,7 @@ fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
         let nbf = nbf.as_f64().ok_or_else(|| {
             AttestationError::JwsVerification("JWT nbf is present but non-numeric".into())
         })?;
-        if now < nbf.ceil() as i64 {
+        if now + CLOCK_LEEWAY_SECS < nbf.ceil() as i64 {
             return Err(AttestationError::JwsVerification(
                 "JWT is not yet valid (nbf)".into(),
             ));
@@ -837,6 +866,14 @@ mod tests {
     }
 
     #[test]
+    fn gpus_ask_nras_for_claims_that_driver_595_112_13_needs() {
+        for arch in [NvidiaGpuArch::Hopper, NvidiaGpuArch::Blackwell] {
+            assert_eq!(nras_claims_version(arch), "4.0");
+        }
+        assert_eq!(nras_claims_version(NvidiaGpuArch::Ls10), "2.0");
+    }
+
+    #[test]
     fn an_empty_allowed_bindings_is_invalid_params() {
         let params = NvidiaGpuParams {
             user_nonce: Some(vec![0; MIN_GPU_USER_NONCE_LEN]),
@@ -845,6 +882,61 @@ mod tests {
         };
         let err = check_preconditions(&one_device_bundle(), &params).unwrap_err();
         assert!(err.is_invalid_params(), "{err:?}");
+    }
+
+    /// An answer held under the v3 GPU URL (verifiers up to 0.12.0) is used,
+    /// and the answer is recorded under both URLs so either verifier finds it.
+    #[tokio::test]
+    async fn an_answer_held_under_the_v3_url_is_used_and_recorded_under_both() {
+        const NOW: i64 = 1_792_022_400;
+        let user_nonce = vec![7u8; MIN_GPU_USER_NONCE_LEN];
+        let bundle = NvidiaGpuEvidenceBundle {
+            devices: vec![NvidiaGpuDeviceEvidence {
+                arch: NvidiaGpuArch::Hopper,
+                uuid: "GPU-H".into(),
+                evidence_b64: "GPU-H".into(),
+                cert_chain_b64: String::new(),
+            }],
+            binding: NvidiaGpuBinding::default(),
+        };
+        let jwks = include_bytes!("../../../test_data/collateral/2026-10-14/nras_jwks.json");
+        let kid = serde_json::from_slice::<Jwks>(jwks).unwrap().keys[0]
+            .kid
+            .clone();
+        let part = |v: serde_json::Value| URL_SAFE_NO_PAD.encode(v.to_string());
+        let token = format!(
+            "{}.{}.c2ln",
+            part(serde_json::json!({ "alg": "ES384", "kid": kid })),
+            part(serde_json::json!({ "exp": NOW + 3600 })),
+        );
+        let answer = serde_json::json!([["JWT", token], { "GPU-H": token }]);
+        let nonce = hex::encode(gpu_nonce(&user_nonce, &bundle.binding));
+        let at = |url: &str| format!("{url}#arch=HOPPER&nonce={nonce}");
+        use crate::platforms::nvidia_gpu::provider::{NRAS_GPU_URL, NRAS_GPU_URL_V3};
+        let jwks_url = crate::context::Context::held([])
+            .store()
+            .nras_jwks_url()
+            .unwrap();
+        let ctx = crate::context::Context::held([
+            (
+                at(NRAS_GPU_URL_V3),
+                serde_json::to_vec(&answer).unwrap(),
+                None,
+            ),
+            (jwks_url, jwks.to_vec(), None),
+        ]);
+        let store = ctx
+            .store()
+            .recording_view_with_attached(&[], &Default::default())
+            .unwrap();
+        let params = NvidiaGpuParams {
+            user_nonce: Some(user_nonce),
+            ..Default::default()
+        };
+        gather_bundle(&bundle, &params, &store, NOW).await.unwrap();
+        let used: Vec<String> = store.used().into_iter().map(|(url, _, _)| url).collect();
+        assert!(used.contains(&at(NRAS_GPU_URL)), "{used:?}");
+        assert!(used.contains(&at(NRAS_GPU_URL_V3)), "{used:?}");
     }
 
     /// A Hopper and a Blackwell group share the GPU nonce. With only the
@@ -893,7 +985,7 @@ mod tests {
             .unwrap();
         let ctx = crate::context::Context::held([
             (
-                nras_answer_url(&hopper),
+                nras_answer_urls(&hopper).swap_remove(0),
                 serde_json::to_vec(&answer).unwrap(),
                 None,
             ),
@@ -1016,7 +1108,7 @@ mod tests {
 
     #[test]
     fn time_claims_reject_expired() {
-        let claims = serde_json::json!({ "exp": now() - 60 });
+        let claims = serde_json::json!({ "exp": now() - CLOCK_LEEWAY_SECS - 1 });
         assert!(enforce_time_claims(&claims, now()).is_err());
     }
 
@@ -1031,6 +1123,16 @@ mod tests {
     fn time_claims_reject_not_yet_valid_nbf() {
         let claims = serde_json::json!({ "exp": now() + 3600, "nbf": now() + 600 });
         assert!(enforce_time_claims(&claims, now()).is_err());
+    }
+
+    #[test]
+    fn time_claims_allow_a_minute_of_clock_skew() {
+        let at = |nbf: i64, exp: i64| serde_json::json!({ "exp": exp, "nbf": nbf });
+        let (now, skew) = (now(), CLOCK_LEEWAY_SECS);
+        enforce_time_claims(&at(now + skew, now + 3600), now).expect("nbf within the leeway");
+        assert!(enforce_time_claims(&at(now + skew + 1, now + 3600), now).is_err());
+        enforce_time_claims(&at(now - 3600, now - skew), now).expect("exp within the leeway");
+        assert!(enforce_time_claims(&at(now - 3600, now - skew - 1), now).is_err());
     }
 
     #[test]

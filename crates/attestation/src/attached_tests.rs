@@ -499,9 +499,9 @@ async fn an_expired_attached_nras_answer_is_not_used() {
     let set: serde_json::Value = serde_json::from_slice(&jwks).unwrap();
     let kid = set["keys"][0]["kid"].as_str().unwrap();
     let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES384","kid":"{kid}"}}"#));
-    let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, NOW - 1));
+    let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, NOW - 61));
     let token = format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode([0u8; 96]));
-    let live = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, NOW + 60));
+    let live = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, NOW + 120));
     let overall = format!("{header}.{live}.{}", URL_SAFE_NO_PAD.encode([0u8; 96]));
     let answer = serde_json::json!([["JWT", overall], { "GPU-0": token }]);
     let nonce = hex::encode(crate::platforms::nvidia_gpu::gpu_nonce(

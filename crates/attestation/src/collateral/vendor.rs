@@ -518,9 +518,9 @@ impl Nras {
 impl Vendor {
     /// The NRAS endpoint for `arch`.
     pub(crate) fn nras_url(&self, arch: crate::types::NvidiaGpuArch) -> &str {
-        match arch {
-            crate::types::NvidiaGpuArch::Ls10 => &self.nras.switch_url,
-            _ => &self.nras.gpu_url,
+        match arch.kind() {
+            crate::types::NvidiaDeviceKind::Switch => &self.nras.switch_url,
+            crate::types::NvidiaDeviceKind::Gpu => &self.nras.gpu_url,
         }
     }
 
