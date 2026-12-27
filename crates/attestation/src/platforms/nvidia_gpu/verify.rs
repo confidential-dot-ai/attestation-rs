@@ -104,9 +104,9 @@ pub(crate) async fn gather_bundle(
 /// takes 4.0 and answers 595.71.05 evidence with the same device claims. NVSwitch
 /// evidence stays on the v3 switch endpoint at 2.0.
 fn nras_claims_version(arch: NvidiaGpuArch) -> &'static str {
-    match arch {
-        NvidiaGpuArch::Ls10 => "2.0",
-        _ => "4.0",
+    match arch.kind() {
+        NvidiaDeviceKind::Switch => "2.0",
+        NvidiaDeviceKind::Gpu => "4.0",
     }
 }
 
@@ -161,9 +161,9 @@ fn expired(answer: &[u8], now: i64) -> bool {
 /// the other.
 fn nras_answer_url(request: &NrasRequest) -> String {
     use crate::platforms::nvidia_gpu::provider::{NRAS_GPU_URL, NRAS_SWITCH_URL};
-    let url = match request.arch {
-        NvidiaGpuArch::Ls10 => NRAS_SWITCH_URL,
-        _ => NRAS_GPU_URL,
+    let url = match request.arch.kind() {
+        NvidiaDeviceKind::Switch => NRAS_SWITCH_URL,
+        NvidiaDeviceKind::Gpu => NRAS_GPU_URL,
     };
     format!("{url}#arch={}&nonce={}", request.arch, request.nonce)
 }
