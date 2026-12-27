@@ -123,6 +123,9 @@ async fn stock_verifier(config: &Config) -> anyhow::Result<Arc<attestation::Veri
     let gpu_url = resolve_nras_gpu_url(&config.nras);
     let switch_url = resolve_nras_switch_url(&config.nras);
     tracing::info!(gpu = %gpu_url, switch = %switch_url, "configured NRAS endpoints");
+    if gpu_url.contains("/v3/attest/gpu") {
+        tracing::warn!(gpu = %gpu_url, "NRAS's v3 GPU endpoint refuses evidence from driver 595.112.13 and later; use /v4/attest/gpu");
+    }
     let jwks = attestation::platforms::nvidia_gpu::jwks_url_for_endpoint(&gpu_url)?;
     let verifier = Arc::new(attestation::Verifier::new(
         attestation::Context::new().with_nras_urls(gpu_url, switch_url)?,

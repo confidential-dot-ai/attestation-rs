@@ -8,6 +8,10 @@ use crate::types::NvidiaGpuArch;
 /// Default NRAS GPU endpoint. Override via `NV_NRAS_GPU_URL`.
 pub const NRAS_GPU_URL: &str = "https://nras.attestation.nvidia.com/v4/attest/gpu";
 
+/// NRAS's v3 GPU endpoint, the default up to 0.12.0. Held answers are still
+/// found under it.
+pub(crate) const NRAS_GPU_URL_V3: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
+
 /// Default NRAS NVSwitch endpoint. Override via `NV_NRAS_SWITCH_URL`.
 pub const NRAS_SWITCH_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/switch";
 
