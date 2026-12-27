@@ -7,12 +7,15 @@ All notable changes to `attestation-rs` are documented here. The format follows
 
 ## [Unreleased]
 
+HTTP `/verify`, the CLI flags and exit codes, and the Rust API are unchanged.
+The value of `NRAS_GPU_URL` changes to the v4 endpoint.
+
 ### Fixed
 - GPU evidence goes to NRAS's v4 endpoint (`/v4/attest/gpu`, the new
   `NV_NRAS_GPU_URL` default) with claims version 4.0. The v3 endpoint refuses
   driver 595.112.13 evidence under every claims version (error 4024); v4
-  returns the same device claims for 595.71.05 evidence. NRAS answers held by
-  verifiers up to 0.12.0 hold are still used, and answers are recorded under
+  returns the same device claims for 595.71.05 evidence. NRAS answers held
+  under the v3 URL (by attesters up to 0.12.0) are still used, and answers are recorded under
   both the v4 and v3 URLs so older verifiers find them too. attestation-api
   warns when `nras.gpu_url` is a v3 URL. NVSwitch evidence still goes to
   `/v3/attest/switch` with claims version 2.0.
