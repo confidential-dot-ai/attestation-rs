@@ -1025,9 +1025,8 @@ mod native {
             let age = entry.checked_at.elapsed();
             // A copy read from disk was never checked against the vendor by
             // this process, so a forced refresh asks once even within `recheck`.
-            let from_disk =
-                matches!(trigger, RefreshTrigger::Forced) && entry.origin == Source::Disk;
-            if age < self.recheck && !from_disk {
+            let unchecked = matches!(trigger, RefreshTrigger::Forced) && !entry.vendor_checked;
+            if age < self.recheck && !unchecked {
                 return false;
             }
             match trigger {
@@ -1281,13 +1280,17 @@ mod native {
                 }
             }
             let fetched = online.fetch::<C>(url, id, on_disk.is_none()).await;
+            let checked = |mut old: Entry| {
+                old.vendor_checked = true;
+                old
+            };
             match (fetched, on_disk) {
-                (Ok(new), Some(old)) if !new.dates.not_older_than(&old.dates) => Ok(old),
+                (Ok(new), Some(old)) if !new.dates.not_older_than(&old.dates) => Ok(checked(old)),
                 (Ok(new), _) => {
                     self.store(url, &new);
                     Ok(new)
                 }
-                (Err(_), Some(old)) => Ok(old),
+                (Err(_), Some(old)) => Ok(checked(old)),
                 (Err(e), None) => Err(e),
             }
         }
@@ -2622,29 +2625,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_disk_copy_the_vendor_could_not_replace_is_asked_about_only_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let v = vendor(
-            vec![
+        let cases = [
+            (
+                pcs("2026-10-14/tcb_info_70a06d070000_early.json"),
                 pcs("2026-10-14/tcb_info_70a06d070000.json"),
-                status(404, vec![]),
-            ],
-            Duration::ZERO,
-        )
-        .await;
-        let process = || {
-            Context::new()
-                .with_test_vendor(&v.base)
-                .with_cache_dir(dir.path())
-                .with_recheck(Duration::from_secs(300))
-        };
-        assert_eq!(tcb_info(&process(), NOW).await.unwrap().0, Some(20));
-        let next = process();
-        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(20));
-        assert!(next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.is_err());
-        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
-        let _ = next.store().refresh::<TcbInfo>(&FMSPC, NOW).await;
-        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
-        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(20));
+                Some(22),
+            ),
+            (
+                pcs("2026-10-14/tcb_info_70a06d070000.json"),
+                status(403, vec![]),
+                Some(20),
+            ),
+        ];
+        for (first, then, kept) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let v = vendor(vec![first, then], Duration::ZERO).await;
+            let process = || {
+                Context::new()
+                    .with_test_vendor(&v.base)
+                    .with_cache_dir(dir.path())
+                    .with_recheck(Duration::from_secs(300))
+            };
+            assert_eq!(tcb_info(&process(), NOW).await.unwrap().0, kept);
+            let next = process();
+            assert_eq!(tcb_info(&next, NOW).await.unwrap().0, kept);
+            let _ = next.store().refresh::<TcbInfo>(&FMSPC, NOW).await;
+            assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+            next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+            assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+            assert_eq!(tcb_info(&next, NOW).await.unwrap().0, kept);
+        }
     }
 
     #[tokio::test]
