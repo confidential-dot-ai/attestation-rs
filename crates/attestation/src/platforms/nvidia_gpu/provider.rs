@@ -6,7 +6,7 @@ use crate::error::{AttestationError, Result};
 use crate::types::NvidiaGpuArch;
 
 /// Default NRAS GPU endpoint. Override via `NV_NRAS_GPU_URL`.
-pub const NRAS_GPU_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/gpu";
+pub const NRAS_GPU_URL: &str = "https://nras.attestation.nvidia.com/v4/attest/gpu";
 
 /// Default NRAS NVSwitch endpoint. Override via `NV_NRAS_SWITCH_URL`.
 pub const NRAS_SWITCH_URL: &str = "https://nras.attestation.nvidia.com/v3/attest/switch";

@@ -305,7 +305,7 @@ impl fmt::Debug for AuthConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NrasConfig {
     /// NVIDIA's GPU attestation endpoint. Empty: `NV_NRAS_GPU_URL`, else
-    /// `https://nras.attestation.nvidia.com/v3/attest/gpu`.
+    /// `https://nras.attestation.nvidia.com/v4/attest/gpu`.
     pub gpu_url: String,
     /// NVIDIA's switch attestation endpoint. Empty: `NV_NRAS_SWITCH_URL`, else
     /// `https://nras.attestation.nvidia.com/v3/attest/switch`.

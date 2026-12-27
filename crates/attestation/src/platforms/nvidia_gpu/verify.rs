@@ -98,10 +98,11 @@ pub(crate) async fn gather_bundle(
     Ok((GpuCollateralSet { nras, jwks }, used))
 }
 
-/// The claims version asked of NRAS. NRAS refuses GPU evidence from driver
-/// 595.112.13 and later under a version before 4.0 (error 4024), and answers
-/// older drivers' evidence with the same claims under 4.0 as under 2.0. NVSwitch
-/// evidence stays at 2.0.
+/// The claims version asked of NRAS. Its v3 GPU endpoint refuses evidence from
+/// driver 595.112.13 under every claims version (error 4024); the v4 endpoint
+/// ([`NRAS_GPU_URL`](crate::platforms::nvidia_gpu::provider::NRAS_GPU_URL))
+/// takes 4.0 and answers 595.71.05 evidence with the same device claims. NVSwitch
+/// evidence stays on the v3 switch endpoint at 2.0.
 fn nras_claims_version(arch: NvidiaGpuArch) -> &'static str {
     match arch {
         NvidiaGpuArch::Ls10 => "2.0",
@@ -463,6 +464,9 @@ pub fn verify_jws_es384(token: &str, jwks: &Jwks, now: i64) -> Result<serde_json
     Ok(claims)
 }
 
+/// How far a verifier's clock may differ from NRAS's for `nbf` and `exp`.
+const CLOCK_LEEWAY_SECS: i64 = 60;
+
 /// Enforce the RFC 7519 time-based claims on a JWT body.
 ///
 /// `exp` is REQUIRED and must be numeric: a missing or non-numeric `exp` would
@@ -474,6 +478,10 @@ pub fn verify_jws_es384(token: &str, jwks: &Jwks, now: i64) -> Result<serde_json
 /// parse via `as_f64`. We `floor` `exp` and `ceil` `nbf` so a fractional second
 /// never widens the validity window past the whole-second boundary.
 ///
+/// Both get [`CLOCK_LEEWAY_SECS`]: NRAS stamps them with its own clock, so a
+/// token verified right after it was issued can look early to a verifier whose
+/// clock runs a little behind.
+///
 /// `now` is the evaluation time in Unix seconds.
 fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
     let exp = claims
@@ -482,7 +490,7 @@ fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
         .ok_or_else(|| {
             AttestationError::JwsVerification("JWT missing or non-numeric exp".into())
         })?;
-    if now > exp.floor() as i64 {
+    if now - CLOCK_LEEWAY_SECS > exp.floor() as i64 {
         return Err(AttestationError::JwsVerification(
             "JWT has expired (exp)".into(),
         ));
@@ -492,7 +500,7 @@ fn enforce_time_claims(claims: &serde_json::Value, now: i64) -> Result<()> {
         let nbf = nbf.as_f64().ok_or_else(|| {
             AttestationError::JwsVerification("JWT nbf is present but non-numeric".into())
         })?;
-        if now < nbf.ceil() as i64 {
+        if now + CLOCK_LEEWAY_SECS < nbf.ceil() as i64 {
             return Err(AttestationError::JwsVerification(
                 "JWT is not yet valid (nbf)".into(),
             ));
@@ -1035,7 +1043,7 @@ mod tests {
 
     #[test]
     fn time_claims_reject_expired() {
-        let claims = serde_json::json!({ "exp": now() - 60 });
+        let claims = serde_json::json!({ "exp": now() - CLOCK_LEEWAY_SECS - 1 });
         assert!(enforce_time_claims(&claims, now()).is_err());
     }
 
@@ -1050,6 +1058,16 @@ mod tests {
     fn time_claims_reject_not_yet_valid_nbf() {
         let claims = serde_json::json!({ "exp": now() + 3600, "nbf": now() + 600 });
         assert!(enforce_time_claims(&claims, now()).is_err());
+    }
+
+    #[test]
+    fn time_claims_allow_a_minute_of_clock_skew() {
+        let at = |nbf: i64, exp: i64| serde_json::json!({ "exp": exp, "nbf": nbf });
+        let (now, skew) = (now(), CLOCK_LEEWAY_SECS);
+        enforce_time_claims(&at(now + skew, now + 3600), now).expect("nbf within the leeway");
+        assert!(enforce_time_claims(&at(now + skew + 1, now + 3600), now).is_err());
+        enforce_time_claims(&at(now - 3600, now - skew), now).expect("exp within the leeway");
+        assert!(enforce_time_claims(&at(now - 3600, now - skew - 1), now).is_err());
     }
 
     #[test]

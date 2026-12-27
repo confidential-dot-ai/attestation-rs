@@ -504,6 +504,26 @@ pub(crate) fn arch_from_hwmodel(s: &str) -> Option<NvidiaGpuArch> {
 mod tests {
     use super::*;
 
+    /// NRAS v4 claims for a B300 on driver 595.112.13 (UEID and nonces zeroed).
+    #[test]
+    fn nras_v4_claims_for_driver_595_112_13_meet_the_device_policy() {
+        let body: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test_data/nvidia_gpu/nras-v4/b300-595.112.13-submodule-claims.json"
+        )))
+        .unwrap();
+        let claims = attested_device_claims("GPU-0", &body, NvidiaDeviceKind::Gpu).unwrap();
+        assert_eq!(claims.arch, Some(NvidiaGpuArch::Blackwell));
+        assert_eq!(claims.measres.as_deref(), Some("success"));
+        assert_eq!(claims.driver_version.as_deref(), Some("595.112.13"));
+        let policy = crate::types::NvidiaGpuDevicePolicy {
+            min_driver_versions: Some(vec!["595.112.13".into()]),
+            min_vbios_versions: Some(vec!["97.10.7E.00.03".into()]),
+            ..Default::default()
+        };
+        assert!(device_policy_holds("GPU-0", &claims, &policy));
+    }
+
     #[test]
     fn switch_claims_use_switch_checks_and_omit_gpu_metadata() {
         let body = serde_json::json!({

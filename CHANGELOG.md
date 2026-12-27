@@ -8,10 +8,14 @@ All notable changes to `attestation-rs` are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
-- GPU evidence is sent to NRAS with claims version 4.0 (was 2.0). NRAS
-  refuses evidence from driver 595.112.13 under older claims versions (error
-  4024) and returns the same claims for 595.71.05 evidence under 4.0.
-  NVSwitch evidence still uses 2.0.
+- GPU evidence goes to NRAS's v4 endpoint (`/v4/attest/gpu`, the new
+  `NV_NRAS_GPU_URL` default) with claims version 4.0. The v3 endpoint refuses
+  driver 595.112.13 evidence under every claims version (error 4024); v4
+  returns the same device claims for 595.71.05 evidence. NRAS answers held by
+  older verifiers are keyed by the v3 URL and are fetched again. NVSwitch
+  evidence still goes to `/v3/attest/switch` with claims version 2.0.
+- NRAS tokens get 60 seconds of clock leeway on `nbf` and `exp`, so a token
+  checked right after NRAS issued it no longer fails as not yet valid.
 
 ## [0.12.0] - 2026-12-27
 
