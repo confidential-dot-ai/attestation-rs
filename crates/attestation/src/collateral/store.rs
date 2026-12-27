@@ -763,6 +763,9 @@ mod native {
         parsed: Arc<dyn Any + Send + Sync>,
         refresh: RefreshSchedule,
         checked_at: Instant,
+        /// This process has asked the vendor about this copy (always true
+        /// unless it was read from disk and not checked since).
+        vendor_checked: bool,
         /// A background refresh of this copy is running.
         refreshing: Arc<AtomicBool>,
     }
@@ -810,6 +813,7 @@ mod native {
             parsed: Arc::new((id.clone(), piece)),
             refreshing: Arc::default(),
             checked_at: Instant::now(),
+            vendor_checked: origin != Source::Disk,
         })
     }
 
@@ -1020,7 +1024,7 @@ mod native {
         fn due(&self, entry: &Entry, now: i64, trigger: RefreshTrigger) -> bool {
             let age = entry.checked_at.elapsed();
             // A copy read from disk was never checked against the vendor by
-            // this process, so a forced refresh asks even within `recheck`.
+            // this process, so a forced refresh asks once even within `recheck`.
             let from_disk =
                 matches!(trigger, RefreshTrigger::Forced) && entry.origin == Source::Disk;
             if age < self.recheck && !from_disk {
@@ -1318,12 +1322,14 @@ mod native {
                                 Ok(_) => {
                                     let mut kept = existing;
                                     kept.checked_at = Instant::now();
+                                    kept.vendor_checked = true;
                                     *disposition = Some(RefreshDisposition::Kept);
                                     Op::Put(kept)
                                 }
                                 Err(failure) => {
                                     let mut kept = existing;
                                     kept.checked_at = Instant::now();
+                                    kept.vendor_checked = true;
                                     *disposition = Some(RefreshDisposition::Failed(failure));
                                     Op::Put(kept)
                                 }
@@ -2612,6 +2618,33 @@ mod tests {
         assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(22));
         next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
         assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_disk_copy_the_vendor_could_not_replace_is_asked_about_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vendor(
+            vec![
+                pcs("2026-10-14/tcb_info_70a06d070000.json"),
+                status(404, vec![]),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let process = || {
+            Context::new()
+                .with_test_vendor(&v.base)
+                .with_cache_dir(dir.path())
+                .with_recheck(Duration::from_secs(300))
+        };
+        assert_eq!(tcb_info(&process(), NOW).await.unwrap().0, Some(20));
+        let next = process();
+        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(20));
+        assert!(next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.is_err());
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+        let _ = next.store().refresh::<TcbInfo>(&FMSPC, NOW).await;
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(20));
     }
 
     #[tokio::test]
