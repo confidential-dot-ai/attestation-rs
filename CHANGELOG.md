@@ -5,6 +5,27 @@ All notable changes to `attestation-rs` are documented here. The format follows
 `attestation` and `attestation-cli` crate version and alias the corresponding
 `ghcr.io/confidential-dot-ai/attestation-api` image manifest.
 
+## [0.12.0] - 2026-12-27
+
+HTTP `/verify` and CLI interfaces remain backwards-compatible with `v0.11.0`.
+Building or running with the `nvidia-gpu-attest` feature now needs NVIDIA
+Attestation SDK 2026.11.23 (`libnvat.so.2`, libnvat 2.1.0) instead of 1.2.0.
+
+### Added
+- Support for NVIDIA driver 595.112.13 GPU evidence. That driver cannot be
+  verified with Attestation SDK releases before 2026.10.02. Verifiers on this
+  version accept both 595.71.05 and 595.112.13 evidence, so upgrade every
+  verifier before the first 595.112.13 guest starts (#263).
+
+### Changed
+- The GPU collector and local verifier build against NVIDIA Attestation SDK
+  2026.11.23 (libnvat 2.1.0) and request GPU claims v4. An opaque-data (minimum
+  SVN) mismatch now fails `measres`; other findings are unchanged (#263).
+- OCSP status requests keep naming certificates by SHA-1 cert ID, so held
+  statuses from older verifiers still match (#263).
+- A TDX refusal for TCB Info issued for another platform now names both FMSPCs
+  (#259).
+
 ## [0.11.0] - 2026-12-14
 
 HTTP `/verify` and CLI interfaces remain backwards-compatible with `v0.10.0`;
@@ -167,6 +188,7 @@ Rust library API updates.
 For releases prior to `v0.6.0`, see the
 [GitHub Releases](https://github.com/confidential-dot-ai/attestation-rs/releases).
 
+[0.12.0]: https://github.com/confidential-dot-ai/attestation-rs/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/confidential-dot-ai/attestation-rs/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/confidential-dot-ai/attestation-rs/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/confidential-dot-ai/attestation-rs/compare/v0.8.0...v0.9.0
