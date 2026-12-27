@@ -23,7 +23,7 @@ pub struct NrasRequest {
     pub nonce: String,
     pub evidence_list: Vec<NrasEvidenceEntry>,
     pub arch: NvidiaGpuArch,
-    /// Claims schema version (`"2.0"` or `"3.0"`).
+    /// Claims schema version (`"2.0"` to `"4.0"`).
     pub claims_version: String,
 }
 

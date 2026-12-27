@@ -55,7 +55,7 @@ pub(crate) async fn gather_bundle(
                 })
                 .collect(),
             arch,
-            claims_version: "2.0".into(),
+            claims_version: nras_claims_version(arch).into(),
         };
         requests.push(request);
     }
@@ -96,6 +96,17 @@ pub(crate) async fn gather_bundle(
     }
     let (jwks, used) = jwks;
     Ok((GpuCollateralSet { nras, jwks }, used))
+}
+
+/// The claims version asked of NRAS. NRAS refuses GPU evidence from driver
+/// 595.112.13 and later under a version before 4.0 (error 4024), and answers
+/// older drivers' evidence with the same claims under 4.0 as under 2.0. NVSwitch
+/// evidence stays at 2.0.
+fn nras_claims_version(arch: NvidiaGpuArch) -> &'static str {
+    match arch {
+        NvidiaGpuArch::Ls10 => "2.0",
+        _ => "4.0",
+    }
 }
 
 /// NRAS's answer for `request`: held (attached by the attester, which asked
@@ -834,6 +845,14 @@ mod tests {
             }],
             binding: NvidiaGpuBinding::default(),
         }
+    }
+
+    #[test]
+    fn gpus_ask_nras_for_claims_that_driver_595_112_13_needs() {
+        for arch in [NvidiaGpuArch::Hopper, NvidiaGpuArch::Blackwell] {
+            assert_eq!(nras_claims_version(arch), "4.0");
+        }
+        assert_eq!(nras_claims_version(NvidiaGpuArch::Ls10), "2.0");
     }
 
     #[test]

@@ -5,6 +5,14 @@ All notable changes to `attestation-rs` are documented here. The format follows
 `attestation` and `attestation-cli` crate version and alias the corresponding
 `ghcr.io/confidential-dot-ai/attestation-api` image manifest.
 
+## [Unreleased]
+
+### Fixed
+- GPU evidence is sent to NRAS with claims version 4.0 (was 2.0). NRAS
+  refuses evidence from driver 595.112.13 under older claims versions (error
+  4024) and returns the same claims for 595.71.05 evidence under 4.0.
+  NVSwitch evidence still uses 2.0.
+
 ## [0.12.0] - 2026-12-27
 
 HTTP `/verify` and CLI interfaces remain backwards-compatible with `v0.11.0`.
