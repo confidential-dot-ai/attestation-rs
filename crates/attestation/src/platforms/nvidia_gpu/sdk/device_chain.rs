@@ -20,7 +20,8 @@ const MAX_CERTIFICATE_BYTES: usize = 4096;
 /// A B200's chain is 6.4 KiB of base64.
 const MAX_CHAIN_BASE64_BYTES: usize = 64 * 1024;
 
-/// NVIDIA's device root, as NVIDIA's SDK 1.2.0 pins it (`DEVICE_ROOT_CERT`).
+/// NVIDIA's device root, as NVIDIA's SDK pins it (`DEVICE_ROOT_CERT`, the same
+/// in 1.2.0 and 2.1.0). Check it again when the SDK is bumped.
 const NVIDIA_DEVICE_ROOT: &str = "-----BEGIN CERTIFICATE-----
 MIICCzCCAZCgAwIBAgIQLTZwscoQBBHB/sDoKgZbVDAKBggqhkjOPQQDAzA1MSIw
 IAYDVQQDDBlOVklESUEgRGV2aWNlIElkZW50aXR5IENBMQ8wDQYDVQQKDAZOVklE

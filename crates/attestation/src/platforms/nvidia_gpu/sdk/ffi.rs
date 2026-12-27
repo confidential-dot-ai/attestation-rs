@@ -118,10 +118,34 @@ fn verify(input: &SdkInput, listener_url: &str) -> SdkResult<Vec<Value>> {
             nvat::nvat_rim_store_create_remote(out, listener_url.as_ptr(), ptr::null(), http.raw)
         })
     }?;
-    // SAFETY: `nvat_ocsp_client_free` frees the client written; it copies the live `listener_url` and `http`.
+    // SAFETY: `nvat_ocsp_client_options_free` frees what `nvat_ocsp_client_options_create_default` writes.
+    let status_options = unsafe {
+        Handle::create(
+            "status client options",
+            nvat::nvat_ocsp_client_options_free,
+            |out| nvat::nvat_ocsp_client_options_create_default(out),
+        )
+    }?;
+    // SDK 2.x names certificates in status requests by SHA-256 unless told
+    // otherwise. Held statuses are keyed by the SHA-1 CertID that SDK 1.2.0
+    // sent, so keep SHA-1 and both SDKs ask for the same statuses.
+    // SAFETY: `status_options` is a live handle.
+    check("status client options", unsafe {
+        nvat::nvat_ocsp_client_options_set_cert_id_hash_algorithm(
+            status_options.raw,
+            nvat::nvat_ocsp_cert_id_hash_algorithm_t_NVAT_OCSP_CERT_ID_HASH_SHA1,
+        )
+    })?;
+    // SAFETY: `nvat_ocsp_client_free` frees the client written; it copies the live `listener_url`, `http` and `status_options`.
     let status = unsafe {
         Handle::create("status client", nvat::nvat_ocsp_client_free, |out| {
-            nvat::nvat_ocsp_client_create_default(out, listener_url.as_ptr(), ptr::null(), http.raw)
+            nvat::nvat_ocsp_client_create_default_with_options(
+                out,
+                listener_url.as_ptr(),
+                ptr::null(),
+                http.raw,
+                status_options.raw,
+            )
         })
     }?;
     // SAFETY: `nvat_evidence_policy_free` frees what `nvat_evidence_policy_create_default` writes.
@@ -139,7 +163,7 @@ fn verify(input: &SdkInput, listener_url: &str) -> SdkResult<Vec<Value>> {
     check("claims version", unsafe {
         nvat::nvat_evidence_policy_set_gpu_claims_version(
             policy.raw,
-            nvat::NVAT_GPU_CLAIMS_VERSION_V3 as nvat::nvat_gpu_claims_version_t,
+            nvat::NVAT_GPU_CLAIMS_VERSION_V4 as nvat::nvat_gpu_claims_version_t,
         )
     })?;
     // SAFETY: `nvat_gpu_verifier_free` frees an upcast local verifier (a pointer cast); `rims` and `status` are live.

@@ -50,7 +50,8 @@ const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 const ENVELOPED_SIGNATURE: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 
-/// NVIDIA's RIM root, as NVIDIA's SDK 1.2.0 pins it (`RIM_ROOT_CERT`).
+/// NVIDIA's RIM root, as NVIDIA's SDK pins it (`RIM_ROOT_CERT`, the same in
+/// 1.2.0 and 2.1.0). Check it again when the SDK is bumped.
 const NVIDIA_RIM_ROOT: &str = "-----BEGIN CERTIFICATE-----
 MIICKTCCAbCgAwIBAgIQRdrjoA5QN73fh1N17LXicDAKBggqhkjOPQQDAzBFMQsw
 CQYDVQQGEwJVUzEPMA0GA1UECgwGTlZJRElBMSUwIwYDVQQDDBxOVklESUEgQ29S
