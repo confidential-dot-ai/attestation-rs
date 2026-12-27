@@ -5,25 +5,30 @@ All notable changes to `attestation-rs` are documented here. The format follows
 `attestation` and `attestation-cli` crate version and alias the corresponding
 `ghcr.io/confidential-dot-ai/attestation-api` image manifest.
 
-## [Unreleased]
+## [0.12.1] - 2026-12-27
 
-HTTP `/verify`, the CLI flags and exit codes, and the Rust API are unchanged.
-The value of `NRAS_GPU_URL` changes to the v4 endpoint.
+HTTP `/verify`, the CLI flags and exit codes, and the Rust API are unchanged
+from `v0.12.0`; only the value of `NRAS_GPU_URL` changes, to the v4 endpoint.
+Verifiers on this version verify driver 595.112.13 GPUs through NRAS and still
+verify 595.71.05 GPUs. Held NRAS answers work in both directions between this
+version and `v0.11.0`/`v0.12.0`.
 
 ### Fixed
 - GPU evidence goes to NRAS's v4 endpoint (`/v4/attest/gpu`, the new
-  `NV_NRAS_GPU_URL` default) with claims version 4.0. The v3 endpoint refuses
-  driver 595.112.13 evidence under every claims version (error 4024); v4
-  returns the same device claims for 595.71.05 evidence. NRAS answers held
-  under the v3 URL (by attesters up to 0.12.0) are still used, and answers are recorded under
+  `NV_NRAS_GPU_URL` default) with claims version 4.0, chosen by device kind.
+  The v3 endpoint refuses driver 595.112.13 evidence under every claims
+  version (error 4024); v4 returns the same device claims for 595.71.05
+  evidence (B200 and B300 checked live). NRAS answers held under the v3 URL
+  (by attesters up to 0.12.0) are still used, and answers are recorded under
   both the v4 and v3 URLs so older verifiers find them too. attestation-api
   warns when `nras.gpu_url` is a v3 URL. NVSwitch evidence still goes to
-  `/v3/attest/switch` with claims version 2.0.
+  `/v3/attest/switch` with claims version 2.0 (#265).
 - NRAS tokens get 60 seconds of clock leeway on `nbf` and `exp`, so a token
-  checked right after NRAS issued it no longer fails as not yet valid.
-- A forced refresh of collateral read from the disk cache asks the vendor even
-  within the recheck interval. A stale NRAS key set from an earlier run no
-  longer fails with "NRAS signed with a key it has not published yet".
+  checked right after NRAS issued it no longer fails as not yet valid (#265).
+- A forced refresh of collateral read from the disk cache asks the vendor
+  once even within the recheck interval. A stale NRAS key set from an earlier
+  run no longer fails with "NRAS signed with a key it has not published yet"
+  (#265).
 
 ## [0.12.0] - 2026-12-27
 
