@@ -1019,7 +1019,11 @@ mod native {
 
         fn due(&self, entry: &Entry, now: i64, trigger: RefreshTrigger) -> bool {
             let age = entry.checked_at.elapsed();
-            if age < self.recheck {
+            // A copy read from disk was never checked against the vendor by
+            // this process, so a forced refresh asks even within `recheck`.
+            let from_disk =
+                matches!(trigger, RefreshTrigger::Forced) && entry.origin == Source::Disk;
+            if age < self.recheck && !from_disk {
                 return false;
             }
             match trigger {
@@ -2580,6 +2584,34 @@ mod tests {
             .unwrap_err();
         assert!(!after.is_retryable());
         assert_eq!(v.hits.load(Ordering::SeqCst), limit as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn a_forced_refresh_asks_the_vendor_for_a_copy_read_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vendor(
+            vec![
+                pcs("2026-10-14/tcb_info_70a06d070000.json"),
+                pcs("2026-10-14/tcb_info_70a06d070000_early.json"),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let process = || {
+            Context::new()
+                .with_test_vendor(&v.base)
+                .with_cache_dir(dir.path())
+                .with_recheck(Duration::from_secs(300))
+        };
+        assert_eq!(tcb_info(&process(), NOW).await.unwrap().0, Some(20));
+        let next = process();
+        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(20));
+        assert_eq!(v.hits.load(Ordering::SeqCst), 1);
+        next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(tcb_info(&next, NOW).await.unwrap().0, Some(22));
+        next.store().refresh::<TcbInfo>(&FMSPC, NOW).await.unwrap();
+        assert_eq!(v.hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

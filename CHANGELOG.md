@@ -16,6 +16,9 @@ All notable changes to `attestation-rs` are documented here. The format follows
   evidence still goes to `/v3/attest/switch` with claims version 2.0.
 - NRAS tokens get 60 seconds of clock leeway on `nbf` and `exp`, so a token
   checked right after NRAS issued it no longer fails as not yet valid.
+- A forced refresh of collateral read from the disk cache asks the vendor even
+  within the recheck interval. A stale NRAS key set from an earlier run no
+  longer fails with "NRAS signed with a key it has not published yet".
 
 ## [0.12.0] - 2026-12-27
 
