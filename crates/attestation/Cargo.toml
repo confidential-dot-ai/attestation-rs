@@ -10,7 +10,10 @@ license = "Apache-2.0"
 # library can verify evidence from any supported TEE without extra feature flags.
 # Embedders building minimal binaries should use `default-features = false` and
 # enable only the platforms they need.
-default = ["snp", "tdx", "az-snp", "az-tdx", "gcp-snp", "gcp-tdx"]
+default = ["snp", "tdx", "az-snp", "az-tdx", "gcp-snp", "gcp-tdx", "wasm-js"]
+
+# JS clock and randomness on wasm32-unknown-unknown; without it, take every time from the caller.
+wasm-js = ["getrandom/js", "chrono/wasmbind", "time/wasm-bindgen"]
 
 # Platform features — gate which TEE platforms are compiled in
 snp = ["dep:sev", "dep:x509-parser"]
@@ -113,20 +116,11 @@ az-cvm-vtpm = { version = "0.8.1", default-features = false, features = ["attest
 nv-attestation-sdk = { git = "https://github.com/NVIDIA/attestation-sdk", rev = "da4949b4cd8e9ab95a27fced2eb08163877786a3", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
-# `wasmbind` routes `chrono::Utc::now()` through `js_sys::Date` on
-# wasm32-unknown-unknown. Without it chrono falls back to `SystemTime::now()`,
-# which panics on that target — trapping every real EAT/cert expiry check in
-# the browser (see verify.rs `exp`/validity enforcement).
-chrono = { version = "0.4", default-features = false, features = ["std", "now", "wasmbind"] }
-# `x509-parser`'s `ASN1Time::now()` (used for cert notBefore/notAfter checks in
-# the TDX DCAP chain — see `platforms/tdx/dcap.rs`) resolves through the `time`
-# crate's `OffsetDateTime::now_utc()`, which panics on wasm32-unknown-unknown
-# unless `time`'s wasm backend is enabled. `wasm-bindgen` routes it through
-# `js_sys::Date`. Without this, `verify_az_tdx` traps ("unreachable") the moment
-# it validates the PCK certificate chain. (The SNP wasm entrypoints never reach a
-# validity check, which is why only the TDX path needed this.)
-time = { version = "0.3", default-features = false, features = ["wasm-bindgen"] }
+# Without `wasm-js` these have no JS backend: randomness comes from a
+# `getrandom::register_custom_getrandom!` hook, and reading the clock traps.
+getrandom = { version = "0.2", features = ["custom"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
+time = { version = "0.3", default-features = false }
 
 [lints.rust]
 # Set by cargo-fuzz for crates/attestation/fuzz.
