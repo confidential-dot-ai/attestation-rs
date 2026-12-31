@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 export const pkg = resolve(process.env.ATTESTATION_WASM_PKG ?? join(here, '..', 'pkg'));
 export const wasm = createRequire(import.meta.url)(join(pkg, 'attestation_wasm.js'));
+/** The raw build, for hosts without JS: ATTESTATION_WASM_RAW, else beside the package. */
+export const rawModule = resolve(process.env.ATTESTATION_WASM_RAW ?? join(pkg, 'attestation_wasm_raw.wasm'));
 const data = join(here, '..', '..', 'attestation', 'test_data');
 export const read = (file) => readFileSync(join(data, file));
 export const b64 = (bytes) => Buffer.from(bytes).toString('base64');

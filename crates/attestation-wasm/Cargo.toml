@@ -5,18 +5,27 @@ edition = "2021"
 
 [lib]
 # rlib alongside cdylib so the crate's native unit tests can link it — the
-# RTMR[3] enforcement gate is tested off-wasm (see the tests module in lib.rs).
+# RTMR[3] enforcement gate is tested off-wasm (see the tests module in js.rs).
 crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["js"]
+# The JS package that wasm-pack builds: wasm-bindgen exports, and the
+# library's JS clock and randomness.
+js = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "attestation/wasm-js"]
+# Plain exports for hosts without JS: `--no-default-features --features raw`.
+raw = ["dep:getrandom"]
 
 [dependencies]
 # dstack is TDX underneath. nvidia-gpu compiles for wasm32 but stays off: no
 # NVIDIA-signed NRAS answer exists as a fixture to show a bundle verifying
 # offline, and the NRAS answer is per nonce, so `collateral_needed` cannot
 # name a URL a browser could fetch for it.
-attestation = { path = "../attestation", features = ["dstack"] }
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
+attestation = { path = "../attestation", default-features = false, features = ["snp", "tdx", "az-snp", "az-tdx", "gcp-snp", "gcp-tdx", "dstack"] }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+getrandom = { workspace = true, features = ["custom"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 base64 = "0.22"

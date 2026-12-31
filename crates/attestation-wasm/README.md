@@ -81,6 +81,52 @@ quote no bytes of the evidence, its collateral, the policies or the caller data.
 - `replay_rtlog(events_json)` returns the `confos-rtlog/v1` register (hex) for
   a JSON array of `{ kind, value }` objects, in log order.
 
+## Hosts without JS
+
+Hosts without JS, such as Go's wazero, load a separate build of this crate,
+`attestation_wasm_raw.wasm`, which imports nothing. JS hosts load
+`attestation_wasm_bg.wasm` through the wasm-pack glue. The two are different
+bytes: pin each by its own digest. Build the raw module after wasm-pack with
+
+```sh
+cargo build --release -p attestation-wasm --target wasm32-unknown-unknown --no-default-features --features raw
+```
+
+and take its `attestation_wasm.wasm`, which wasm-pack overwrites. It exports:
+
+- `attestation_verify_attached_current(envelope_ptr, envelope_len, policies_ptr, policies_len, eval_time: u64) -> u64`
+- `attestation_verify_attached_current_snp_registers(envelope_ptr, envelope_len, policies_ptr, policies_len, floors_ptr, floors_len, caller_data_ptr, eval_time: u64) -> u64`,
+  with the floors JSON as in JS and the caller data as the first 64 bytes of
+  the buffer at `caller_data_ptr`
+- `attestation_replay_rtlog(events_ptr, events_len) -> u64`
+- `attestation_alloc(len) -> ptr` and `attestation_free(ptr, len)`
+
+Each answer is `{"ok": ...}`, with exactly what the JS export of that name
+returns (the JSON text, or the hex as a JSON string), or `{"error": {kind,
+message, failures?, result?}}`, as the JS export throws it. One kind exists only
+here: `internal`, a verifier that did not finish in one step.
+
+The host contract:
+
+- **Instantiate with no imports.** The module reads no clock and has no
+  randomness: `eval_time` is the only time, and a request for random bytes
+  fails. It also exports `__getrandom_custom`, which always fails; hosts do
+  not call it.
+- **Arguments.** Get a buffer with `attestation_alloc(len)` (0 for a length of
+  0 or over 10 MiB, the evidence size limit), write the bytes, and pass its
+  pointer and a length within it. Anything else (a pointer the module did not
+  return, or a length past the buffer) is a `bad_request` answer, not a trap.
+  The module never frees an argument: free each with `attestation_free(ptr,
+  len)` when done.
+- **Answers.** The return value is `(ptr << 32) | len`. The host owns that
+  buffer: read the bytes, then free them with `attestation_free(ptr, len)`.
+  `attestation_free` ignores anything that is not a live buffer of exactly
+  that length.
+- **One call at a time** per instance. `eval_time` is a u64 up to 2^53 − 1
+  (`bad_request` above), and the library refuses times after 253402300799.
+- **A trap ends the instance**, for example when linear memory runs out:
+  discard it and instantiate again.
+
 ## Browser integration
 
 This function assumes `init()` has completed, an evidence envelope JSON string,
@@ -155,11 +201,13 @@ node example.mjs
 natively. It does not exercise browser networking, deployed CORS, or a live
 GPU. See [collateral limitations](../../docs/collateral.md).
 
-The tests in `tests/` run the built package itself, offline, on the same
-fixtures. One command builds it and runs them:
+The tests in `tests/` run both built modules, offline, on the same fixtures:
+the JS package, and the raw module against it. One command builds both and
+runs them:
 
 ```sh
-cd crates/attestation-wasm && wasm-pack build --target nodejs --release && node --test tests/*.test.mjs
+cd crates/attestation-wasm && wasm-pack build --target nodejs --release && cargo build --release --target wasm32-unknown-unknown --no-default-features --features raw && cp "${CARGO_TARGET_DIR:-../../target}/wasm32-unknown-unknown/release/attestation_wasm.wasm" pkg/attestation_wasm_raw.wasm && node --test tests/*.test.mjs
 ```
 
-`ATTESTATION_WASM_PKG` points the tests at a package built elsewhere.
+`ATTESTATION_WASM_PKG` and `ATTESTATION_WASM_RAW` point the tests at modules
+built elsewhere.

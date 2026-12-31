@@ -161,7 +161,7 @@ stdin, GPU options, offline mode and failure exit codes.
 | `attestation` | [Rust and shared Policies](crates/attestation/README.md) | Embed generation or verification |
 | `attestation-cli` | [CLI](crates/attestation-cli/README.md) | Generate evidence; verify files or stdin |
 | `attestation-api` | [HTTP API](crates/attestation-api/README.md) | Serve attestation and verification; optionally issue JWTs |
-| `attestation-wasm` | [WASM](crates/attestation-wasm/README.md) | Verify in JS with caller-supplied collateral |
+| `attestation-wasm` | [WASM](crates/attestation-wasm/README.md) | Verify in JS or a WebAssembly host, with caller-supplied or attached collateral |
 | `attestation-cache` | [Cache operations](crates/attestation-cache/README.md) | Mirror verified vendor collateral for hosts and sites |
 
 - [Evidence and collateral](docs/collateral.md): envelope lifecycle, trust,
