@@ -72,6 +72,7 @@ pub trait Collateral: Sized + Clone + Send + Sync + 'static {
     /// vendor never issued, so the evidence is refused rather than retried.
     const NAMED_BY_EVIDENCE: bool = false;
     /// How a verdict names the piece, for example `tcb-info 70a06d070000`.
+    // INVARIANT: the first word is the piece's kind and names no device.
     fn name(id: &Self::Id) -> String;
     /// Where the vendor publishes it.
     fn url(id: &Self::Id) -> String;

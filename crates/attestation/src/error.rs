@@ -76,6 +76,12 @@ pub enum AttestationError {
         detail: String,
     },
 
+    /// A piece of collateral the verdict used was outside its
+    /// `thisUpdate..=nextUpdate` at the evaluation time. `collateral` is the
+    /// piece's kind, for example `tcb-info`.
+    #[error("collateral {collateral} is outside its validity window at the evaluation time")]
+    CollateralOutsideValidity { collateral: String },
+
     #[error("quote parsing failed: {0}")]
     QuoteParseFailed(String),
 
