@@ -15,7 +15,7 @@ wasm-pack build --target web --release
 ```
 
 Serve `pkg/attestation_wasm.js` and `pkg/attestation_wasm_bg.wasm` over HTTP,
-not `file://`. The module exports three async functions returning JSON strings:
+not `file://`. The module exports these async functions returning JSON strings:
 
 - `collateral_needed(envelope_json)` lists vendor URLs missing from the evidence
   or needing replacement under default policies/floors.
@@ -51,10 +51,35 @@ digest lists are JSON arrays, and register values come back as hex:
   so pass only that JSON. A mismatch throws with `kind` set to `binding_mismatch`, and a result
   that did not pass throws with `not_passed`.
 
-The discovery call uses `Policies::all()` with default floors, not your custom
+`collateral_needed` uses `Policies::all()` with default floors, not your custom
 policy. With raised floors, callers may need to supply newer copies themselves;
 a stale or below-floor piece is not `collateral_unavailable`: `verify` throws
 `policy_rejected` and `evaluate` returns `passed: false`.
+
+For bare TDX or SEV-SNP evidence that carries its collateral, these exports
+verify with only that collateral, at a time the caller passes, with no grace.
+`eval_time` is Unix seconds, a JS number holding an integer up to 2^53 − 1;
+the library refuses times after 253402300799 with `bad_request`. Every TDX
+collateral object and AMD CRL a verdict uses must be within
+`thisUpdate..=nextUpdate` then, else they throw `collateral_outside_validity`;
+a VEK outside its validity throws `verification_failed`. Their error messages
+quote no bytes of the evidence, its collateral, the policies or the caller data.
+
+- `verify_attached_current(envelope_json, policies_json, eval_time)` (async)
+  returns the result with `passed: true`, and throws as `verify` does otherwise.
+- `verify_attached_current_snp_registers(envelope_json, policies_json, floors_json, caller_data_b64, eval_time)`
+  (async) verifies SEV-SNP evidence whose `REPORT_DATA` commits to the first
+  `event_count` entries of its `event_log` and to the caller's 64 bytes,
+  without a launch digest; later entries are not authenticated. `floors_json`
+  is a floor per family, `{ "milan", "genoa", "turin" }` (`fmc` for Turin
+  only). The SEV-SNP params must not pin what the mode decides (see
+  `verify_attached_current_snp_registers` in the library). It returns
+  `{ result, ungrounded_registers: { event_count, register_0 } }`, with
+  `register_0` in hex: the guest's claim, not a measurement tied to a trusted
+  boot. `result.measurement_registers` stays `null`. Compare them with
+  `replay_rtlog` over the events you expect: the log does not carry them.
+- `replay_rtlog(events_json)` returns the `confos-rtlog/v1` register (hex) for
+  a JSON array of `{ kind, value }` objects, in log order.
 
 ## Browser integration
 
@@ -129,3 +154,12 @@ node example.mjs
 `cargo test --locked -p attestation-wasm` runs fixture-based entrypoint tests
 natively. It does not exercise browser networking, deployed CORS, or a live
 GPU. See [collateral limitations](../../docs/collateral.md).
+
+The tests in `tests/` run the built package itself, offline, on the same
+fixtures. One command builds it and runs them:
+
+```sh
+cd crates/attestation-wasm && wasm-pack build --target nodejs --release && node --test tests/*.test.mjs
+```
+
+`ATTESTATION_WASM_PKG` points the tests at a package built elsewhere.
