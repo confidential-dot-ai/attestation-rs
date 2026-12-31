@@ -185,6 +185,14 @@ async fn params_that_set_or_weaken_what_this_mode_decides_are_refused() {
     }
 }
 
+#[test]
+fn measurement_registers_are_refused_for_the_grounded_mode() {
+    let mut policies = floor_only(ZERO_FLOOR);
+    policies.snp.as_mut().unwrap().measurement_registers = Some(vec![]);
+    let refused = register_freshness_policies(&policies);
+    assert!(matches!(refused, Err(AttestationError::InvalidParams(_))));
+}
+
 #[tokio::test]
 async fn evidence_other_than_sev_snp_or_with_gpu_evidence_is_refused() {
     let kernel = full_log_kernel();
@@ -195,6 +203,10 @@ async fn evidence_other_than_sev_snp_or_with_gpu_evidence_is_refused() {
     gpu["nvidia_gpu"] = serde_json::json!({ "devices": [], "binding": { "kind": "concat" } });
     let mut all = Policies::all();
     all.snp = floor_only(ZERO_FLOOR).snp;
+    #[cfg(feature = "nvidia-gpu")]
+    {
+        all.gpu = Some(crate::NvidiaGpuParams::default());
+    }
     let cases = [
         (serde_json::to_vec(&tdx).unwrap(), &all, "tdx"),
         (serde_json::to_vec(&gpu).unwrap(), &all, "nvidia-gpu"),
