@@ -182,11 +182,10 @@ fn refuse_outside_validity(verified: &Verified, prepared_at: i64) -> Result<()> 
     }
 }
 
-/// Current, through its nextUpdate inclusive (QVL's `expirationDate >
-/// nextUpdate` is expired), and not below its version floor.
+/// Within its validity window at `prepared_at` and not below its version
+/// floor.
 fn within_validity(piece: &CollateralUsed, prepared_at: i64) -> bool {
-    let through_end = piece.next_update.is_some_and(|end| prepared_at <= end);
-    piece.current && through_end && piece.acceptable()
+    piece.within_window(prepared_at) && piece.acceptable()
 }
 
 #[cfg(test)]

@@ -74,7 +74,16 @@ impl Verifier {
     /// `policies`, invalid params, evidence that is not genuine, or
     /// collateral that could not be fetched.
     pub async fn evaluate(&self, evidence_json: &[u8], policies: &Policies) -> Result<Verified> {
-        let envelope = parse_envelope(evidence_json)?;
+        self.evaluate_envelope(parse_envelope(evidence_json)?, policies)
+            .await
+    }
+
+    /// [`Self::evaluate`] of an envelope already parsed.
+    async fn evaluate_envelope(
+        &self,
+        envelope: crate::AttestationEvidence,
+        policies: &Policies,
+    ) -> Result<Verified> {
         self.evaluate_with_policy(
             envelope,
             policies,
@@ -118,5 +127,88 @@ impl Verifier {
 impl Default for Verifier {
     fn default() -> Self {
         Self::new(Context::new())
+    }
+}
+
+/// Verify bare TDX or SEV-SNP evidence at `eval_time` (Unix seconds) with
+/// only the collateral attached to it, and accept it only if it passed every
+/// rule in `policies` and every TDX collateral object and AMD CRL it used was
+/// within `thisUpdate..=nextUpdate` at `eval_time`. Its VEK must be valid at
+/// `eval_time`, as in [`Verifier::verify`].
+///
+/// # Errors
+///
+/// None is retryable:
+/// - [`AttestationError::CollateralOutsideValidity`] for a TDX collateral
+///   object or AMD CRL outside its window;
+/// - [`AttestationError::CertChainError`] for collateral the evidence does
+///   not carry, or a VEK outside its validity;
+/// - [`AttestationError::PlatformNotAllowed`] for evidence other than bare
+///   TDX or SEV-SNP, or evidence with GPU evidence;
+/// - every other error of [`Verifier::verify`].
+#[cfg(any(feature = "tdx", feature = "snp"))]
+pub async fn verify_attached_current(
+    evidence_json: &[u8],
+    policies: &Policies,
+    eval_time: i64,
+) -> Result<Verified> {
+    let envelope = parse_envelope(evidence_json)?;
+    refuse_other_than_bare_tdx_or_snp(&envelope)?;
+    let verified = verifier_of_attachments_only(eval_time)?
+        .evaluate_envelope(envelope, policies)
+        .await
+        .map_err(missing_from_attachments)?;
+    refuse_outside_window(&verified, eval_time)?;
+    verified.accept()
+}
+
+#[cfg(any(feature = "tdx", feature = "snp"))]
+fn refuse_other_than_bare_tdx_or_snp(envelope: &crate::AttestationEvidence) -> Result<()> {
+    if !matches!(
+        envelope.platform,
+        crate::PlatformType::Tdx | crate::PlatformType::Snp
+    ) {
+        return Err(crate::AttestationError::PlatformNotAllowed(
+            envelope.platform.to_string(),
+        ));
+    }
+    if envelope.nvidia_gpu.is_some() {
+        return Err(crate::AttestationError::PlatformNotAllowed(
+            "nvidia-gpu".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A verifier at `eval_time` whose store holds nothing, so an envelope's
+/// attachments are its only collateral.
+#[cfg(any(feature = "tdx", feature = "snp"))]
+fn verifier_of_attachments_only(eval_time: i64) -> Result<Verifier> {
+    Ok(Verifier::new(Context::held([]).at(eval_time)?))
+}
+
+/// Collateral the evidence does not carry is final: nothing else is looked up.
+#[cfg(any(feature = "tdx", feature = "snp"))]
+fn missing_from_attachments(error: crate::AttestationError) -> crate::AttestationError {
+    if error.is_retryable() {
+        crate::AttestationError::CertChainError(
+            "the evidence does not carry the collateral it needs".into(),
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(any(feature = "tdx", feature = "snp"))]
+fn refuse_outside_window(verified: &Verified, eval_time: i64) -> Result<()> {
+    let outside = verified
+        .collateral
+        .iter()
+        .find(|piece| !piece.within_window(eval_time));
+    match outside {
+        Some(piece) => Err(crate::AttestationError::CollateralOutsideValidity {
+            collateral: piece.kind().into(),
+        }),
+        None => Ok(()),
     }
 }

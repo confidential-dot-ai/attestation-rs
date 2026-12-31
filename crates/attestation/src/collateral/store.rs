@@ -91,6 +91,21 @@ impl CollateralUsed {
                 .floor
                 .is_none_or(|f| self.version.is_some_and(|v| v >= f))
     }
+
+    /// Current, and `at` (the verdict's evaluation time) at or before a nextUpdate it has.
+    #[cfg(any(feature = "tdx", feature = "snp"))]
+    pub(crate) fn within_window(&self, at: i64) -> bool {
+        let through_end = self.next_update.is_some_and(|end| at <= end);
+        self.current && through_end
+    }
+
+    /// The first word of its name, such as `tcb-info`.
+    #[cfg(any(feature = "tdx", feature = "snp"))]
+    pub(crate) fn kind(&self) -> &str {
+        self.name
+            .split_once(' ')
+            .map_or(self.name.as_str(), |(kind, _)| kind)
+    }
 }
 
 type IssuerChain = Option<Arc<str>>;
