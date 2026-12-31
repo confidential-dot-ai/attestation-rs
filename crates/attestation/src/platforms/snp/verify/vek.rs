@@ -56,8 +56,9 @@ pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
 
 /// Verify the full endorsement-key policy for an inline VEK against the
 /// bundled AMD roots: the ASK/ASVK → VEK link (VLEK auto-detected from
-/// the certificate CN), the VEK validity period (outside it, a VCEK is
-/// [`AttestationError::CollateralOutsideValidity`]), and the VEK's
+/// the certificate CN), the bundled ARK and ASK/ASVK valid at `now` (else
+/// [`AttestationError::CertChainError`]), the VEK validity period (outside it,
+/// a VCEK is [`AttestationError::CollateralOutsideValidity`]), and the VEK's
 /// chip-id/TCB OID cross-validation against the report. This is step 6 of
 /// [`super::Snp::evaluate`] as one unit, for callers that resolve the VEK
 /// themselves. Revocation is out of scope; use [`super::Snp`] for verification
@@ -71,6 +72,25 @@ pub fn verify_vek_endorsement(
     ParsedVek::parse(vek_der)?
         .verify_endorsement(report, processor_gen, now)
         .map(|_| ())
+}
+
+/// The bundled ARK of `processor_gen`, and its ASK or ASVK that issues
+/// `key`, are valid at `now`.
+fn check_issuers_valid(key: AmdKey, processor_gen: ProcessorGeneration, now: i64) -> Result<()> {
+    check_bundled_valid(certs::get_ark(processor_gen), now)?;
+    check_bundled_valid(issuer_der(key, processor_gen), now)
+}
+
+fn check_bundled_valid(der: &[u8], now: i64) -> Result<()> {
+    let (_, cert) = X509Certificate::from_der(der)
+        .map_err(|e| AttestationError::CertChainError(format!("bundled AMD certificate: {e}")))?;
+    if outside_validity(&cert, now)? {
+        return Err(AttestationError::CertChainError(format!(
+            "bundled AMD certificate {} is outside its validity at the evaluation time",
+            cert_common_name(&cert)?
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn issuer_der(key: AmdKey, processor_gen: ProcessorGeneration) -> &'static [u8] {
@@ -135,6 +155,7 @@ impl<'a> ParsedVek<'a> {
         now: i64,
     ) -> Result<Certificate> {
         let vek = self.verify_issuer_signature(processor_gen)?;
+        check_issuers_valid(self.key, processor_gen, now)?;
         self.check_validity(now)?;
         self.check_binding(
             &report.chip_id,
@@ -518,5 +539,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The common name of the bundled certificate a refusal at `at` names:
+    /// the ARK when it is outside its validity, else the issuer.
+    fn named_by_refusal(ark: &[u8], issuer: &[u8], at: i64) -> String {
+        let (ark_from, ark_to) = window(ark);
+        let named = if at < ark_from || at > ark_to {
+            ark
+        } else {
+            issuer
+        };
+        let (_, cert) = X509Certificate::from_der(named).unwrap();
+        cert_common_name(&cert).unwrap().to_string()
+    }
+
+    #[test]
+    fn bundled_issuers_are_valid_only_where_both_windows_hold() {
+        let families = [
+            ProcessorGeneration::Milan,
+            ProcessorGeneration::Genoa,
+            ProcessorGeneration::Turin,
+        ];
+        for family in families {
+            for key in [AmdKey::Vcek, AmdKey::Vlek] {
+                let (ark, issuer) = (certs::get_ark(family), issuer_der(key, family));
+                let (ark_from, ark_to) = window(ark);
+                let (issuer_from, issuer_to) = window(issuer);
+                let (from, to) = (ark_from.max(issuer_from), ark_to.min(issuer_to));
+                check_issuers_valid(key, family, from).unwrap();
+                check_issuers_valid(key, family, to).unwrap();
+                let before_both = ark_from.min(issuer_from) - 1;
+                for outside in [before_both, from - 1, to + 1] {
+                    let refused = check_issuers_valid(key, family, outside).unwrap_err();
+                    let AttestationError::CertChainError(text) = refused else {
+                        panic!("{family:?} {key:?} at {outside}: {refused}");
+                    };
+                    let named = named_by_refusal(ark, issuer, outside);
+                    assert!(text.contains(&format!("certificate {named} is")), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_vek_of_another_family_fails_its_signature_before_any_date() {
+        let report = parse_report(LIVE_REPORT_V5).unwrap();
+        let milan = ProcessorGeneration::Milan;
+        let (_, milan_ark_to) = window(certs::get_ark(milan));
+        let refused = verify_vek_endorsement(&report, LIVE_VCEK_GENOA, milan, milan_ark_to + 1);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("VEK signature"), "{refused}");
+        let genoa = ProcessorGeneration::Genoa;
+        let (_, genoa_ark_to) = window(certs::get_ark(genoa));
+        let refused = verify_vek_endorsement(&report, LIVE_VCEK_GENOA, genoa, genoa_ark_to + 1);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("certificate ARK-Genoa is"), "{refused}");
     }
 }

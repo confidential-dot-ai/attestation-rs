@@ -8,6 +8,7 @@ use crate::collateral::{
     Collateral, Fmspc, PckCa, PckCrl, RootCrl, Source, TcbInfo, VersionFloors, GRACE,
 };
 use crate::context::HeldResponse;
+use crate::platforms::snp::certs;
 use crate::testing::{self, NOW};
 use crate::types::ProcessorGeneration;
 use crate::{
@@ -824,6 +825,24 @@ async fn a_vcek_outside_its_validity_attached_or_inline_is_expired_vcek_collater
             assert_eq!(kind_outside(result), "vcek");
             let result = roots_only(t).verify(&with, &Policies::all()).await;
             assert_eq!(kind_outside(result), "vcek");
+        }
+    }
+}
+
+/// Genuine Genoa evidence is refused outside its bundled ASK or ARK validity.
+#[tokio::test]
+async fn bundled_amd_issuers_outside_their_validity_are_a_final_refusal() {
+    let genoa = ProcessorGeneration::Genoa;
+    let (ask_from, _) = validity_period(certs::get_ask(genoa));
+    let (_, ark_to) = validity_period(certs::get_ark(genoa));
+    for evidence in [snp(), read("snp/live-evidence-genoa.json")] {
+        let with = attached(&evidence).await;
+        for (t, named) in [(ask_from - 1, "SEV-Genoa"), (ark_to + 1, "ARK-Genoa")] {
+            let refused = verify_attached_current(&with, &Policies::all(), t).await;
+            let refused = refused.unwrap_err();
+            assert!(is_final_certificate_refusal(&refused), "at {t}");
+            let text = refused.to_string();
+            assert!(text.contains(&format!("certificate {named} is")), "{text}");
         }
     }
 }
