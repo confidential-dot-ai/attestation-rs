@@ -3,13 +3,14 @@
 //! disk I/O, so for anything the evidence lacks the caller fetches the vendor
 //! URLs [`collateral_needed`] lists and hands the responses to [`verify`] (or
 //! [`evaluate`]), which verifies each piece exactly as the native verifier
-//! does.
+//! does. [`verify_attached_current`] and its SEV-SNP register variant use only
+//! the collateral the evidence carries.
 
 use wasm_bindgen::prelude::*;
 
 use attestation::{
     runtime_measurement, AttachedCollateral, AttestationError, Context, PlatformType, Policies,
-    Verified, Verifier,
+    SnpFamilyFloors, UngroundedRegisters, Verified, Verifier,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
@@ -19,10 +20,13 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 ///   retry.
 /// - `bad_request`: the call's arguments or params cannot be applied.
 /// - `platform_not_allowed`: the evidence is for a platform not accepted.
-/// - `policy_rejected`: genuine evidence broke a rule ([`verify`] only). The
-///   Error also has `failures`, the rules it broke, and `result`, the whole
-///   verdict as [`evaluate`] returns it.
+/// - `policy_rejected`: genuine evidence broke a rule ([`verify`] and the
+///   attached-collateral exports). The Error also has `failures`, the rules it
+///   broke, and `result`, the whole verdict as [`evaluate`] returns it.
 /// - `verification_failed`: the evidence, or its collateral, is not genuine.
+/// - `collateral_outside_validity`: collateral the verdict used was outside
+///   its validity window at the evaluation time ([`verify_attached_current`]
+///   and its SEV-SNP register variant).
 /// - `binding_mismatch`: a runtime-measurement binding is not the expected one.
 /// - `not_passed`: a binding was asked of a result that did not pass.
 #[derive(Debug)]
@@ -57,6 +61,7 @@ impl From<AttestationError> for Failure {
                     result: Some(verdict(&verified)),
                 }
             }
+            AttestationError::CollateralOutsideValidity { .. } => "collateral_outside_validity",
             _ if e.is_retryable() => "collateral_unavailable",
             _ if e.is_invalid_params() => "bad_request",
             AttestationError::PlatformNotAllowed(_) => "platform_not_allowed",
@@ -199,9 +204,243 @@ async fn evaluated(
 
 /// `verified` as JSON, with `passed`.
 fn verdict(verified: &Verified) -> String {
+    serde_json::to_string_pretty(&verdict_json(verified)).expect("JSON serializes")
+}
+
+fn verdict_json(verified: &Verified) -> serde_json::Value {
     let mut json = serde_json::to_value(verified).expect("verdicts serialize");
     json["passed"] = verified.passed().into();
+    json
+}
+
+/// [`verify`] for bare TDX or SEV-SNP evidence that carries its collateral,
+/// judged at `eval_time` (Unix seconds, a JS number holding an integer up to
+/// 2^53 − 1; the library accepts up to 253402300799) with no grace: every TDX
+/// collateral object and AMD CRL it used must be within
+/// `thisUpdate..=nextUpdate` then. Returns the result with `passed` true.
+/// Throws as [`verify`] does, and `collateral_outside_validity` for such a
+/// piece outside its window. Error messages quote no evidence bytes.
+#[wasm_bindgen]
+pub async fn verify_attached_current(
+    envelope_json: String,
+    policies_json: String,
+    #[wasm_bindgen(unchecked_param_type = "number")] eval_time: JsValue,
+) -> Result<String, JsValue> {
+    let eval_time = js_unix_seconds(&eval_time)?;
+    let answer = attached_current(
+        envelope_json.as_bytes(),
+        policies_json.as_bytes(),
+        eval_time,
+    );
+    Ok(answer.await?)
+}
+
+/// As [`verify_attached_current`] for SEV-SNP evidence whose `REPORT_DATA`
+/// commits to the first `event_count` entries of its event log and to
+/// `caller_data_b64` (64 bytes, base64); later entries are not authenticated.
+/// `floors_json` is a floor per processor family, as the library takes it.
+/// Returns `{ result, ungrounded_registers: { event_count, register_0 } }`:
+/// the result with `passed` true, and the entry count and register 0 (hex)
+/// the report commits to. These are the guest's claim, not a measurement
+/// tied to a trusted boot: compare them with [`replay_rtlog`] over the events
+/// you expect, which the log does not carry. `result` never carries them.
+#[wasm_bindgen]
+pub async fn verify_attached_current_snp_registers(
+    envelope_json: String,
+    policies_json: String,
+    floors_json: String,
+    caller_data_b64: String,
+    #[wasm_bindgen(unchecked_param_type = "number")] eval_time: JsValue,
+) -> Result<String, JsValue> {
+    let eval_time = js_unix_seconds(&eval_time)?;
+    let caller_data = decode_caller_data(&caller_data_b64)?;
+    let answer = attached_current_snp_registers(
+        envelope_json.as_bytes(),
+        policies_json.as_bytes(),
+        floors_json.as_bytes(),
+        &caller_data,
+        eval_time,
+    );
+    Ok(answer.await?)
+}
+
+/// The `confos-rtlog/v1` register (hex) after `events_json`, a JSON array
+/// of `{ kind, value }` in log order.
+#[wasm_bindgen]
+pub fn replay_rtlog(events_json: String) -> Result<String, JsValue> {
+    Ok(replay_rtlog_json(events_json.as_bytes())?)
+}
+
+async fn attached_current(
+    envelope: &[u8],
+    policies_json: &[u8],
+    eval_time: i64,
+) -> Result<String, Failure> {
+    let policies = policies(policies_json)?;
+    let verified = attestation::verify_attached_current(envelope, &policies, eval_time)
+        .await
+        .map_err(boundary_failure)?;
+    Ok(verdict(&verified))
+}
+
+async fn attached_current_snp_registers(
+    envelope: &[u8],
+    policies_json: &[u8],
+    floors_json: &[u8],
+    caller_data: &[u8; 64],
+    eval_time: i64,
+) -> Result<String, Failure> {
+    let policies = policies(policies_json)?;
+    let floors: SnpFamilyFloors = serde_json::from_slice(floors_json)
+        .map_err(|_| Failure::bad_request("floors must be SEV-SNP floors JSON".into()))?;
+    let fresh = attestation::verify_attached_current_snp_registers(
+        envelope,
+        &policies,
+        &floors,
+        caller_data,
+        eval_time,
+    );
+    let (verified, registers) = fresh.await.map_err(boundary_failure)?;
+    Ok(verdict_with_ungrounded_registers(&verified, &registers))
+}
+
+/// The verdict and, beside it and never inside it, the ungrounded registers.
+fn verdict_with_ungrounded_registers(
+    verified: &Verified,
+    registers: &UngroundedRegisters,
+) -> String {
+    let json = serde_json::json!({
+        "result": verdict_json(verified),
+        "ungrounded_registers": {
+            "event_count": registers.event_count,
+            "register_0": to_hex(&registers.register_0),
+        },
+    });
     serde_json::to_string_pretty(&json).expect("JSON serializes")
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RtlogEvent {
+    kind: String,
+    value: String,
+}
+
+fn replay_rtlog_json(events_json: &[u8]) -> Result<String, Failure> {
+    let events: Vec<RtlogObject> = serde_json::from_slice(events_json).map_err(|_| {
+        Failure::bad_request("events must be a JSON array of { kind, value }".into())
+    })?;
+    let pairs: Vec<(&str, &str)> = events
+        .iter()
+        .map(|RtlogObject(e)| (&*e.kind, &*e.value))
+        .collect();
+    Ok(to_hex(&runtime_measurement::replay_rtlog(&pairs)?))
+}
+
+/// An event as a JSON object only: the derived `RtlogEvent` also takes `[kind, value]`,
+/// and its visitor refuses duplicate and unknown keys.
+struct RtlogObject(RtlogEvent);
+
+impl<'de> serde::Deserialize<'de> for RtlogObject {
+    fn deserialize<D: serde::Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        json.deserialize_map(RtlogObjectVisitor)
+    }
+}
+
+struct RtlogObjectVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RtlogObjectVisitor {
+    type Value = RtlogObject;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a { kind, value } object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<RtlogObject, M::Error> {
+        let fields = serde::de::value::MapAccessDeserializer::new(map);
+        <RtlogEvent as serde::Deserialize>::deserialize(fields).map(RtlogObject)
+    }
+}
+
+/// The caller's policies, refused with fixed text, and with version floors
+/// JS can carry exactly, so every host reads the same verdict.
+fn policies(policies_json: &[u8]) -> Result<Policies, Failure> {
+    let policies: Policies = serde_json::from_slice(policies_json)
+        .map_err(|_| Failure::bad_request("policies must be Policies JSON".into()))?;
+    if floors(&policies).any(|floor| floor > MAX_JSON_INTEGER) {
+        return Err(Failure::bad_request(
+            "policies floors must be at most 2^53 - 1".into(),
+        ));
+    }
+    Ok(policies)
+}
+
+fn floors(policies: &Policies) -> impl Iterator<Item = u64> {
+    let f = &policies.floors;
+    [
+        f.amd_crl_milan,
+        f.amd_crl_genoa,
+        f.amd_crl_turin,
+        f.intel_tcb_info,
+        f.intel_qe_identity,
+    ]
+    .into_iter()
+}
+
+/// The largest integer a JS number holds exactly: 2^53 − 1.
+const MAX_JSON_INTEGER: u64 = (1 << 53) - 1;
+
+/// A JS number, uncoerced: a string, `null` or `true` is not a time.
+fn js_unix_seconds(eval_time: &JsValue) -> Result<i64, Failure> {
+    let number = eval_time.as_f64().ok_or_else(eval_time_out_of_range)?;
+    unix_seconds(number)
+}
+
+fn unix_seconds(eval_time: f64) -> Result<i64, Failure> {
+    if eval_time.fract() != 0.0 || !(0.0..=MAX_JSON_INTEGER as f64).contains(&eval_time) {
+        return Err(eval_time_out_of_range());
+    }
+    Ok(eval_time as i64)
+}
+
+fn eval_time_out_of_range() -> Failure {
+    Failure::bad_request("eval_time must be an integer from 0 to 2^53 - 1".into())
+}
+
+fn decode_caller_data(caller_data_b64: &str) -> Result<[u8; 64], Failure> {
+    let bytes = BASE64.decode(caller_data_b64).ok();
+    bytes
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| Failure::bad_request("caller_data must be 64 bytes of base64".into()))
+}
+
+/// The failure for the attached-collateral exports: a message that could
+/// quote the evidence or its collateral becomes fixed text. `failures` and
+/// `result` of `policy_rejected` are the verdict, kept as `verify` keeps them.
+fn boundary_failure(e: AttestationError) -> Failure {
+    let fixed_message = fixed_message(&e);
+    let mut failure = Failure::from(e);
+    if let Some(message) = fixed_message {
+        failure.message = message.into();
+    }
+    failure
+}
+
+/// Text in place of a message that could quote evidence or the caller's
+/// inputs. Messages of the variants left out hold only a collateral kind, a
+/// platform name or a size.
+fn fixed_message(e: &AttestationError) -> Option<&'static str> {
+    match e {
+        AttestationError::CollateralOutsideValidity { .. }
+        | AttestationError::PlatformNotAllowed(_)
+        | AttestationError::ReportDataTooLarge { .. }
+        | AttestationError::EvidenceTooLarge { .. } => None,
+        AttestationError::PolicyRejected { .. } => {
+            Some("genuine evidence broke a rule: see failures")
+        }
+        AttestationError::InvalidParams(_) => Some("the policies or arguments cannot be applied"),
+        _ => Some("the evidence or its collateral is malformed or not genuine"),
+    }
 }
 
 impl From<runtime_measurement::Error> for Failure {
@@ -898,5 +1137,113 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind, "platform_not_allowed", "{err:?}");
+    }
+
+    #[test]
+    fn eval_time_is_a_json_exact_integer() {
+        let max = MAX_JSON_INTEGER as f64;
+        assert_eq!(unix_seconds(0.0).unwrap(), 0);
+        assert_eq!(unix_seconds(max).unwrap(), (1 << 53) - 1);
+        for bad in [-1.0, 1.5, max + 1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(unix_seconds(bad).unwrap_err().kind, "bad_request");
+        }
+    }
+
+    #[test]
+    fn caller_data_is_64_bytes_and_never_quoted() {
+        let exact = BASE64.encode([7; 64]);
+        assert_eq!(decode_caller_data(&exact).unwrap(), [7; 64]);
+        for bad in [
+            BASE64.encode([7; 63]),
+            BASE64.encode([7; 65]),
+            "canary!".into(),
+        ] {
+            let failure = decode_caller_data(&bad).unwrap_err();
+            assert_eq!(failure.kind, "bad_request");
+            assert!(!failure.message.contains("canary"));
+        }
+    }
+
+    #[test]
+    fn only_messages_that_cannot_quote_evidence_are_kept() {
+        let failure = boundary_failure(AttestationError::CertChainError("canary".into()));
+        assert_eq!(failure.kind, "verification_failed");
+        assert!(!failure.message.contains("canary"));
+        let outside = AttestationError::CollateralOutsideValidity {
+            collateral: "pck-crl".into(),
+        };
+        let failure = boundary_failure(outside);
+        assert_eq!(failure.kind, "collateral_outside_validity");
+        assert!(failure.message.contains("pck-crl"));
+    }
+
+    #[tokio::test]
+    async fn ungrounded_registers_sit_beside_the_result_never_in_it() {
+        let envelope = snp_envelope();
+        let collateral = fetch(&envelope).await;
+        let verified = evaluated(&envelope, &request("snp"), &collateral, Some(NOW))
+            .await
+            .unwrap();
+        let registers = UngroundedRegisters {
+            event_count: 3,
+            register_0: [0xab; 48],
+        };
+        let text = verdict_with_ungrounded_registers(&verified, &registers);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["ungrounded_registers"]["event_count"], 3);
+        assert_eq!(json["ungrounded_registers"]["register_0"], "ab".repeat(48));
+        assert_eq!(json["result"]["passed"], verified.passed());
+        assert!(json["result"]["measurement_registers"].is_null());
+        assert!(json["result"].get("ungrounded_registers").is_none());
+    }
+
+    // attestation-spec@0f0b7b2 test-vectors/rtlog.json, first case.
+    #[test]
+    fn rtlog_replay_matches_the_public_vector() {
+        let events = r#"[{"kind":"app","value":"café <>&"}]"#;
+        assert_eq!(
+            replay_rtlog_json(events.as_bytes()).unwrap(),
+            "a3504066c7dbc10cd2f4cebb3825f41834a05ecd676ceea43b533a504dc244230086ac3e816628ee814913a00e8c36dd"
+        );
+        for bad in [
+            r#"{"kind":"app"}"#,
+            r#"[{"kind":"app","value":"x","more":1}]"#,
+            r#"[["app","x"]]"#,
+            r#"[{"kind":"app","kind":"b","value":"x"}]"#,
+        ] {
+            let failure = replay_rtlog_json(bad.as_bytes()).unwrap_err();
+            assert_eq!(failure.kind, "bad_request");
+        }
+    }
+
+    #[test]
+    fn rtlog_events_are_objects_with_each_key_once() {
+        let reordered = r#" [ { "value" : "café <>&" , "kind" : "app" } ] "#;
+        assert_eq!(
+            replay_rtlog_json(reordered.as_bytes()).unwrap(),
+            replay_rtlog_json(r#"[{"kind":"app","value":"café <>&"}]"#.as_bytes()).unwrap()
+        );
+        assert_eq!(
+            replay_rtlog_json(b"[]").unwrap(),
+            to_hex(&runtime_measurement::replay_rtlog(&[]).unwrap())
+        );
+        for bad in [
+            r#"[{"kind":"CANARY","kind":"CANARY","value":"x"}]"#,
+            r#"[{"kind":"app","value":"CANARY","value":"CANARY"}]"#,
+            r#"[{"kind":"app","value":"x","CANARY":1}]"#,
+            r#"[{"kind":"app","value":"x"},["CANARY","x"]]"#,
+            r#"[{"kind":"app"}]"#,
+            r#"[{"kind":"app","value":1}]"#,
+            r#"["CANARY"]"#,
+            r#"[null]"#,
+            r#"[{"kind":"app","value":"x"}] CANARY"#,
+        ] {
+            let failure = replay_rtlog_json(bad.as_bytes()).unwrap_err();
+            assert_eq!(failure.kind, "bad_request");
+            assert_eq!(
+                failure.message,
+                "events must be a JSON array of { kind, value }"
+            );
+        }
     }
 }
