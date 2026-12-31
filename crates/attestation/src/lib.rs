@@ -110,6 +110,8 @@ pub use verifier::{
     evaluate_with_site_selection, verify_attached_current, verify_with_site_selection,
     SiteSelection,
 };
+#[cfg(feature = "snp")]
+pub use verifier::{verify_attached_current_snp_registers, UngroundedRegisters};
 pub use verifier::{Verifier, MAX_EVIDENCE_SIZE};
 
 /// Verify attestation evidence from a self-describing JSON envelope, and

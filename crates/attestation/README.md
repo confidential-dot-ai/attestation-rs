@@ -196,10 +196,16 @@ requester's 64 bytes into `REPORT_DATA`. SNP evidence carries the log as
   `measurement_registers` only when it passed. A malformed `event_log` is an error.
 - `report_data` must be a fresh challenge: the registers are a snapshot at
   report time, and a reused value replays an older snapshot.
-- On a provider image only this mode binds a nonce (API tokens, GPU binding).
+- On a provider image only this mode and `verify_attached_current_snp_registers`
+  bind a nonce (API tokens, GPU binding).
   Azure and GCP refuse it (`InvalidParams`). Upgrade verifiers (library, API,
   WASM, CLI) before deploying provider images: older verifiers reject evidence
   that carries `event_log`.
+- `verify_attached_current_snp_registers` checks the commitment for freshness
+  alone, without `launch_digest`, with attached collateral at the caller's time.
+  It requires registers 1 to 15 zero, zero `HOST_DATA` and a `min_tcb`, and
+  returns the event count and register 0 as `UngroundedRegisters`: the guest's
+  claim, to compare with your own replay.
 - The API and WASM take this policy as JSON (registers base64); the CLI takes
   `--expected-mr INDEX=HEX` ([CLI guide](../attestation-cli/README.md)). A full
   4096-entry log fits the API's 1 MiB body.
