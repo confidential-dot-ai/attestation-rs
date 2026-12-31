@@ -98,7 +98,7 @@ pub use platforms::gcp_snp::{GcpSnp, GcpSnpParams, GcpSnpResult};
 pub use platforms::gcp_tdx::{GcpTdx, GcpTdxParams, GcpTdxResult};
 #[cfg(feature = "snp")]
 pub use platforms::snp::{
-    site::check_selected_snp_collateral, Snp, SnpParams, SnpResult, SnpSiteFloors,
+    site::check_selected_snp_collateral, Snp, SnpFamilyFloors, SnpParams, SnpResult, SnpSiteFloors,
 };
 #[cfg(all(feature = "attest", feature = "tdx", target_os = "linux"))]
 pub use platforms::tdx::attest::TdxQuoteMethod;
