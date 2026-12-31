@@ -24,6 +24,7 @@ mod binding;
 #[cfg(all(feature = "attest", target_os = "linux"))]
 mod guest;
 mod journal;
+mod rtlog;
 
 #[cfg(feature = "snp")]
 pub use backend::SnpKmr;
@@ -36,6 +37,7 @@ pub use binding::{
 #[cfg(all(feature = "attest", target_os = "linux"))]
 pub use guest::{open, read_journal, Journal, Register, Rtmr3Register, RTMR3_PATH};
 pub use journal::{parse_journal, ParsedJournal};
+pub use rtlog::replay_rtlog;
 
 use sha2::{Digest, Sha256, Sha384};
 
