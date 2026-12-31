@@ -144,9 +144,9 @@ impl Default for Verifier {
 ///
 /// None is retryable:
 /// - [`AttestationError::CollateralOutsideValidity`] for a TDX collateral
-///   object or AMD CRL outside its window;
+///   object, AMD CRL or VCEK outside its window;
 /// - [`AttestationError::CertChainError`] for collateral the evidence does
-///   not carry, or a VEK outside its validity;
+///   not carry, or a VLEK outside its validity;
 /// - [`AttestationError::PlatformNotAllowed`] for evidence other than bare
 ///   TDX or SEV-SNP, or evidence with GPU evidence;
 /// - every other error of [`Verifier::verify`].

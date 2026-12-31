@@ -803,8 +803,9 @@ fn inline_vcek(evidence_json: &[u8]) -> Vec<u8> {
     BASE64.decode(vcek).unwrap()
 }
 
+// Instants of attestation-spec@1d476b6e hardware.json snp-before, snp-first, snp-last, snp-after.
 #[tokio::test]
-async fn a_vcek_outside_its_validity_attached_or_inline_is_a_final_refusal() {
+async fn a_vcek_outside_its_validity_attached_or_inline_is_expired_vcek_collateral() {
     let inline = read("snp/live-evidence-genoa.json");
     let inline_vcek = inline_vcek(&inline);
     for (evidence, vcek) in [
@@ -813,11 +814,31 @@ async fn a_vcek_outside_its_validity_attached_or_inline_is_a_final_refusal() {
     ] {
         let with = attached(&evidence).await;
         let (not_before, not_after) = validity_period(&vcek);
+        for vcek_edge in [not_before, not_after] {
+            let result = verify_attached_current(&with, &Policies::all(), vcek_edge).await;
+            assert_eq!(kind_outside(result), "amd-crl");
+        }
         for t in [not_before - 1, not_after + 1] {
             let result = verify_attached_current(&with, &Policies::all(), t).await;
-            assert!(is_final_certificate_refusal(&result.unwrap_err()));
+            assert!(!result.as_ref().unwrap_err().is_retryable());
+            assert_eq!(kind_outside(result), "vcek");
+            let result = roots_only(t).verify(&with, &Policies::all()).await;
+            assert_eq!(kind_outside(result), "vcek");
         }
     }
+}
+
+#[tokio::test]
+async fn an_attached_vcek_outside_its_validity_is_unavailable_to_a_strict_offline_verify() {
+    let with = attached(&snp()).await;
+    let (not_before, _) = validity_period(&read("snp/live-vcek-genoa.der"));
+    let result = roots_only(not_before - 1)
+        .verify_offline(&with, &Policies::all(), false)
+        .await;
+    assert!(matches!(
+        result,
+        Err(AttestationError::CollateralUnavailable { .. })
+    ));
 }
 
 #[tokio::test]

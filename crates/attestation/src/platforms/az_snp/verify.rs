@@ -251,6 +251,7 @@ fn verify_snp_report(
                 matched_gen = Some(*gen);
                 break;
             }
+            Err(e @ AttestationError::CollateralOutsideValidity { .. }) => return Err(e),
             Err(e) => {
                 log::debug!("VEK endorsement check failed for {gen:?}: {e}");
                 last_err = Some(e);
@@ -273,6 +274,7 @@ mod tests {
     use crate::platforms::tpm_common::TpmQuote;
     use crate::testing::NOW;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
+    use x509_parser::prelude::{FromDer, X509Certificate};
 
     fn build_dummy_tpm_quote() -> TpmQuote {
         TpmQuote {
@@ -503,6 +505,24 @@ mod tests {
         let wrong =
             evaluate_report(&evidence, &params_with_nonce(b"not-the-challenge"), NOW).unwrap();
         assert_eq!(wrong.result.snp.report_data_match, Some(false));
+    }
+
+    #[test]
+    fn an_expired_vcek_without_cpuid_is_expired_vcek_collateral() {
+        let evidence =
+            load_az_snp_evidence(include_str!("../../../test_data/az_snp/evidence-v1.json"));
+        let hcl = decode_base64url(&evidence.hcl_report).unwrap();
+        let (tee_report, _) = tpm_common::HclVarData::parse_snp(&hcl).unwrap();
+        let report = crate::platforms::snp::verify::parse_report(&tee_report).unwrap();
+        assert_eq!(report.cpuid_fam_id, None);
+        let vcek = decode_base64url(&evidence.vcek).unwrap();
+        let (_, cert) = X509Certificate::from_der(&vcek).unwrap();
+        let after = cert.validity().not_after.timestamp() + 1;
+        let refused = evaluate_report(&evidence, &AzSnpParams::default(), after);
+        assert!(matches!(
+            refused,
+            Err(AttestationError::CollateralOutsideValidity { ref collateral }) if collateral == "vcek"
+        ));
     }
 
     // --- Revocation (AMD CRL) on real Azure Genoa evidence ---

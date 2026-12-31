@@ -77,8 +77,9 @@ pub enum AttestationError {
     },
 
     /// A piece of collateral the verdict used was outside its
-    /// `thisUpdate..=nextUpdate` at the evaluation time. `collateral` is the
-    /// piece's kind, for example `tcb-info`.
+    /// `thisUpdate..=nextUpdate`, or a VCEK outside its `notBefore..=notAfter`,
+    /// at the evaluation time. `collateral` is the piece's kind, for example
+    /// `tcb-info` or `vcek`.
     #[error("collateral {collateral} is outside its validity window at the evaluation time")]
     CollateralOutsideValidity { collateral: String },
 
