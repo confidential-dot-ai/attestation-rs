@@ -31,37 +31,34 @@ pub fn verify_cert_chain(ark_der: &[u8], ask_der: &[u8], vcek_der: &[u8]) -> Res
     Ok(())
 }
 
-fn check_cert_validity(cert: &X509Certificate<'_>, now: i64) -> Result<()> {
+fn outside_validity(cert: &X509Certificate<'_>, now: i64) -> Result<bool> {
     let validity = cert.validity();
     let now = crate::utils::asn1_time(now)?;
-    if now < validity.not_before {
-        return Err(AttestationError::CertChainError(format!(
-            "VEK certificate is not yet valid (notBefore: {})",
-            validity.not_before
-        )));
-    }
-    if now > validity.not_after {
-        return Err(AttestationError::CertChainError(format!(
-            "VEK certificate has expired (notAfter: {})",
-            validity.not_after
-        )));
-    }
-    Ok(())
+    Ok(now < validity.not_before || now > validity.not_after)
+}
+
+fn vek_outside_validity() -> AttestationError {
+    AttestationError::CertChainError("VEK certificate is outside its validity".into())
 }
 
 /// Verify a VEK (VCEK/VLEK) certificate's validity period (notBefore/notAfter)
-/// at `now` (Unix seconds).
+/// at `now` (Unix seconds). Outside it, a [`AttestationError::CertChainError`]:
+/// without its issuer verified, the certificate's key type is unknown.
 pub fn verify_vek_validity_period(vek_der: &[u8], now: i64) -> Result<()> {
     let (_, cert) = X509Certificate::from_der(vek_der).map_err(|e| {
         AttestationError::CertChainError(format!("VEK x509 parse for validity: {e}"))
     })?;
-    check_cert_validity(&cert, now)
+    if outside_validity(&cert, now)? {
+        return Err(vek_outside_validity());
+    }
+    Ok(())
 }
 
 /// Verify the full endorsement-key policy for an inline VEK against the
 /// bundled AMD roots: the ASK/ASVK → VEK link (VLEK auto-detected from
-/// the certificate CN), the VEK validity period, and the VEK's chip-id/TCB OID
-/// cross-validation against the report. This is step 6 of
+/// the certificate CN), the VEK validity period (outside it, a VCEK is
+/// [`AttestationError::CollateralOutsideValidity`]), and the VEK's
+/// chip-id/TCB OID cross-validation against the report. This is step 6 of
 /// [`super::Snp::evaluate`] as one unit, for callers that resolve the VEK
 /// themselves. Revocation is out of scope; use [`super::Snp`] for verification
 /// with AMD revocation checks.
@@ -109,6 +106,20 @@ impl<'a> ParsedVek<'a> {
         }
     }
 
+    /// Outside its validity a VCEK is expired `vcek` collateral, the only
+    /// VEK kind the evidence names; a VLEK is a chain error.
+    fn check_validity(&self, now: i64) -> Result<()> {
+        if !outside_validity(&self.cert, now)? {
+            return Ok(());
+        }
+        Err(match self.key {
+            AmdKey::Vcek => AttestationError::CollateralOutsideValidity {
+                collateral: "vcek".into(),
+            },
+            AmdKey::Vlek => vek_outside_validity(),
+        })
+    }
+
     fn extension(&self, oid: &str) -> Option<&[u8]> {
         self.cert
             .extensions()
@@ -124,7 +135,7 @@ impl<'a> ParsedVek<'a> {
         now: i64,
     ) -> Result<Certificate> {
         let vek = self.verify_issuer_signature(processor_gen)?;
-        check_cert_validity(&self.cert, now)?;
+        self.check_validity(now)?;
         self.check_binding(
             &report.chip_id,
             &snp_tcb(&report.reported_tcb),
@@ -476,5 +487,36 @@ mod tests {
             is_vlek_cert(&cn_less),
             Err(AttestationError::CertChainError(_))
         ));
+    }
+
+    fn window(der: &[u8]) -> (i64, i64) {
+        let (_, cert) = X509Certificate::from_der(der).unwrap();
+        let validity = cert.validity();
+        (
+            validity.not_before.timestamp(),
+            validity.not_after.timestamp(),
+        )
+    }
+
+    #[test]
+    fn an_issued_vcek_outside_its_validity_is_expired_collateral_and_a_vlek_a_chain_error() {
+        let vlek = include_bytes!("../../../../test_data/snp/test-vlek.der");
+        for der in [LIVE_VCEK_GENOA, vlek] {
+            let vek = ParsedVek::parse(der).unwrap();
+            let (from, to) = window(der);
+            vek.check_validity(from).unwrap();
+            vek.check_validity(to).unwrap();
+            for outside in [from - 1, to + 1] {
+                let refused = vek.check_validity(outside).unwrap_err();
+                match vek.key {
+                    AmdKey::Vcek => assert!(matches!(
+                        refused,
+                        AttestationError::CollateralOutsideValidity { ref collateral }
+                            if collateral == "vcek"
+                    )),
+                    AmdKey::Vlek => assert!(matches!(refused, AttestationError::CertChainError(_))),
+                }
+            }
+        }
     }
 }

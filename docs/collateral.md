@@ -107,8 +107,9 @@ signature checks, certificate checks or NRAS token expiration.
 the caller passes, with only the collateral attached to the evidence, and
 with version floors as above. Every TDX collateral object and AMD CRL the
 verdict used must be within `thisUpdate..=nextUpdate` at that time, else the
-answer is `CollateralOutsideValidity`, naming the object's kind. A VEK
-outside its validity is a `CertChainError`, as in `verify`. Collateral the
+answer is `CollateralOutsideValidity`, naming the object's kind. A VCEK
+outside its validity is `CollateralOutsideValidity` naming `vcek`, as in
+`verify`; a VLEK outside its validity is a `CertChainError`. Collateral the
 evidence does not carry is a final `CertChainError`.
 
 `Policies::floors` uses `collateral::VersionFloors`. Current defaults, recorded
