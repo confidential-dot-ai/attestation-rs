@@ -203,9 +203,13 @@ requester's 64 bytes into `REPORT_DATA`. SNP evidence carries the log as
   that carries `event_log`.
 - `verify_attached_current_snp_registers` checks the commitment for freshness
   alone, without `launch_digest`, with attached collateral at the caller's time.
-  It requires registers 1 to 15 zero, zero `HOST_DATA` and a `min_tcb`, and
-  returns the event count and register 0 as `UngroundedRegisters`: the guest's
-  claim, to compare with your own replay.
+  It requires registers 1 to 15 zero, zero `HOST_DATA` and, in
+  `SnpFamilyFloors`, a floor (`min_tcb`) for the report's processor family;
+  Turin's also names the FMC firmware version. As JSON this is the verify
+  policy's `snp_min_tcb`:
+  `{"milan": {..}, "genoa": {..}, "turin": {.., "fmc": N}}`.
+  It returns the event count and register 0 as `UngroundedRegisters`: the
+  guest's claim, to compare with your own replay.
 - The API and WASM take this policy as JSON (registers base64); the CLI takes
   `--expected-mr INDEX=HEX` ([CLI guide](../attestation-cli/README.md)). A full
   4096-entry log fits the API's 1 MiB body.

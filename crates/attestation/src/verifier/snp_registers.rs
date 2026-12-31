@@ -5,11 +5,13 @@
 //! [`SnpParams::measurement_registers`].
 
 use super::{evaluate_attached_current, parse_envelope};
+use crate::platforms::snp::evidence::SnpEvidence;
 use crate::platforms::snp::measurement_registers::{self, MeasurementRegisters, Register};
-use crate::types::SnpTcb;
+use crate::platforms::snp::verify::parse_evidence;
+use crate::types::{ProcessorGeneration, SnpTcb};
 use crate::{
     AttestationError, AttestationEvidence, PlatformResult, PlatformType, Policies, Result,
-    SnpParams, SnpResult, Verified,
+    SnpFamilyFloors, SnpParams, SnpResult, Verified,
 };
 
 #[cfg(test)]
@@ -29,16 +31,16 @@ pub struct UngroundedRegisters {
 /// past `event_count` are not authenticated. The mode pins `HOST_DATA` to
 /// zero; VMPL 0, no debug and no migration agent hold as in every verdict.
 ///
-/// The SEV-SNP params need a `min_tcb` for the processor family accepted:
-/// naming FMC for Turin, whose reports carry it, and not for Milan or Genoa,
-/// whose reports fail a floor that names it. They must not set
-/// `report_data`, `host_data`, `host_data_binding`, `launch_digest`,
-/// `measurement_registers`, `allow_debug` or a `max_vmpl` above 0.
+/// The report's reported, committed and launch TCB must meet the floor in
+/// `floors` for the report's processor family, which `floors` must name. The
+/// SEV-SNP params must not set `report_data`, `host_data`,
+/// `host_data_binding`, `launch_digest`, `measurement_registers`, `min_tcb`,
+/// `allow_debug` or a `max_vmpl` above 0.
 ///
 /// # Errors
 ///
-/// [`AttestationError::InvalidParams`] for params this mode refuses, or a
-/// floor without FMC for a Turin report;
+/// [`AttestationError::InvalidParams`] for params or floors this mode
+/// refuses, or floors without one for the report's family;
 /// [`AttestationError::EvidenceDeserialize`] for a missing or malformed log;
 /// [`AttestationError::PolicyRejected`] with `report_data_match` when the
 /// commitment does not hold or extends a register other than 0; every error
@@ -46,12 +48,15 @@ pub struct UngroundedRegisters {
 pub async fn verify_attached_current_snp_registers(
     evidence_json: &[u8],
     policies: &Policies,
+    floors: &SnpFamilyFloors,
     caller_data: &[u8; 64],
     eval_time: i64,
 ) -> Result<(Verified, UngroundedRegisters)> {
     let envelope = parse_envelope(evidence_json)?;
     refuse_other_than_snp(&envelope)?;
-    let (policies, min_tcb) = register_freshness_policies(policies)?;
+    let params = params_this_mode_accepts(policies)?;
+    let min_tcb = floor_for_report(floors, &envelope)?;
+    let policies = register_freshness_policies(policies, params, min_tcb);
     let log = event_log(&envelope)?;
     let verified = evaluate_attached_current(envelope, &policies, eval_time).await?;
     accept_fresh(verified, &log, caller_data, &min_tcb)
@@ -69,22 +74,15 @@ fn refuse_other_than_snp(envelope: &AttestationEvidence) -> Result<()> {
     Ok(())
 }
 
-/// `policies` with `HOST_DATA` pinned to zero, and the SEV-SNP floor, once
-/// the SEV-SNP params are as strict as this mode.
-fn register_freshness_policies(policies: &Policies) -> Result<(Policies, SnpTcb)> {
+/// The SEV-SNP params, once they are as strict as this mode.
+fn params_this_mode_accepts(policies: &Policies) -> Result<&SnpParams> {
     let params = policies
         .snp
         .as_ref()
         .ok_or_else(|| AttestationError::PlatformNotAllowed("snp".into()))?;
     refuse_values_this_mode_sets(params)?;
-    let min_tcb = refuse_weaker_than_this_mode(params)?;
-    let host_data_zero = SnpParams {
-        host_data: Some(vec![0; 32]),
-        ..params.clone()
-    };
-    let mut strict = policies.clone();
-    strict.snp = Some(host_data_zero);
-    Ok((strict, min_tcb))
+    refuse_weaker_than_this_mode(params)?;
+    Ok(params)
 }
 
 fn refuse_values_this_mode_sets(params: &SnpParams) -> Result<()> {
@@ -92,25 +90,69 @@ fn refuse_values_this_mode_sets(params: &SnpParams) -> Result<()> {
         || params.host_data.is_some()
         || params.host_data_binding.is_some()
         || params.launch_digest.is_some()
-        || params.measurement_registers.is_some();
+        || params.measurement_registers.is_some()
+        || params.min_tcb.is_some();
     if set {
         return Err(invalid(
-            "set report_data, host_data, host_data_binding, launch_digest or measurement_registers",
+            "the snp params set report_data, host_data, host_data_binding, \
+             launch_digest, measurement_registers or min_tcb",
         ));
     }
     Ok(())
 }
 
-/// The floor, for params that allow no debug, only VMPL 0 and set a floor.
-fn refuse_weaker_than_this_mode(params: &SnpParams) -> Result<SnpTcb> {
+fn refuse_weaker_than_this_mode(params: &SnpParams) -> Result<()> {
     if params.allow_debug || params.max_vmpl != 0 {
-        return Err(invalid("allow debug or a VMPL above 0"));
+        return Err(invalid("the snp params allow debug or a VMPL above 0"));
     }
-    params.min_tcb.ok_or_else(|| invalid("set no min_tcb"))
+    Ok(())
 }
 
 fn invalid(why: &str) -> AttestationError {
-    AttestationError::InvalidParams(format!("register freshness mode: the snp params {why}"))
+    AttestationError::InvalidParams(format!("register freshness mode: {why}"))
+}
+
+/// The floor in `floors` for the family of the report in `envelope`. The
+/// family is the report's CPUID, read here and authenticated by evaluation.
+fn floor_for_report(floors: &SnpFamilyFloors, envelope: &AttestationEvidence) -> Result<SnpTcb> {
+    floors.validate()?;
+    family_floor(floors, report_family(envelope)?)
+}
+
+fn report_family(envelope: &AttestationEvidence) -> Result<ProcessorGeneration> {
+    let report = envelope.evidence.get("attestation_report");
+    let report = report.and_then(|r| r.as_str());
+    let report = report.ok_or_else(|| malformed("the evidence carries no SNP report"))?;
+    let report_only = SnpEvidence {
+        attestation_report: report.into(),
+        cert_chain: None,
+        event_log: None,
+    };
+    let (_, _, family) = parse_evidence(&report_only)?;
+    Ok(family)
+}
+
+fn family_floor(floors: &SnpFamilyFloors, family: ProcessorGeneration) -> Result<SnpTcb> {
+    floors
+        .for_family(family)
+        .ok_or_else(|| invalid(&format!("the floors name no {family:?} floor")))
+}
+
+/// `policies` with `params`' `HOST_DATA` pinned to zero and `min_tcb` as
+/// the floor.
+fn register_freshness_policies(
+    policies: &Policies,
+    params: &SnpParams,
+    min_tcb: SnpTcb,
+) -> Policies {
+    let pinned = SnpParams {
+        host_data: Some(vec![0; 32]),
+        min_tcb: Some(min_tcb),
+        ..params.clone()
+    };
+    let mut strict = policies.clone();
+    strict.snp = Some(pinned);
+    strict
 }
 
 fn event_log(envelope: &AttestationEvidence) -> Result<Vec<u8>> {
@@ -156,7 +198,7 @@ fn snp_result(verified: &mut Verified) -> Result<&mut SnpResult> {
 /// A Turin report carries an FMC version, which needs a floor that names one.
 fn refuse_floor_without_fmc(result: &SnpResult, min_tcb: &SnpTcb) -> Result<()> {
     if result.reported_tcb.fmc.is_some() && min_tcb.fmc.is_none() {
-        return Err(invalid("set a min_tcb without FMC for a report with one"));
+        return Err(invalid("the floor for a report with FMC names none"));
     }
     Ok(())
 }
