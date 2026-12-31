@@ -137,6 +137,79 @@ async fn a_missing_or_malformed_log_is_malformed_evidence() {
     }
 }
 
+#[tokio::test]
+async fn a_floor_above_the_report_or_an_expired_crl_is_refused() {
+    let kernel = full_log_kernel();
+    let log = Some(&kernel.log[..]);
+    let mut high = ZERO_FLOOR;
+    high.bootloader = u8::MAX;
+    let answer = verify_with(&kernel, log, &floor_only(high), AT).await;
+    assert!(failures(answer).contains(&"min_tcb_met".to_string()));
+    let after_the_crl_next_update = AT + 60 * 86_400;
+    let answer = verify_with(
+        &kernel,
+        log,
+        &floor_only(ZERO_FLOOR),
+        after_the_crl_next_update,
+    )
+    .await;
+    assert!(matches!(
+        answer,
+        Err(AttestationError::CollateralOutsideValidity { ref collateral }) if collateral == "amd-crl"
+    ));
+}
+
+#[tokio::test]
+async fn params_that_set_or_weaken_what_this_mode_decides_are_refused() {
+    let kernel = full_log_kernel();
+    let changes: [fn(&mut SnpParams); 7] = [
+        |p| p.report_data = Some(vec![0; 64]),
+        |p| p.host_data = Some(vec![0; 32]),
+        |p| {
+            p.host_data_binding = Some(crate::runtime_measurement::BindingPin {
+                anchor_digest: Some(vec![1; 32]),
+                ..Default::default()
+            })
+        },
+        |p| p.launch_digest = Some(vec![[0; 48]]),
+        |p| p.allow_debug = true,
+        |p| p.max_vmpl = 1,
+        |p| p.min_tcb = None,
+    ];
+    for change in changes {
+        let mut policies = floor_only(ZERO_FLOOR);
+        change(policies.snp.as_mut().unwrap());
+        policies.snp.as_ref().unwrap().validate().unwrap();
+        let answer = verify_with(&kernel, Some(&kernel.log), &policies, AT).await;
+        assert!(matches!(answer, Err(AttestationError::InvalidParams(_))));
+    }
+}
+
+#[tokio::test]
+async fn evidence_other_than_sev_snp_or_with_gpu_evidence_is_refused() {
+    let kernel = full_log_kernel();
+    let quote = BASE64.encode(read("tdx_quote_00a06d080000.dat"));
+    let tdx = serde_json::json!({ "platform": "tdx", "evidence": { "quote": quote } });
+    let snp = envelope(&kernel.report, Some(&kernel.log));
+    let mut gpu: serde_json::Value = serde_json::from_slice(&snp).unwrap();
+    gpu["nvidia_gpu"] = serde_json::json!({ "devices": [], "binding": { "kind": "concat" } });
+    let mut all = Policies::all();
+    all.snp = floor_only(ZERO_FLOOR).snp;
+    let cases = [
+        (serde_json::to_vec(&tdx).unwrap(), &all, "tdx"),
+        (serde_json::to_vec(&gpu).unwrap(), &all, "nvidia-gpu"),
+        (snp, &Policies::default(), "snp"),
+    ];
+    for (raw, policies, refused) in cases {
+        let answer =
+            verify_attached_current_snp_registers(&raw, policies, &kernel.caller_data, AT).await;
+        assert!(matches!(
+            answer,
+            Err(AttestationError::PlatformNotAllowed(ref platform)) if platform == refused
+        ));
+    }
+}
+
 #[test]
 fn this_mode_pins_host_data_to_zero() {
     let (strict, floor) = register_freshness_policies(&floor_only(ZERO_FLOOR)).unwrap();
@@ -234,4 +307,13 @@ fn constructed_claims_breaking_a_rule_of_this_mode_fail_it() {
     let register_1 = log_of(1, 1);
     let answer = accept_constructed(constructed_verdict(&register_1), &register_1);
     assert_eq!(failures(answer), ["report_data_match"]);
+}
+
+#[test]
+fn a_turin_report_needs_a_floor_naming_fmc() {
+    let log = log_of(0, 1);
+    let mut verified = constructed_verdict(&log);
+    snp_result_of(&mut verified).reported_tcb.fmc = Some(1);
+    let answer = accept_constructed(verified, &log);
+    assert!(matches!(answer, Err(AttestationError::InvalidParams(_))));
 }
