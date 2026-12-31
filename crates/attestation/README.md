@@ -245,8 +245,12 @@ result from `evaluate` is `#[must_use]`, but it is not an acceptance decision;
 
 ## Generation and features
 
-The default features are `snp`, `tdx`, `az-snp`, `az-tdx`, `gcp-snp`, `gcp-tdx`.
-Use `default-features = false` to choose fewer. `dstack` implies `tdx`.
+The default features are `snp`, `tdx`, `az-snp`, `az-tdx`, `gcp-snp`, `gcp-tdx`
+and `wasm-js`. Use `default-features = false` to choose fewer. `dstack` implies `tdx`.
+`wasm-js` gives wasm32-unknown-unknown builds the JS clock and randomness.
+Without it such a build imports no JS: it must take every time from its caller,
+because a clock read traps, and any randomness comes from a source registered
+with `getrandom::register_custom_getrandom!`.
 `attest` enables Linux guest generation and implies `snp` and `tdx`;
 `az-snp-attest` / `az-tdx-attest` are compatibility aliases. Native generation:
 
@@ -292,7 +296,8 @@ cargo doc --locked -p attestation --no-deps
 cargo check --locked -p attestation --target wasm32-unknown-unknown --no-default-features --features snp,tdx,az-snp,az-tdx,gcp-snp,gcp-tdx,dstack
 ```
 
-The WASM target must be installed first. Evidence signature checks use
+The WASM target must be installed first. The check leaves out `wasm-js`, as a
+build for a host without JS does. Evidence signature checks use
 pure-Rust crypto, except that local GPU verification calls NVIDIA's C SDK.
 Linux generation paths are not compiled on WASM. Native
 HTTPS clients use rustls with the aws-lc-rs provider, which needs a C
