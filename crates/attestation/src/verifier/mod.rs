@@ -9,6 +9,8 @@ mod gpu;
 mod gpu;
 #[cfg(any(feature = "tdx", feature = "snp"))]
 mod site;
+#[cfg(feature = "snp")]
+mod snp_registers;
 #[cfg(all(test, feature = "tdx"))]
 mod tests;
 
@@ -16,6 +18,8 @@ use envelope::parse_envelope;
 pub use envelope::MAX_EVIDENCE_SIZE;
 #[cfg(any(feature = "tdx", feature = "snp"))]
 pub use site::{evaluate_with_site_selection, verify_with_site_selection, SiteSelection};
+#[cfg(feature = "snp")]
+pub use snp_registers::{verify_attached_current_snp_registers, UngroundedRegisters};
 
 #[cfg(doc)]
 use crate::{AttestationError, AttestationEvidence, Platform};
@@ -154,12 +158,25 @@ pub async fn verify_attached_current(
 ) -> Result<Verified> {
     let envelope = parse_envelope(evidence_json)?;
     refuse_other_than_bare_tdx_or_snp(&envelope)?;
+    evaluate_attached_current(envelope, policies, eval_time)
+        .await?
+        .accept()
+}
+
+/// [`verify_attached_current`] of an admitted envelope, but genuine evidence
+/// that broke a rule of `policies` is `Ok`.
+#[cfg(any(feature = "tdx", feature = "snp"))]
+async fn evaluate_attached_current(
+    envelope: crate::AttestationEvidence,
+    policies: &Policies,
+    eval_time: i64,
+) -> Result<Verified> {
     let verified = verifier_of_attachments_only(eval_time)?
         .evaluate_envelope(envelope, policies)
         .await
         .map_err(missing_from_attachments)?;
     refuse_outside_window(&verified, eval_time)?;
-    verified.accept()
+    Ok(verified)
 }
 
 #[cfg(any(feature = "tdx", feature = "snp"))]

@@ -131,11 +131,7 @@ pub(super) fn check_measurement_registers(
     caller_data: &[u8; 64],
     expected: &[[u8; 48]],
 ) -> Result<()> {
-    let event_log = event_log.unwrap_or_default();
-    crate::utils::check_field_size("event_log", event_log.len())?;
-    let log = BASE64
-        .decode(event_log)
-        .map_err(|e| AttestationError::EvidenceDeserialize(format!("event_log base64: {e}")))?;
+    let log = decode_log(event_log.unwrap_or_default())?;
     let registers = verify(report_data, &log, caller_data)?
         .filter(|_| result.launch_digest_match == Some(true));
     result.report_data_match = Some(registers.is_some());
@@ -146,6 +142,14 @@ pub(super) fn check_measurement_registers(
     );
     result.measurement_registers = registers.filter(|_| result.passed());
     Ok(())
+}
+
+/// The evidence's base64 `event_log`, within the evidence field size limit.
+pub(crate) fn decode_log(event_log: &str) -> Result<Vec<u8>> {
+    crate::utils::check_field_size("event_log", event_log.len())?;
+    BASE64
+        .decode(event_log)
+        .map_err(|e| AttestationError::EvidenceDeserialize(format!("event_log base64: {e}")))
 }
 
 /// Trailing registers omitted from `expected` must remain zero.
