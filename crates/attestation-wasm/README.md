@@ -99,12 +99,38 @@ and take its `attestation_wasm.wasm`, which wasm-pack overwrites. It exports:
   with the floors JSON as in JS and the caller data as the first 64 bytes of
   the buffer at `caller_data_ptr`
 - `attestation_replay_rtlog(events_ptr, events_len) -> u64`
+- `attestation_collateral_needed(envelope_ptr, envelope_len, eval_time: u64) -> u64`
+- `attestation_verify_current(envelope_ptr, envelope_len, policies_ptr, policies_len, collateral_ptr, collateral_len, eval_time: u64) -> u64`
+- `attestation_host_data(anchor_ptr, anchor_len) -> u64`
+- `attestation_launch_file_digest(platform_ptr, platform_len, anchor_ptr, anchor_len) -> u64`,
+  with the platform name as UTF-8 bytes
+- `attestation_rtmr3_expected(anchor_ptr, anchor_len, digests_ptr, digests_len) -> u64`
+- `attestation_match_binding_prefix(verified_ptr, verified_len, anchor_ptr, anchor_len, claimed_ptr, claimed_len) -> u64`
+- `attestation_match_launch_file_digest_prefix(verified_ptr, verified_len, digest_ptr, digest_len, claimed_ptr, claimed_len) -> u64`
 - `attestation_alloc(len) -> ptr` and `attestation_free(ptr, len)`
+
+Anchors and launch file digests are bytes, not base64 or hex. The prefix
+matchers do not check the verdict: pass only the `ok` of this module's
+`attestation_verify_current` or `attestation_verify_attached_current`,
+unchanged. A verdict from JS `verify`, storage or the network can carry stale
+collateral or forged registers. `attestation_collateral_needed` and
+`attestation_verify_current` judge at `eval_time` (Unix seconds), where the JS
+exports read the clock. `attestation_verify_current` answers as JS `verify` but
+with no grace, like the attached-collateral exports: a piece outside
+`thisUpdate..=nextUpdate` at `eval_time` is `collateral_outside_validity`, where
+JS `verify` passes it for 7 days past nextUpdate, marked `stale`.
+`attestation_collateral_needed` does not list a piece the evidence carries that
+is up to 7 days past its nextUpdate: to verify such evidence, remove its
+`collateral` and ask again. As in JS, SEV-SNP evidence without a VEK names its
+VCEK URL from the unverified report. `attestation_verify_current` refuses
+policies floors above 2^53 − 1, as the attached-collateral exports do.
 
 Each answer is `{"ok": ...}`, with exactly what the JS export of that name
 returns (the JSON text, or the hex as a JSON string), or `{"error": {kind,
 message, failures?, result?}}`, as the JS export throws it. One kind exists only
-here: `internal`, a verifier that did not finish in one step.
+here: `internal`, a verifier that did not finish in one step. The error messages
+of `attestation_collateral_needed` and `attestation_verify_current` are fixed
+text, as for the attached-collateral exports, and quote no caller bytes.
 
 The host contract:
 

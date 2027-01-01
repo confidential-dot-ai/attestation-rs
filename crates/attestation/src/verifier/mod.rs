@@ -82,6 +82,27 @@ impl Verifier {
             .await
     }
 
+    /// [`Self::verify`], but with no 7-day grace past nextUpdate: every piece of
+    /// collateral the verdict used must be within `thisUpdate..=nextUpdate` at
+    /// the context's evaluation time.
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::CollateralOutsideValidity`] for a piece outside its
+    /// window or without a nextUpdate (NVIDIA's NRAS key set), and every error
+    /// of [`Self::verify`].
+    #[cfg(any(feature = "tdx", feature = "snp"))]
+    pub async fn verify_current(
+        &self,
+        evidence_json: &[u8],
+        policies: &Policies,
+    ) -> Result<Verified> {
+        let eval_time = self.ctx.now();
+        let verified = self.evaluate(evidence_json, policies).await?;
+        refuse_outside_window(&verified, eval_time)?;
+        verified.accept()
+    }
+
     /// [`Self::evaluate`] of an envelope already parsed.
     async fn evaluate_envelope(
         &self,

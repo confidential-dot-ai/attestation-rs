@@ -1,14 +1,13 @@
 //! The JS package's exports: wasm-bindgen functions that take and return
 //! strings and throw a JS `Error` with a `kind`.
 
-use attestation::{
-    runtime_measurement, AttachedCollateral, Context, PlatformType, Policies, Verified, Verifier,
-};
+use attestation::{runtime_measurement, AttachedCollateral, Context, Policies, Verified, Verifier};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use wasm_bindgen::prelude::*;
 
 use super::{
-    attached_current, attached_current_snp_registers, eval_time_out_of_range, replay_rtlog_json,
+    attached_current, attached_current_snp_registers, collateral_needed_in, eval_time_out_of_range,
+    host_data_hex, launch_file_digest_hex, parse_json, replay_rtlog_json, rtmr3_expected_hex,
     to_hex, unix_seconds, verdict, Failure,
 };
 
@@ -46,16 +45,7 @@ pub async fn collateral_needed(envelope_json: String) -> Result<String, JsValue>
 }
 
 async fn collateral_needed_impl(envelope_json: &str) -> Result<String, Failure> {
-    let verifier = Verifier::new(Context::held([]));
-    match verifier
-        .evaluate(envelope_json.as_bytes(), &Policies::all())
-        .await
-    {
-        Err(e) if !e.is_retryable() => return Err(e.into()),
-        _ => {}
-    }
-    let needed = verifier.context().store().missing();
-    Ok(serde_json::to_string(&needed).expect("URLs serialize"))
+    Ok(collateral_needed_in(envelope_json.as_bytes(), Context::held([])).await?)
 }
 
 /// Verify attestation evidence from a self-describing envelope with the
@@ -215,10 +205,6 @@ fn decode_b64(name: &str, value: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|e| Failure::bad_request(format!("{name} base64: {e}")))
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(name: &str, json: &str) -> Result<T, Failure> {
-    serde_json::from_str(json).map_err(|e| Failure::bad_request(format!("{name}: {e}")))
-}
-
 /// The canonical `"sha256:<hex>"` form of an image digest or a digest-pinned
 /// reference (`name@sha256:<hex>`). Throws (`bad_request`) on a tag,
 /// uppercase hex or another algorithm.
@@ -236,19 +222,14 @@ pub fn rtmr3_expected(anchor_b64: String, digests_json: String) -> Result<String
 }
 
 fn rtmr3_expected_impl(anchor_b64: &str, digests_json: &str) -> Result<String, Failure> {
-    let pin = runtime_measurement::BindingPin {
-        anchor: Some(decode_b64("anchor", anchor_b64)?),
-        extends: parse_json("digests", digests_json)?,
-        ..Default::default()
-    };
-    Ok(to_hex(&pin.expected(PlatformType::Tdx)?))
+    rtmr3_expected_hex(decode_b64("anchor", anchor_b64)?, digests_json.as_bytes())
 }
 
 /// The SEV-SNP HOSTDATA (hex) a launcher commits for `anchor_b64`.
 #[wasm_bindgen]
 pub fn host_data(anchor_b64: String) -> Result<String, JsValue> {
     let anchor = decode_b64("anchor", &anchor_b64)?;
-    Ok(to_hex(&runtime_measurement::host_data(&anchor)))
+    Ok(host_data_hex(&anchor))
 }
 
 /// Lowercase hex, the inverse of [`to_hex`].
@@ -314,12 +295,6 @@ pub fn rtmr3_from_digests_seeded(
     )))
 }
 
-fn family(platform: &str) -> Result<runtime_measurement::Family, Failure> {
-    let platform: PlatformType = serde_json::from_value(platform.into())
-        .map_err(|e| Failure::bad_request(format!("platform: {e}")))?;
-    Ok(runtime_measurement::Family::of(platform)?)
-}
-
 /// The digest (hex) `platform`'s binding commits for the launch file
 /// `anchor_b64`: SHA-384 on TDX flavours, SHA-256 (HOSTDATA) on SNP ones.
 #[wasm_bindgen]
@@ -328,11 +303,7 @@ pub fn launch_file_digest(platform: String, anchor_b64: String) -> Result<String
 }
 
 fn launch_file_digest_impl(platform: &str, anchor_b64: &str) -> Result<String, Failure> {
-    let anchor = decode_b64("anchor", anchor_b64)?;
-    Ok(to_hex(&runtime_measurement::launch_file_digest(
-        family(platform)?,
-        &anchor,
-    )?))
+    launch_file_digest_hex(platform, &decode_b64("anchor", anchor_b64)?)
 }
 
 /// Parse a runtime-measurement journal file: `{ digests, skipped }`, the

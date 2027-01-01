@@ -763,6 +763,33 @@ async fn tdx_holds_from_tcb_info_issue_through_pck_crl_next_update() {
     assert_eq!(kind_outside(after), "pck-crl");
 }
 
+/// `with` without its attached collateral, and that collateral as held responses.
+fn detached(with: &[u8]) -> (Vec<u8>, Vec<HeldResponse>) {
+    let mut envelope: AttestationEvidence = serde_json::from_slice(with).unwrap();
+    let held = envelope.held_collateral().unwrap();
+    envelope.collateral.clear();
+    (serde_json::to_vec(&envelope).unwrap(), held)
+}
+
+async fn verify_current_at(bare: &[u8], held: &[HeldResponse], t: i64) -> crate::Result<Verified> {
+    let context = Context::held(held.to_vec()).at(t).unwrap();
+    Verifier::new(context)
+        .verify_current(bare, &Policies::all())
+        .await
+}
+
+#[tokio::test]
+async fn verify_current_gives_held_tdx_collateral_no_grace() {
+    let with = attached(&tdx()).await;
+    let (bare, held) = detached(&with);
+    let from = tcb_info_issue_date(&attached_body(&with, &TcbInfo::url(&TDX_FMSPC)));
+    let (_, to) = crl_window(&attached_body(&with, &PckCrl::url(&PckCa::Platform)));
+    let at = |t| verify_current_at(&bare, &held, t);
+    assert_eq!(kind_outside(at(from - 1).await), "tcb-info");
+    assert_eq!(used_kinds(at(to).await), tdx_pieces());
+    assert_eq!(kind_outside(at(to + 1).await), "pck-crl");
+}
+
 #[tokio::test]
 async fn snp_holds_from_amd_crl_this_update_through_its_next_update() {
     let with = attached(&snp()).await;

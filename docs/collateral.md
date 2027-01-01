@@ -111,6 +111,8 @@ answer is `CollateralOutsideValidity`, naming the object's kind. A VCEK
 outside its validity is `CollateralOutsideValidity` naming `vcek`, as in
 `verify`; a VLEK outside its validity is a `CertChainError`. Collateral the
 evidence does not carry is a final `CertChainError`.
+`Verifier::verify_current` applies the same window to the collateral of any
+context, at the context's evaluation time, with the same answer.
 
 `Policies::floors` uses `collateral::VersionFloors`. Current defaults, recorded
 in source as served on 2026-10-14, are:
