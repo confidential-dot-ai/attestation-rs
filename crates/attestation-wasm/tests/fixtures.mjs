@@ -20,7 +20,7 @@ export const KERNEL_AT = 1_792_454_400;
 // 2026-11-13T22:31:40Z: nextUpdate of the PCK CRL, the first TDX piece to expire.
 export const PCK_CRL_NEXT_UPDATE = 1_794_609_100;
 
-function piece(url, file, chain) {
+export function piece(url, file, chain) {
   const dir = 'collateral/2026-10-14/';
   const issuer = chain && { issuer_chain: read(dir + chain).toString() };
   return { url, body: b64(read(dir + file)), ...issuer };

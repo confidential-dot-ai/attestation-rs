@@ -25,8 +25,10 @@ mod js;
 pub use js::*;
 
 use attestation::{
-    runtime_measurement, AttestationError, Policies, SnpFamilyFloors, UngroundedRegisters, Verified,
+    runtime_measurement, AttestationError, Context, PlatformType, Policies, SnpFamilyFloors,
+    UngroundedRegisters, Verified, Verifier,
 };
+use serde::de::DeserializeOwned;
 
 /// Why a call failed. Thrown as a JS `Error` with this `kind` (in the raw
 /// build, answered as JSON), named like the API's error keys:
@@ -34,13 +36,14 @@ use attestation::{
 ///   retry.
 /// - `bad_request`: the call's arguments or params cannot be applied.
 /// - `platform_not_allowed`: the evidence is for a platform not accepted.
-/// - `policy_rejected`: genuine evidence broke a rule ([`verify`] and the
-///   attached-collateral exports). The Error also has `failures`, the rules it
-///   broke, and `result`, the whole verdict as [`evaluate`] returns it.
+/// - `policy_rejected`: genuine evidence broke a rule ([`verify`], the
+///   attached-collateral exports and the raw build's `attestation_verify_current`).
+///   The Error also has `failures`, the rules it broke, and `result`, the whole
+///   verdict as [`evaluate`] returns it.
 /// - `verification_failed`: the evidence, or its collateral, is not genuine.
 /// - `collateral_outside_validity`: collateral the verdict used was outside
-///   its validity window at the evaluation time ([`verify_attached_current`]
-///   and its SEV-SNP register variant).
+///   its validity window at the evaluation time ([`verify_attached_current`],
+///   its SEV-SNP register variant, and the raw build's `attestation_verify_current`).
 /// - `internal`: a verifier did not finish in one step (the raw build only).
 /// - `binding_mismatch`: a runtime-measurement binding is not the expected one.
 /// - `not_passed`: a binding was asked of a result that did not pass.
@@ -100,6 +103,19 @@ fn verdict_json(verified: &Verified) -> serde_json::Value {
     let mut json = serde_json::to_value(verified).expect("verdicts serialize");
     json["passed"] = verified.passed().into();
     json
+}
+
+/// The vendor URLs `ctx` lacks to verify `envelope`, as a JSON array.
+/// Evidence that is malformed or not genuine is the error, except SEV-SNP
+/// evidence without a VEK: its VCEK is named from the unverified report.
+async fn collateral_needed_in(envelope: &[u8], ctx: Context) -> Result<String, AttestationError> {
+    let verifier = Verifier::new(ctx);
+    match verifier.evaluate(envelope, &Policies::all()).await {
+        Ok(_) | Err(AttestationError::CollateralUnavailable { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let needed = verifier.context().store().missing();
+    Ok(serde_json::to_string(&needed).expect("URLs serialize"))
 }
 
 async fn attached_current(
@@ -232,7 +248,7 @@ fn eval_time_out_of_range() -> Failure {
     Failure::bad_request("eval_time must be an integer from 0 to 2^53 - 1".into())
 }
 
-/// The failure for the attached-collateral exports: a message that could
+/// The failure for the exports that judge at `eval_time`: a message that could
 /// quote the evidence or its collateral becomes fixed text. `failures` and
 /// `result` of `policy_rejected` are the verdict, kept as `verify` keeps them.
 fn boundary_failure(e: AttestationError) -> Failure {
@@ -257,6 +273,9 @@ fn fixed_message(e: &AttestationError) -> Option<&'static str> {
             Some("genuine evidence broke a rule: see failures")
         }
         AttestationError::InvalidParams(_) => Some("the policies or arguments cannot be applied"),
+        AttestationError::CollateralUnavailable { .. } => {
+            Some("collateral the evidence needs is not held")
+        }
         _ => Some("the evidence or its collateral is malformed or not genuine"),
     }
 }
@@ -275,6 +294,39 @@ impl From<runtime_measurement::Error> for Failure {
             result: None,
         }
     }
+}
+
+/// The SEV-SNP HOSTDATA (hex) a launcher commits for `anchor`.
+fn host_data_hex(anchor: &[u8]) -> String {
+    to_hex(&runtime_measurement::host_data(anchor))
+}
+
+/// The digest (hex) `platform`'s binding commits for the launch file
+/// `anchor`: SHA-384 on TDX flavours, SHA-256 (HOSTDATA) on SNP ones.
+fn launch_file_digest_hex(platform: &str, anchor: &[u8]) -> Result<String, Failure> {
+    let digest = runtime_measurement::launch_file_digest(family(platform)?, anchor)?;
+    Ok(to_hex(&digest))
+}
+
+fn family(platform: &str) -> Result<runtime_measurement::Family, Failure> {
+    let platform: PlatformType = serde_json::from_value(platform.into())
+        .map_err(|e| Failure::bad_request(format!("platform: {e}")))?;
+    Ok(runtime_measurement::Family::of(platform)?)
+}
+
+/// The RTMR[3] value (hex) of a TDX guest launched with `anchor` that
+/// measured `digests_json` (a JSON array of canonical digests) in order.
+fn rtmr3_expected_hex(anchor: Vec<u8>, digests_json: &[u8]) -> Result<String, Failure> {
+    let pin = runtime_measurement::BindingPin {
+        anchor: Some(anchor),
+        extends: parse_json("digests", digests_json)?,
+        ..Default::default()
+    };
+    Ok(to_hex(&pin.expected(PlatformType::Tdx)?))
+}
+
+fn parse_json<T: DeserializeOwned>(name: &str, json: impl AsRef<[u8]>) -> Result<T, Failure> {
+    serde_json::from_slice(json.as_ref()).map_err(|e| Failure::bad_request(format!("{name}: {e}")))
 }
 
 /// Lowercase hex, as claims carry register values.
