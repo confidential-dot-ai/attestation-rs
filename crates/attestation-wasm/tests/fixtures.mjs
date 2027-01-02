@@ -38,6 +38,30 @@ export function tdxEnvelope(tcbInfo = read('collateral/2026-10-14/tcb_info_00a06
   return JSON.stringify({ platform: 'tdx', evidence: { quote }, collateral });
 }
 
+/** `tdxEnvelope()` carrying `quote` in place of the fixture quote. */
+export function tdxEnvelopeWith(quote) {
+  const envelope = JSON.parse(tdxEnvelope());
+  envelope.evidence.quote = b64(quote);
+  return JSON.stringify(envelope);
+}
+
+/** TDX quotes with a length field of 2^32 - 1, which overruns a wasm32 address. */
+export function overlongQuotes() {
+  const v5 = Buffer.alloc(54);
+  v5.writeUInt16LE(5, 0);
+  v5.writeUInt32LE(0x81, 4);
+  v5.writeUInt32LE(0xffffffff, 50);
+  const fixture = read('tdx_quote_00a06d080000.dat');
+  const overlongAt = (offset) => {
+    const quote = Buffer.from(fixture);
+    quote.writeUInt32LE(0xffffffff, offset);
+    return quote;
+  };
+  // The v4 fixture's cert data: its size at 766, its QE auth data size at 770 + 448.
+  const pckChainSize = 770 + 450 + fixture.readUInt16LE(770 + 448) + 2;
+  return [v5, overlongAt(766), overlongAt(pckChainSize)];
+}
+
 // The Genoa kernel fixture: 4096 events across all 16 registers.
 export function kernelEnvelope(eventLog = b64(read('snp/kmr-full-event-log.bin'))) {
   const evidence = {

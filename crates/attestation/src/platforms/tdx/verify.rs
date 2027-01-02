@@ -229,54 +229,7 @@ pub fn parse_tdx_quote(data: &[u8]) -> Result<TdxQuote> {
             })
         }
         5 => {
-            // v5: header (48) + type (2) + size (4) + body
-            if data.len() < QUOTE_HEADER_SIZE + 6 {
-                return Err(AttestationError::QuoteParseFailed(
-                    "v5 quote too short for type/size fields".to_string(),
-                ));
-            }
-
-            let body_type = data
-                .pread_with::<u16>(QUOTE_HEADER_SIZE, scroll::LE)
-                .map_err(|e| AttestationError::QuoteParseFailed(format!("v5 type: {e}")))?;
-            let body_size = data
-                .pread_with::<u32>(QUOTE_HEADER_SIZE + 2, scroll::LE)
-                .map_err(|e| AttestationError::QuoteParseFailed(format!("v5 size: {e}")))?
-                as usize;
-
-            // Validate body_size matches expected size for the body type
-            let expected_body_size = match body_type {
-                2 => REPORT_BODY_SIZE,      // TDX 1.0: 584 bytes
-                3 => REPORT_BODY_SIZE + 64, // TDX 1.5: 648 bytes (584 + 64 for TEE_TCB_SVN2)
-                _ => 0,                     // will be caught below
-            };
-            if expected_body_size > 0 && body_size != expected_body_size {
-                return Err(AttestationError::QuoteParseFailed(format!(
-                    "v5 body_size {body_size} does not match expected {expected_body_size} for type {body_type}"
-                )));
-            }
-
-            let body_offset = QUOTE_HEADER_SIZE + 6;
-            if data.len() < body_offset + body_size {
-                return Err(AttestationError::QuoteParseFailed(format!(
-                    "v5 quote too short: need {} bytes, have {}",
-                    body_offset + body_size,
-                    data.len()
-                )));
-            }
-
-            let body = TdxReportBody::from_bytes(&data[body_offset..body_offset + body_size])?;
-
-            let quote_version = match body_type {
-                2 => QuoteVersion::V5Tdx10, // TDX 1.0
-                3 => QuoteVersion::V5Tdx15, // TDX 1.5
-                _ => {
-                    return Err(AttestationError::QuoteParseFailed(format!(
-                        "unknown v5 body type: {body_type}"
-                    )));
-                }
-            };
-
+            let (body, quote_version) = parse_v5_body(data)?;
             Ok(TdxQuote {
                 header,
                 body,
@@ -285,6 +238,51 @@ pub fn parse_tdx_quote(data: &[u8]) -> Result<TdxQuote> {
         }
         v => Err(AttestationError::QuoteParseFailed(format!(
             "unsupported quote version: {v}"
+        ))),
+    }
+}
+
+/// Where a v5 body starts: after the header, its type (2 bytes) and size (4 bytes).
+const V5_BODY_OFFSET: usize = QUOTE_HEADER_SIZE + 6;
+
+/// The report body of a v5 quote and the TDX version its body type names.
+fn parse_v5_body(data: &[u8]) -> Result<(TdxReportBody, QuoteVersion)> {
+    if data.len() < V5_BODY_OFFSET {
+        return Err(AttestationError::QuoteParseFailed(
+            "v5 quote too short for type/size fields".to_string(),
+        ));
+    }
+    let body_type = data
+        .pread_with::<u16>(QUOTE_HEADER_SIZE, scroll::LE)
+        .map_err(|e| AttestationError::QuoteParseFailed(format!("v5 type: {e}")))?;
+    let body_size = data
+        .pread_with::<u32>(QUOTE_HEADER_SIZE + 2, scroll::LE)
+        .map_err(|e| AttestationError::QuoteParseFailed(format!("v5 size: {e}")))?;
+    let (quote_version, expected_body_size) = v5_body_kind(body_type)?;
+    if body_size as usize != expected_body_size {
+        return Err(AttestationError::QuoteParseFailed(format!(
+            "v5 body_size {body_size} does not match expected {expected_body_size} for type {body_type}"
+        )));
+    }
+    let body = data
+        .get(V5_BODY_OFFSET..V5_BODY_OFFSET + expected_body_size)
+        .ok_or_else(|| {
+            AttestationError::QuoteParseFailed(format!(
+                "v5 quote too short: need {} bytes, have {}",
+                V5_BODY_OFFSET + expected_body_size,
+                data.len()
+            ))
+        })?;
+    Ok((TdxReportBody::from_bytes(body)?, quote_version))
+}
+
+/// The TDX version and body size a v5 body type names.
+fn v5_body_kind(body_type: u16) -> Result<(QuoteVersion, usize)> {
+    match body_type {
+        2 => Ok((QuoteVersion::V5Tdx10, REPORT_BODY_SIZE)),
+        3 => Ok((QuoteVersion::V5Tdx15, REPORT_BODY_SIZE + 64)),
+        _ => Err(AttestationError::QuoteParseFailed(format!(
+            "unknown v5 body type: {body_type}"
         ))),
     }
 }
@@ -303,14 +301,14 @@ pub fn verify_quote_signature(quote_bytes: &[u8], quote: &TdxQuote) -> Result<bo
     let body_end = super::dcap::compute_body_end(quote_bytes, quote.quote_version)?;
 
     // Need at least sig_data_len(4) + signature(64) + attest_key(64) = 132 bytes of auth data
-    if quote_bytes.len() < body_end + 132 {
-        return Err(AttestationError::QuoteParseFailed(
+    let auth_bytes = super::dcap::bytes_at(quote_bytes, body_end, 132).ok_or_else(|| {
+        AttestationError::QuoteParseFailed(
             "quote too short for auth data (signature + attestation key)".to_string(),
-        ));
-    }
+        )
+    })?;
 
-    let sig_data_len = quote_bytes
-        .pread_with::<u32>(body_end, scroll::LE)
+    let sig_data_len = auth_bytes
+        .pread_with::<u32>(0, scroll::LE)
         .map_err(|e| AttestationError::QuoteParseFailed(format!("sig_data_len: {e}")))?
         as usize;
 
@@ -321,14 +319,12 @@ pub fn verify_quote_signature(quote_bytes: &[u8], quote: &TdxQuote) -> Result<bo
     }
 
     // Extract ECDSA P-256 signature (64 bytes: R || S)
-    let sig_offset = body_end + 4;
-    let sig_r = &quote_bytes[sig_offset..sig_offset + 32];
-    let sig_s = &quote_bytes[sig_offset + 32..sig_offset + 64];
+    let sig_r = &auth_bytes[4..36];
+    let sig_s = &auth_bytes[36..68];
 
     // Extract attestation public key (64 bytes: X || Y)
-    let key_offset = sig_offset + 64;
-    let key_x = &quote_bytes[key_offset..key_offset + 32];
-    let key_y = &quote_bytes[key_offset + 32..key_offset + 64];
+    let key_x = &auth_bytes[68..100];
+    let key_y = &auth_bytes[100..132];
 
     // The signed data is the quote header + body
     let signed_data = &quote_bytes[..body_end];
