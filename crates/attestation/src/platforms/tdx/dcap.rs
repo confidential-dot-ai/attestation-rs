@@ -77,19 +77,23 @@ pub struct QuoteAuthData<'a> {
 pub fn parse_auth_data<'a>(quote_bytes: &'a [u8], body_end: usize) -> Result<QuoteAuthData<'a>> {
     let err = |msg: String| AttestationError::QuoteParseFailed(msg);
 
+    let auth_bytes = quote_bytes
+        .get(body_end..)
+        .ok_or_else(|| err("quote too short for auth data".into()))?;
+
     // Skip past sig_data_len(4) + signature(64)
-    let attest_key_offset = body_end + 4 + 64;
-    if quote_bytes.len() < attest_key_offset + 64 {
+    let attest_key_offset = 4 + 64;
+    if auth_bytes.len() < attest_key_offset + 64 {
         return Err(err("quote too short for attestation key".into()));
     }
-    let attestation_pub_key = &quote_bytes[attest_key_offset..attest_key_offset + 64];
+    let attestation_pub_key = &auth_bytes[attest_key_offset..attest_key_offset + 64];
 
     // Read outer cert_data header (type 6)
     let cert_type_offset = attest_key_offset + 64;
-    if quote_bytes.len() < cert_type_offset + 6 {
+    if auth_bytes.len() < cert_type_offset + 6 {
         return Err(err("quote too short for cert data header".into()));
     }
-    let cert_data_type = quote_bytes
+    let cert_data_type = auth_bytes
         .pread_with::<u16>(cert_type_offset, scroll::LE)
         .map_err(|e| err(format!("cert_data_type: {e}")))?;
     if cert_data_type != CERT_DATA_TYPE_ECDSA_SIG_AUX {
@@ -97,20 +101,19 @@ pub fn parse_auth_data<'a>(quote_bytes: &'a [u8], body_end: usize) -> Result<Quo
             "expected cert_data_type {CERT_DATA_TYPE_ECDSA_SIG_AUX} (EcdsaSigAuxData), got {cert_data_type}"
         )));
     }
-    let cert_data_size = quote_bytes
+    let cert_data_size = auth_bytes
         .pread_with::<u32>(cert_type_offset + 2, scroll::LE)
         .map_err(|e| err(format!("cert_data_size: {e}")))? as usize;
 
     let cert_data_start = cert_type_offset + 6;
-    if quote_bytes.len() < cert_data_start + cert_data_size {
-        return Err(err(format!(
+    let cert_data = bytes_at(auth_bytes, cert_data_start, cert_data_size).ok_or_else(|| {
+        err(format!(
             "quote too short for cert data: need {} bytes at offset {}, have {}",
             cert_data_size,
-            cert_data_start,
+            body_end + cert_data_start,
             quote_bytes.len()
-        )));
-    }
-    let cert_data = &quote_bytes[cert_data_start..cert_data_start + cert_data_size];
+        ))
+    })?;
 
     // Parse QE report body (384 bytes)
     if cert_data.len() < QE_REPORT_BODY_SIZE + 64 {
@@ -152,10 +155,8 @@ pub fn parse_auth_data<'a>(quote_bytes: &'a [u8], body_end: usize) -> Result<Quo
         .map_err(|e| err(format!("nested cert_data_size: {e}")))? as usize;
 
     let pem_start = nested_offset + 6;
-    if cert_data.len() < pem_start + nested_size {
-        return Err(err("cert data too short for PEM cert chain".into()));
-    }
-    let pck_cert_chain_pem = &cert_data[pem_start..pem_start + nested_size];
+    let pck_cert_chain_pem = bytes_at(cert_data, pem_start, nested_size)
+        .ok_or_else(|| err("cert data too short for PEM cert chain".into()))?;
 
     Ok(QuoteAuthData {
         attestation_pub_key,
@@ -547,9 +548,16 @@ pub fn compute_body_end(quote_bytes: &[u8], quote_version: QuoteVersion) -> Resu
                 .pread_with::<u32>(QUOTE_HEADER_SIZE + 2, scroll::LE)
                 .map_err(|e| AttestationError::QuoteParseFailed(format!("v5 body size: {e}")))?
                 as usize;
-            Ok(QUOTE_HEADER_SIZE + 6 + body_size)
+            (QUOTE_HEADER_SIZE + 6)
+                .checked_add(body_size)
+                .ok_or_else(|| AttestationError::QuoteParseFailed("v5 body size overflows".into()))
         }
     }
+}
+
+/// The `len` bytes of `data` from `start`, or `None` when `data` is shorter.
+pub(super) fn bytes_at(data: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    data.get(start..)?.get(..len)
 }
 
 /// Run the full DCAP chain verification on a TDX quote.

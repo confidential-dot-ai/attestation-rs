@@ -9,6 +9,7 @@ import {
   b64, failure, FLOORS, KERNEL_AT, KERNEL_CALLER, kernelEnvelope, NOW, PCK_CRL_NEXT_UPDATE, piece, rawModule,
   read, SNP, TDX, tdxEnvelope, wasm,
 } from './fixtures.mjs';
+import { overlongQuotes, tdxEnvelopeWith } from './fixtures.mjs';
 
 const artifact = new WebAssembly.Module(readFileSync(rawModule));
 const raw = new WebAssembly.Instance(artifact, {}).exports;
@@ -147,6 +148,14 @@ test('refusals are the JS errors', async () => {
   assert.equal(rawError(verify(tdxEnvelope(), '{', NOW)), malformed);
   const positional = await jsError(() => wasm.replay_rtlog('[["a","b"]]'));
   assert.equal(rawError(replay('[["a","b"]]')), positional);
+});
+
+test('a TDX quote with a length field of 2^32 - 1 is the JS error', async () => {
+  for (const quote of overlongQuotes()) {
+    const envelope = tdxEnvelopeWith(quote);
+    const js = await jsError(() => wasm.verify_attached_current(envelope, TDX, NOW));
+    assert.equal(rawError(verify(envelope, TDX, NOW)), js);
+  }
 });
 
 // attestation-spec@0f0b7b2 test-vectors/rtlog.json case rtlog-generic-utf8.

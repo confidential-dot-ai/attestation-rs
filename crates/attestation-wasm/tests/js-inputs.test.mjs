@@ -3,7 +3,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { b64, failure, FLOORS, KERNEL_AT, kernelEnvelope, NOW, SNP, tdxEnvelope, wasm } from './fixtures.mjs';
+import {
+  b64, failure, FLOORS, KERNEL_AT, kernelEnvelope, NOW, overlongQuotes, SNP, TDX, tdxEnvelope, tdxEnvelopeWith, wasm,
+} from './fixtures.mjs';
 
 test('caller data that is not 64 bytes, and malformed policies or events, are bad_request', async () => {
   for (const length of [63, 65]) {
@@ -27,4 +29,11 @@ test('a policy_rejected message names no collateral identifier', async () => {
   assert.equal(error.kind, 'policy_rejected');
   assert.ok(error.failures.some((f) => f.includes('00a06d080000')));
   assert.ok(!error.message.includes('00a06d080000'), error.message);
+});
+
+test('a TDX quote with a length field of 2^32 - 1 is verification_failed', async () => {
+  for (const quote of overlongQuotes()) {
+    const error = await failure(() => wasm.verify_attached_current(tdxEnvelopeWith(quote), TDX, NOW));
+    assert.equal(error.kind, 'verification_failed');
+  }
 });
